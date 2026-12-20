@@ -31,7 +31,9 @@ use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
 mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
+use filters::{
+    normalize_selectors, parse_exclude_glob, parse_file_filter, parse_function_filter, Shard,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -159,12 +161,12 @@ enum Commands {
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only list mutants in source files ending with this path.
+        /// Only list mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only list mutants inside this function.
+        file: Vec<String>,
+        /// Only list mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -205,12 +207,12 @@ enum Commands {
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only execute mutants in source files ending with this path.
+        /// Only execute mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only execute mutants inside this function.
+        file: Vec<String>,
+        /// Only execute mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -582,28 +584,49 @@ struct SelectionMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+}
+
+/// Single-selector reports keep their original shape: the `*_filters` arrays
+/// are only emitted when a selector was repeated.
+fn fewer_than_two(values: &[String]) -> bool {
+    values.len() < 2
+}
+
+/// The legacy single-valued `*_filter` field: the selector when exactly one
+/// was given, otherwise `null` (see the `*_filters` array for repeats).
+fn single_selector(values: &[String]) -> Option<String> {
+    match values {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
 }
 
 impl SelectionMetadata {
     fn capture(
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
     ) -> Option<Self> {
         if operator_filter.is_none()
-            && file_filter.is_none()
-            && function_filter.is_none()
+            && file_filters.is_empty()
+            && function_filters.is_empty()
             && shard.is_none()
         {
             return None;
         }
         Some(Self {
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
         })
@@ -620,6 +643,10 @@ struct RunMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -633,8 +660,8 @@ impl RunMetadata {
         test_command: &str,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
     ) -> Self {
         Self {
@@ -644,8 +671,10 @@ impl RunMetadata {
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
             scratch_dir: None,
@@ -675,7 +704,7 @@ struct CacheIdentity {
     operator: Option<String>,
 }
 
-const RESULT_CACHE_VERSION: u32 = 1;
+const RESULT_CACHE_VERSION: u32 = 2;
 
 /// Every input that may change a mutation outcome is part of this identity.
 /// `docs/result-cache.md` documents each field and the reason it is included.
@@ -691,8 +720,8 @@ struct ResultCacheIdentity {
     cargo_version: Option<String>,
     packages: Vec<String>,
     operator: Option<String>,
-    file: Option<String>,
-    function: Option<String>,
+    file: Vec<String>,
+    function: Vec<String>,
     test_dir: Option<String>,
     exclude_globs: Vec<String>,
     shard: Option<String>,
@@ -3055,8 +3084,8 @@ struct SelectionFilters<'a> {
     operator: Option<&'a str>,
     exclude_globs: Vec<String>,
     shard: Option<Shard>,
-    file: Option<&'a str>,
-    function: Option<&'a str>,
+    file: &'a [String],
+    function: &'a [String],
     changed_file: &'a [PathBuf],
     diff_base: Option<&'a str>,
     changed_functions: bool,
@@ -3069,12 +3098,12 @@ impl SelectionFilters<'_> {
         if let Some(operator) = self.operator {
             filters.push(format!("--operator {operator}"));
         }
-        if let Some(file) = self.file {
-            filters.push(format!("--file {file}"));
-        }
-        if let Some(function) = self.function {
-            filters.push(format!("--function {function}"));
-        }
+        filters.extend(self.file.iter().map(|file| format!("--file {file}")));
+        filters.extend(
+            self.function
+                .iter()
+                .map(|function| format!("--function {function}")),
+        );
         filters.extend(
             self.exclude_globs
                 .iter()
@@ -3170,6 +3199,8 @@ fn run() -> Result<()> {
             count_only,
             output,
         } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
@@ -3182,8 +3213,8 @@ fn run() -> Result<()> {
                     .map(|glob| glob.glob().to_string())
                     .collect(),
                 shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
+                file: &file,
+                function: &function,
                 changed_file: &changed_file,
                 diff_base: diff_base.as_deref(),
                 changed_functions,
@@ -3196,8 +3227,8 @@ fn run() -> Result<()> {
                 &root,
                 package_dirs.as_deref(),
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 &exclusion_set(exclude_path)?,
             )?;
             let after_discovery = mutants.len();
@@ -3234,8 +3265,8 @@ fn run() -> Result<()> {
                             &mutants,
                             SelectionMetadata::capture(
                                 operator.as_deref(),
-                                file.as_deref(),
-                                function.as_deref(),
+                                &file,
+                                &function,
                                 shard,
                             ),
                         )
@@ -3282,6 +3313,8 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
             } else {
@@ -3302,8 +3335,8 @@ fn run() -> Result<()> {
                 &test_command,
                 timeouts,
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 shard,
             );
             let root = path
@@ -3325,8 +3358,8 @@ fn run() -> Result<()> {
                 operator: operator.as_deref(),
                 exclude_globs: exclude_globs.clone(),
                 shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
+                file: &file,
+                function: &function,
                 changed_file: &changed_file,
                 diff_base: diff_base.as_deref(),
                 changed_functions,
@@ -3339,8 +3372,8 @@ fn run() -> Result<()> {
                 &root,
                 package_dirs.as_deref(),
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 &exclusion_set(exclude_path)?,
             )?;
             let after_discovery = mutants.len();
@@ -4565,8 +4598,8 @@ fn run_benchmark_matrix(
             &root,
             None,
             target.operator.as_deref(),
-            target.file.as_deref(),
-            target.function.as_deref(),
+            target.file.as_slice(),
+            target.function.as_slice(),
             &exclusion_set(Vec::new())?,
         )?;
 
@@ -5476,15 +5509,9 @@ fn discover_mutants(
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<Vec<Mutant>> {
-    Ok(discover_mutants_with_suppressions(
-        root,
-        None,
-        operator,
-        file_filter,
-        function_filter,
-        exclusions,
-    )?
-    .0)
+    let files: Vec<String> = file_filter.map(str::to_owned).into_iter().collect();
+    let functions: Vec<String> = function_filter.map(str::to_owned).into_iter().collect();
+    Ok(discover_mutants_with_suppressions(root, None, operator, &files, &functions, exclusions)?.0)
 }
 
 const MAX_RUST_SYNTAX_NESTING: usize = 256;
@@ -5587,8 +5614,8 @@ fn discover_mutants_with_suppressions(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<(Vec<Mutant>, Vec<SuppressedMutant>)> {
     let discovery = discover_mutants_detailed(
@@ -5623,8 +5650,8 @@ fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<Discovery> {
     let mut stats = DiscoveryStats::default();
@@ -5692,20 +5719,26 @@ fn discover_mutants_detailed(
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
     }
-    if let Some(file_filter) = file_filter {
-        let normalized = file_filter.replace('\\', "/");
+    // #369: repeated selectors are a union within their group (`--file a
+    // --file b` keeps mutants in either file) and groups intersect (a mutant
+    // must also match one `--function`). A mutant matching several selectors
+    // is kept once, so overlapping or duplicate selectors never duplicate it.
+    if !file_filter.is_empty() {
+        let normalized: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
         mutants.retain(|m| {
-            m.file
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with(&normalized)
+            let file = m.file.to_string_lossy().replace('\\', "/");
+            normalized
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str()))
         });
     }
-    if let Some(function_filter) = function_filter {
+    if !function_filter.is_empty() {
         mutants.retain(|m| {
-            m.function
-                .as_deref()
-                .is_some_and(|name| function_name_matches(name, function_filter))
+            m.function.as_deref().is_some_and(|name| {
+                function_filter
+                    .iter()
+                    .any(|filter| function_name_matches(name, filter))
+            })
         });
     }
 

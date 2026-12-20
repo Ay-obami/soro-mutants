@@ -131,6 +131,19 @@ cargo soro-mutants list /path/to/project \
   --function propose_admin
 ```
 
+`--file` and `--function` are repeatable. Repeats of the same flag are a
+union (a mutant in any of the listed files, or in any of the listed functions);
+the two groups intersect, so a mutant must match one `--file` **and** one
+`--function` when both are given. Duplicate or overlapping selectors select
+each mutant once, and their order on the command line does not change IDs,
+ordering, or reports:
+
+```bash
+cargo soro-mutants list /path/to/project \
+  --file contracts/pool/src/contract.rs --file contracts/pool/src/admin.rs \
+  --function propose_admin --function accept_admin
+```
+
 Execute matching mutants:
 
 ```bash
