@@ -81,6 +81,40 @@ note: 4 candidate mutant(s) were discovered but none matched the discovery filte
 note: active selection filters: --operator TTL-001
 ```
 
+## Why was this call not mutated?
+
+`list --explain-skipped` reports every call whose method name matches a
+supported Soroban sink (`require_auth`, `require_auth_for_args`, `transfer`,
+`approve`, `allowance`, `transfer_from`, `burn_from`, `invoke_contract`,
+`publish`, `extend_ttl`) but that produced no mutant, with one reason each:
+
+| Reason | Meaning | Example |
+| --- | --- | --- |
+| `unsupported receiver` | The receiver is not a simple binding or a recognized `env`/client chain. | `self.admin.require_auth()`, `get_admin(&env).require_auth()` |
+| `missing type evidence` | The receiver is a simple binding, but nothing in the function proves its Soroban type. Lookalike methods on your own types land here. | `wallet.transfer(1, 2, 3)` on a custom `Wallet` |
+| `unsupported shape` | The argument count is not a supported shape for that method. | `to.require_auth_for_args()` with no arguments |
+
+```bash
+$ cargo soro-mutants list . --explain-skipped
+...
+Skipped candidates: 2 (unsupported receiver: 1, missing type evidence: 1, unsupported shape: 0)
+  src/lib.rs:17:5 require_auth in set_admin: unsupported receiver
+  src/lib.rs:19:5 transfer in pay: missing type evidence
+```
+
+The flag is opt-in, only on `list`, and never changes the mutants, their IDs,
+or their order. It reports file, line, column, enclosing function, method name,
+and reason, never source text. Results are sorted by file, line, column, and
+method, and honor `--file`, `--function`, `--package`, and `--exclude-path`.
+`--operator` does not apply, because a skipped call has no operator. With
+`--json` the report gains an additive `skipped` object (see
+[JSON output](json-output.md)). It conflicts with `--count-only`.
+
+Limitations: only those method names are explained, so a sink reached through
+a helper or a differently named wrapper is not listed. A call that contains a
+mutated sub-expression (for example a recognized call in an argument) counts as
+recognized and is not listed.
+
 ## Quiet CI output
 
 By default `test` prints `Baseline:` and `Baseline PASS` lines and one line per

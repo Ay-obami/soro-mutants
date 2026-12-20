@@ -182,6 +182,11 @@ enum Commands {
         /// Print only the number of matching semantic mutants.
         #[arg(long, conflicts_with = "json")]
         count_only: bool,
+        /// Also report calls that look like a supported Soroban sink but were
+        /// skipped, with a reason (unsupported receiver, missing type
+        /// evidence, unsupported shape). Locations only, never source text.
+        #[arg(long, conflicts_with = "count_only")]
+        explain_skipped: bool,
         /// Write the selected text, count, or JSON report to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -558,6 +563,9 @@ struct ListReport<'a> {
     metadata: Option<SelectionMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suppression: Option<SuppressionSummary<'a>>,
+    /// Present only with `--explain-skipped` (#371).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<SkippedReport<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1360,6 +1368,7 @@ fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListR
         mutants,
         metadata,
         suppression: None,
+        skipped: None,
     }
 }
 
@@ -1728,6 +1737,9 @@ struct SemanticVisitor<'a> {
     impl_method_collisions: std::collections::HashSet<String>,
     local_bindings: std::collections::HashSet<String>,
     mutants: Vec<Mutant>,
+    /// Calls that look like a supported Soroban sink but produced no mutant
+    /// (#371). Always collected; only reported with `list --explain-skipped`.
+    skipped: Vec<SkippedCandidate>,
 }
 
 impl<'a> SemanticVisitor<'a> {
@@ -1755,7 +1767,47 @@ impl<'a> SemanticVisitor<'a> {
             impl_method_collisions: std::collections::HashSet::new(),
             local_bindings: std::collections::HashSet::new(),
             mutants: Vec::new(),
+            skipped: Vec::new(),
         }
+    }
+
+    /// #371: records why a call whose method name matches a supported
+    /// Soroban sink produced no mutant. Only the location, enclosing function
+    /// and method name are kept, never source text. A call is treated as
+    /// recognized when any mutant (including ones pushed earlier, such as
+    /// AUTH-005 or typed EVENT-002) lies inside its span.
+    fn record_skipped_candidate(&mut self, node: &ExprMethodCall, method: &str) {
+        let Some(expected_args) = supported_sink_arities(method) else {
+            return;
+        };
+        let Some((start, end, span)) = span_to_offsets(self.source, node.span()) else {
+            return;
+        };
+        if self
+            .mutants
+            .iter()
+            .any(|mutant| mutant.start_byte >= start && mutant.end_byte <= end)
+        {
+            return;
+        }
+        let reason = if !expected_args.contains(&node.args.len()) {
+            SkipReason::UnsupportedShape
+        } else if matches!(node.receiver.as_ref(), Expr::Struct(_)) {
+            // A struct literal `.publish(..)` without `#[contractevent]`.
+            SkipReason::MissingTypeEvidence
+        } else if receiver_ident(&node.receiver).is_some() {
+            SkipReason::MissingTypeEvidence
+        } else {
+            SkipReason::UnsupportedReceiver
+        };
+        self.skipped.push(SkippedCandidate {
+            file: self.file.clone(),
+            function: self.current_function.clone(),
+            line: span.line,
+            column: span.column,
+            method: method.to_owned(),
+            reason,
+        });
     }
 
     fn snapshot_scope(&self) -> LexicalScope {
@@ -2982,6 +3034,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        self.record_skipped_candidate(node, &method_name);
         visit::visit_expr_method_call(self, node);
     }
 }
@@ -3197,6 +3250,7 @@ fn run() -> Result<()> {
             changed_functions,
             json,
             count_only,
+            explain_skipped,
             output,
         } => {
             let file = normalize_selectors(file);
@@ -3222,7 +3276,7 @@ fn run() -> Result<()> {
             let Discovery {
                 mutants,
                 suppressed,
-                stats,
+                mut stats,
             } = discover_mutants_detailed(
                 &root,
                 package_dirs.as_deref(),
@@ -3231,6 +3285,7 @@ fn run() -> Result<()> {
                 &function,
                 &exclusion_set(exclude_path)?,
             )?;
+            let skipped = std::mem::take(&mut stats.skipped);
             let after_discovery = mutants.len();
             let mutants = filter_changed_mutants(
                 &root,
@@ -3261,6 +3316,7 @@ fn run() -> Result<()> {
                             count: suppressed.len(),
                             details: &suppressed,
                         }),
+                        skipped: explain_skipped.then(|| SkippedReport::new(&skipped)),
                         ..list_report(
                             &mutants,
                             SelectionMetadata::capture(
@@ -3275,6 +3331,9 @@ fn run() -> Result<()> {
             } else {
                 print_mutants(&mut report, &mutants)?;
                 print_suppression_summary(&mut report, &suppressed)?;
+                if explain_skipped {
+                    print_skipped(&mut report, &skipped)?;
+                }
             }
         }
         Commands::Test {
@@ -5644,6 +5703,126 @@ struct DiscoveryStats {
     unparsable_files: Vec<PathBuf>,
     /// Mutants found before operator/file/function filters and suppression.
     candidates: usize,
+    /// Sink-like calls that produced no mutant, after `--file`/`--function`
+    /// selection, in deterministic order (#371).
+    skipped: Vec<SkippedCandidate>,
+}
+
+/// Why a call that looks like a supported Soroban sink produced no mutant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkipReason {
+    /// The receiver is not a simple binding or a recognized `env`/client
+    /// chain, e.g. `self.admin.require_auth()` or `get_admin(&e).require_auth()`.
+    UnsupportedReceiver,
+    /// The receiver is a simple binding, but nothing in the function proves
+    /// its Soroban type (an untyped or lookalike `Address`, token client,
+    /// `Env`, or event struct).
+    MissingTypeEvidence,
+    /// The method name matches, but the argument count is not a supported
+    /// shape for it (e.g. `transfer` with two arguments).
+    UnsupportedShape,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnsupportedReceiver => "unsupported receiver",
+            Self::MissingTypeEvidence => "missing type evidence",
+            Self::UnsupportedShape => "unsupported shape",
+        }
+    }
+}
+
+/// One skipped sink-like call. Carries no source text by design.
+#[derive(Clone, Debug, Serialize)]
+struct SkippedCandidate {
+    #[serde(serialize_with = "serialize_portable_path")]
+    file: PathBuf,
+    function: Option<String>,
+    line: usize,
+    column: usize,
+    method: String,
+    reason: SkipReason,
+}
+
+/// Method names that some operator recognizes, with the argument counts it
+/// supports. Calls with any other name are never reported as skipped.
+fn supported_sink_arities(method: &str) -> Option<&'static [usize]> {
+    match method {
+        "require_auth" => Some(&[0]),
+        "require_auth_for_args" => Some(&[1]),
+        "transfer" | "invoke_contract" => Some(&[3]),
+        "approve" | "transfer_from" => Some(&[4]),
+        "allowance" => Some(&[2]),
+        "burn_from" => Some(&[3]),
+        // Typed events take `&env`; `env.events().publish(topics, data)` two.
+        "publish" => Some(&[1, 2]),
+        // Instance storage takes two arguments, keyed storage three.
+        "extend_ttl" => Some(&[2, 3]),
+        _ => None,
+    }
+}
+
+/// `SkipReason` counts in a fixed order, every reason always present.
+#[derive(Serialize)]
+struct SkippedCounts {
+    unsupported_receiver: usize,
+    missing_type_evidence: usize,
+    unsupported_shape: usize,
+}
+
+impl SkippedCounts {
+    fn of(skipped: &[SkippedCandidate]) -> Self {
+        let count = |reason| skipped.iter().filter(|c| c.reason == reason).count();
+        Self {
+            unsupported_receiver: count(SkipReason::UnsupportedReceiver),
+            missing_type_evidence: count(SkipReason::MissingTypeEvidence),
+            unsupported_shape: count(SkipReason::UnsupportedShape),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkippedReport<'a> {
+    total: usize,
+    counts: SkippedCounts,
+    candidates: &'a [SkippedCandidate],
+}
+
+impl<'a> SkippedReport<'a> {
+    fn new(skipped: &'a [SkippedCandidate]) -> Self {
+        Self {
+            total: skipped.len(),
+            counts: SkippedCounts::of(skipped),
+            candidates: skipped,
+        }
+    }
+}
+
+fn print_skipped(report: &mut dyn Write, skipped: &[SkippedCandidate]) -> Result<()> {
+    let counts = SkippedCounts::of(skipped);
+    writeln!(
+        report,
+        "Skipped candidates: {} (unsupported receiver: {}, missing type evidence: {}, unsupported shape: {})",
+        skipped.len(),
+        counts.unsupported_receiver,
+        counts.missing_type_evidence,
+        counts.unsupported_shape
+    )?;
+    for candidate in skipped {
+        writeln!(
+            report,
+            "  {}:{}:{} {} in {}: {}",
+            normalized_report_path(&candidate.file),
+            candidate.line,
+            candidate.column,
+            candidate.method,
+            candidate.function.as_deref().unwrap_or("<no function>"),
+            candidate.reason.label()
+        )?;
+    }
+    Ok(())
 }
 
 fn discover_mutants_detailed(
@@ -5713,6 +5892,7 @@ fn discover_mutants_detailed(
         let mut visitor = SemanticVisitor::new(&source, relative);
         visitor.visit_file(&syntax);
         mutants.extend(visitor.mutants);
+        stats.skipped.extend(visitor.skipped);
     }
 
     stats.candidates = mutants.len();
@@ -5741,6 +5921,27 @@ fn discover_mutants_detailed(
             })
         });
     }
+
+    // Skipped candidates honor the same file and function selectors as
+    // mutants; they have no operator, so `--operator` does not apply.
+    let normalized_files: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
+    stats.skipped.retain(|candidate| {
+        let file = candidate.file.to_string_lossy().replace('\\', "/");
+        (normalized_files.is_empty()
+            || normalized_files
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str())))
+            && (function_filter.is_empty()
+                || candidate.function.as_deref().is_some_and(|name| {
+                    function_filter
+                        .iter()
+                        .any(|filter| function_name_matches(name, filter))
+                }))
+    });
+    stats.skipped.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.method, a.reason)
+            .cmp(&(&b.file, b.line, b.column, &b.method, b.reason))
+    });
 
     let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
 

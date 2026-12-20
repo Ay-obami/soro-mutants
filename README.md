@@ -144,6 +144,12 @@ cargo soro-mutants list /path/to/project \
   --function propose_admin --function accept_admin
 ```
 
+To see why a call that looks like a Soroban sink was not mutated, add
+`--explain-skipped` to `list`. It counts skipped calls by reason (unsupported
+receiver, missing type evidence, unsupported shape) and lists their locations
+without any source text. See
+[troubleshooting](docs/troubleshooting.md#why-was-this-call-not-mutated).
+
 Execute matching mutants:
 
 ```bash

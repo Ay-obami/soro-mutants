@@ -71,6 +71,7 @@ To enable robust client-side deserialization, the following field guarantees app
 | `metadata.shard_index` | `metadata` | Required for test; conditional for list | Integer or `null` | One-based active shard index, or `null` when `--shard` is unset. |
 | `metadata.shard_total` | `metadata` | Required for test; conditional for list | Integer or `null` | Active shard total, or `null` when `--shard` is unset. |
 | `suppression` | `test --json` root | Optional | Object | Omitted / absent when no mutants are suppressed. Contains `count` (integer) and `details` (array) when present. |
+| `skipped` | `list --json` root | Optional | Object | Present only with `--explain-skipped`. `total` (integer), `counts` (`unsupported_receiver`, `missing_type_evidence`, `unsupported_shape`, all always present), and `candidates`: objects with `file`, `function` (string or `null`), `line`, `column`, `method`, and `reason` (one of the three keys above). No source text. See [troubleshooting](troubleshooting.md#why-was-this-call-not-mutated). |
 | `mutant.id` | Mutant object | Required | String | Non-empty deterministic identifier (e.g. `"M0001"`). Never `null`. |
 | `mutant.operator` | Mutant object | Required | String | Non-empty operator code (e.g. `"AUTH-001"`). Never `null`. |
 | `mutant.file` | Mutant object | Required | String | Project-relative file path using forward slashes. Never `null`. |
