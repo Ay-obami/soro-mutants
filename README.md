@@ -150,6 +150,23 @@ receiver, missing type evidence, unsupported shape) and lists their locations
 without any source text. See
 [troubleshooting](docs/troubleshooting.md#why-was-this-call-not-mutated).
 
+Preview one mutant as a unified diff, without building or running anything:
+
+```bash
+cargo soro-mutants diff /path/to/project --id M0003
+```
+
+IDs come from `list` and depend on its selection flags, so pass the same
+`--package`, `--operator`, `--file`, `--function`, `--exclude-path`,
+changed-selection, and `--shard` flags to `diff` as to `list`. An ID that is not
+in that selection fails with exit 1 and prints nothing on stdout. The output
+names the project-relative path on both sides (`--- a/src/lib.rs`,
+`+++ b/src/lib.rs`) and holds one hunk with only the lines the edit touches, no
+context lines. Lines keep their exact bytes, including UTF-8 text and CRLF
+endings, and a missing final newline is marked the standard way. It can be
+applied with `git apply --unidiff-zero` (or `patch`). The source is only read,
+never written. Use `--output FILE` to write the diff to a file.
+
 Execute matching mutants:
 
 ```bash

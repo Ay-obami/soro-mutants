@@ -191,6 +191,52 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Print one discovered mutant as a unified diff without running any tests.
+    ///
+    /// Mutant IDs depend on the selection, so pass the same selection flags
+    /// that were given to `list`. The project is never modified.
+    Diff {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Mutant ID from `list` with the same selection flags, such as M0003.
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Only consider mutants in the specified Cargo workspace package (repeatable).
+        #[arg(short = 'p', long = "package", value_name = "SPEC")]
+        package: Vec<String>,
+        /// Only consider mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
+            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
+            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
+            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
+        ]))]
+        operator: Option<String>,
+        /// Exclude a project-relative file or directory glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
+        exclude_path: Vec<globset::Glob>,
+        /// Select shard INDEX/TOTAL (one-based), after discovery filters.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<Shard>,
+        /// Only consider mutants in source files ending with this path (repeatable: any of them).
+        #[arg(long, value_parser = parse_file_filter)]
+        file: Vec<String>,
+        /// Only consider mutants inside this function (repeatable: any of them).
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Vec<String>,
+        /// Restrict selection to these project-relative paths (repeatable).
+        #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
+        changed_file: Vec<PathBuf>,
+        /// Restrict selection to files changed against this Git revision.
+        #[arg(long, value_name = "REV", conflicts_with = "changed_file")]
+        diff_base: Option<String>,
+        /// With --diff-base, select only functions intersecting changed lines.
+        #[arg(long, requires = "diff_base")]
+        changed_functions: bool,
+        /// Write the diff to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Execute semantic mutants against a Cargo test suite.
     Test {
         /// Cargo project or workspace to mutate.
@@ -3916,6 +3962,54 @@ fn run() -> Result<()> {
                 );
             }
         }
+        Commands::Diff {
+            path,
+            id,
+            package,
+            operator,
+            exclude_path,
+            shard,
+            file,
+            function,
+            changed_file,
+            diff_base,
+            changed_functions,
+            output,
+        } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            let package_dirs = resolve_package_filter(&root, &package)?;
+            let Discovery { mutants, .. } = discover_mutants_detailed(
+                &root,
+                package_dirs.as_deref(),
+                operator.as_deref(),
+                &file,
+                &function,
+                &exclusion_set(exclude_path)?,
+            )?;
+            let mutants = filter_changed_mutants(
+                &root,
+                mutants,
+                &changed_file,
+                diff_base.as_deref(),
+                changed_functions,
+            )?;
+            let mutants = select_shard(mutants, shard);
+            let Some(mutant) = mutants.iter().find(|mutant| mutant.id == id) else {
+                bail!(
+                    "mutant {id:?} is not in the current selection ({} mutant(s)); IDs depend on the selection flags, so pass the same flags that were given to `list`",
+                    mutants.len()
+                );
+            };
+            // Read-only: the diff is built in memory and the source is never written.
+            let source = read_rust_source(&root.join(&mutant.file))?;
+            let diff = mutant_unified_diff(&source, mutant)?;
+            let mut report = report_writer(output.as_deref())?;
+            report.write_all(diff.as_bytes())?;
+        }
         Commands::Operators { json } => {
             if json {
                 println!(
@@ -7274,6 +7368,64 @@ fn apply_mutant(root: &Path, mutant: &Mutant) -> Result<()> {
     .with_context(|| format!("cannot apply {} at {}", mutant.id, mutant.file.display()))?;
     fs::write(path, mutated)?;
     Ok(())
+}
+
+/// Renders `mutant` as a unified diff against `source` (#372).
+///
+/// The diff names the project-relative path (forward slashes) on both sides
+/// and holds a single hunk with only the lines the edit touches: no context
+/// lines, so it shows the edit and nothing else. Every line keeps its exact
+/// bytes, including `\r\n` endings and non-ASCII text, and a final line
+/// without a newline is marked `\ No newline at end of file`. The edit is
+/// applied with the same checked replacement as a real run, so a stale or
+/// non-UTF-8-boundary span is an error rather than a wrong diff.
+fn mutant_unified_diff(source: &str, mutant: &Mutant) -> Result<String> {
+    let mutated = replace_source_range(
+        source,
+        mutant.start_byte,
+        mutant.end_byte,
+        &mutant.original,
+        &mutant.replacement,
+    )
+    .with_context(|| format!("cannot render {} at {}", mutant.id, mutant.file.display()))?;
+
+    let block_start = source[..mutant.start_byte]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let block_end = source[mutant.end_byte..]
+        .find('\n')
+        .map_or(source.len(), |index| mutant.end_byte + index + 1);
+    let old_block = &source[block_start..block_end];
+    let new_end = block_end + mutated.len() - source.len();
+    let new_block = &mutated[block_start..new_end];
+
+    let old_lines: Vec<&str> = old_block.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_block.split_inclusive('\n').collect();
+    let first_line = source[..block_start].matches('\n').count() + 1;
+    let range = |count: usize| {
+        if count == 0 {
+            format!("{},0", first_line - 1)
+        } else {
+            format!("{first_line},{count}")
+        }
+    };
+
+    let path = normalized_report_path(&mutant.file);
+    let mut diff = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{} +{} @@\n",
+        range(old_lines.len()),
+        range(new_lines.len())
+    );
+    for (prefix, lines) in [('-', &old_lines), ('+', &new_lines)] {
+        for line in lines.iter() {
+            diff.push(prefix);
+            diff.push_str(line);
+            if !line.ends_with('\n') {
+                diff.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(diff)
 }
 
 fn replace_source_range(

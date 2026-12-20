@@ -4,6 +4,7 @@ use std::process::Command;
 fn every_subcommand_exposes_help() {
     for command in [
         "list",
+        "diff",
         "test",
         "clean",
         "validate-corpus",
