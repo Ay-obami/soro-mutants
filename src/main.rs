@@ -1457,6 +1457,31 @@ struct LexicalScope {
     env_params: Vec<String>,
 }
 
+/// Splits an `if`/`while` condition into its top-level `&&` operands, left to
+/// right, when at least one operand is a `let` (a let chain). Returns `None`
+/// for a plain `if let`/`while let` and for conditions without `let`, which
+/// keep their existing handling.
+fn let_chain_operands(cond: &Expr) -> Option<Vec<&Expr>> {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                flatten(&binary.left, out);
+                flatten(&binary.right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+    if !matches!(cond, Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_))) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    flatten(cond, &mut operands);
+    operands
+        .iter()
+        .any(|operand| matches!(operand, Expr::Let(_)))
+        .then_some(operands)
+}
+
 fn pattern_names(pat: &Pat) -> Vec<String> {
     #[derive(Default)]
     struct Names(Vec<String>);
@@ -1737,6 +1762,33 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
+    }
+
+    /// Visits the operands of a `let` chain left to right. A `let` operand's
+    /// scrutinee is visited before its pattern binds, so `let Some(x) = x`
+    /// still reads the outer `x`; its bindings then shadow earlier names and,
+    /// for a simple `Some(binding)` over an `Option<Address>` parameter,
+    /// become Address candidates for the remaining operands and the body.
+    /// Boolean operands (guards) are visited in the scope built so far.
+    fn visit_let_chain_operands(&mut self, operands: &[&Expr]) {
+        for operand in operands {
+            let Expr::Let(let_expr) = operand else {
+                visit::visit_expr(self, operand);
+                continue;
+            };
+            visit::visit_expr(self, &let_expr.expr);
+            let option_address = receiver_ident(&let_expr.expr)
+                .is_some_and(|name| contains_ident(&self.address_option_params, &name));
+            for name in pattern_names(&let_expr.pat) {
+                self.shadow_name(&name);
+            }
+            if option_address {
+                if let Some(binding) = option_address_binding(&let_expr.pat) {
+                    self.address_params.push(binding);
+                }
+            }
+            visit::visit_pat(self, &let_expr.pat);
+        }
     }
 
     fn normalized_type(&self, ty: &Type) -> Type {
@@ -2462,6 +2514,13 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.body);
+            self.restore_scope(previous);
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let yields_address = receiver_ident(&let_expr.expr)
@@ -2542,6 +2601,19 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            // #360: each `&&` operand sees only the bindings introduced by the
+            // `let` operands before it. The then-branch sees all of them; the
+            // else-branch runs in the scope from before the `if`.
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.then_branch);
+            self.restore_scope(previous);
+            if let Some((_, else_expr)) = &node.else_branch {
+                visit::visit_expr(self, else_expr);
+            }
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let option_address = receiver_ident(&let_expr.expr)
