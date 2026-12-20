@@ -9,3 +9,5 @@
 /.ci-target/
 /.ci-fixture-target/
 /.single-offer-benchmark-target/
+config.bat
+node_modules

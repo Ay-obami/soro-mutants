@@ -3,6 +3,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import utils.transport
+import utils.session
 registry = subprocess.check_output(
     ["cargo", "run", "--quiet", "--locked", "--", "operators"], text=True
 )
