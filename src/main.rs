@@ -31,7 +31,7 @@ use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
 mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
+use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard};
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -152,7 +152,13 @@ enum Commands {
             "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
             "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
         ]))]
-        operator: Option<String>,
+        operator: Vec<String>,
+        /// Also exclude mutants produced by this operator ID (repeatable; validated against the registry).
+        #[arg(long = "exclude-operator", value_name = "ID", value_parser = parse_operator)]
+        exclude_operator: Vec<String>,
+        /// Skip test-only files, #[cfg(test)] modules and #[test] functions (see docs/operators.md).
+        #[arg(long)]
+        production_only: bool,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
@@ -198,7 +204,13 @@ enum Commands {
             "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
             "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
         ]))]
-        operator: Option<String>,
+        operator: Vec<String>,
+        /// Also exclude mutants produced by this operator ID (repeatable; validated against the registry).
+        #[arg(long = "exclude-operator", value_name = "ID", value_parser = parse_operator)]
+        exclude_operator: Vec<String>,
+        /// Skip test-only files, #[cfg(test)] modules and #[test] functions (see docs/operators.md).
+        #[arg(long)]
+        production_only: bool,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
@@ -2980,7 +2992,9 @@ fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()
 /// The active selection options, rendered for empty-selection diagnostics.
 struct SelectionFilters<'a> {
     package: &'a [String],
-    operator: Option<&'a str>,
+    operator: &'a [String],
+    exclude_operator: &'a [String],
+    production_only: bool,
     exclude_globs: Vec<String>,
     shard: Option<Shard>,
     file: Option<&'a str>,
@@ -2994,8 +3008,14 @@ impl SelectionFilters<'_> {
     fn discovery_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
         filters.extend(self.package.iter().map(|name| format!("--package {name}")));
-        if let Some(operator) = self.operator {
-            filters.push(format!("--operator {operator}"));
+        filters.extend(self.operator.iter().map(|operator| format!("--operator {operator}")));
+        filters.extend(
+            self.exclude_operator
+                .iter()
+                .map(|operator| format!("--exclude-operator {operator}")),
+        );
+        if self.production_only {
+            filters.push("--production-only".to_owned());
         }
         if let Some(file) = self.file {
             filters.push(format!("--file {file}"));
@@ -3087,6 +3107,8 @@ fn run() -> Result<()> {
             path,
             package,
             operator,
+            exclude_operator,
+            production_only,
             exclude_path,
             shard,
             file,
@@ -3101,10 +3123,14 @@ fn run() -> Result<()> {
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let operator_identity = selection_identity(&operator, &exclude_operator, production_only);
             let package_dirs = resolve_package_filter(&root, &package)?;
             let selection_filters = SelectionFilters {
                 package: &package,
-                operator: operator.as_deref(),
+                operator: &operator,
+                exclude_operator: &exclude_operator,
+                production_only,
                 exclude_globs: exclude_path
                     .iter()
                     .map(|glob| glob.glob().to_string())
@@ -3123,7 +3149,9 @@ fn run() -> Result<()> {
             } = discover_mutants_detailed(
                 &root,
                 package_dirs.as_deref(),
-                operator.as_deref(),
+                &operator,
+                &exclude_operator,
+                production_only,
                 file.as_deref(),
                 function.as_deref(),
                 &exclusion_set(exclude_path)?,
@@ -3161,7 +3189,7 @@ fn run() -> Result<()> {
                         ..list_report(
                             &mutants,
                             SelectionMetadata::capture(
-                                operator.as_deref(),
+                                operator_identity.as_deref(),
                                 file.as_deref(),
                                 function.as_deref(),
                                 shard,
@@ -3178,6 +3206,8 @@ fn run() -> Result<()> {
             path,
             package,
             operator,
+            exclude_operator,
+            production_only,
             exclude_path,
             shard,
             file,
@@ -3226,10 +3256,12 @@ fn run() -> Result<()> {
                     test_command = format!("cargo test -q {package_words}");
                 }
             }
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let operator_identity = selection_identity(&operator, &exclude_operator, production_only);
             let mut metadata = RunMetadata::capture(
                 &test_command,
                 timeouts,
-                operator.as_deref(),
+                operator_identity.as_deref(),
                 file.as_deref(),
                 function.as_deref(),
                 shard,
@@ -3250,7 +3282,9 @@ fn run() -> Result<()> {
                 .collect::<Vec<_>>();
             let selection_filters = SelectionFilters {
                 package: &package,
-                operator: operator.as_deref(),
+                operator: &operator,
+                exclude_operator: &exclude_operator,
+                production_only,
                 exclude_globs: exclude_globs.clone(),
                 shard,
                 file: file.as_deref(),
@@ -3266,7 +3300,9 @@ fn run() -> Result<()> {
             } = discover_mutants_detailed(
                 &root,
                 package_dirs.as_deref(),
-                operator.as_deref(),
+                &operator,
+                &exclude_operator,
+                production_only,
                 file.as_deref(),
                 function.as_deref(),
                 &exclusion_set(exclude_path)?,
@@ -3361,7 +3397,7 @@ fn run() -> Result<()> {
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
             };
             let result_identity = ResultCacheIdentity {
                 workspace_root: root.display().to_string(),
@@ -3373,7 +3409,7 @@ fn run() -> Result<()> {
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
                 file: file.clone(),
                 function: function.clone(),
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
@@ -5511,6 +5547,167 @@ fn read_rust_source(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
+const SUPPRESSED_BY_DIRECTIVE: &str = "source suppression directive";
+const DIRECTIVE_PREFIX: &str = "soro-mutants:";
+
+/// Rejects an operator that is both selected and excluded in one run.
+fn validate_operator_selection(operators: &[String], excluded: &[String]) -> Result<()> {
+    if let Some(operator) = operators.iter().find(|op| excluded.contains(*op)) {
+        bail!(
+            "operator {operator} is both selected with --operator and excluded with --exclude-operator; remove one of the two"
+        );
+    }
+    Ok(())
+}
+
+/// Stable label for cache identity and reports: sorted, deduplicated operator
+/// IDs, then any exclusions and the production-only profile. A single
+/// --operator with no other options yields the same label as before.
+fn selection_identity(operators: &[String], excluded: &[String], production_only: bool) -> Option<String> {
+    use std::collections::BTreeSet;
+
+    let selected: BTreeSet<&str> = operators.iter().map(String::as_str).collect();
+    let excluded_ids: BTreeSet<&str> = excluded.iter().map(String::as_str).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !selected.is_empty() {
+        parts.push(selected.into_iter().collect::<Vec<_>>().join(","));
+    }
+    if !excluded_ids.is_empty() {
+        parts.push(format!(
+            "exclude-operator={}",
+            excluded_ids.into_iter().collect::<Vec<_>>().join(",")
+        ));
+    }
+    if production_only {
+        parts.push("production-only".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+/// Test-only files: `tests/` or `test/` directories, `tests.rs`, `test.rs`,
+/// and `*_test.rs` / `*_tests.rs` files.
+fn is_test_only_path(relative: &Path) -> bool {
+    let in_test_dir = relative.components().any(|component| {
+        matches!(component.as_os_str().to_str(), Some("tests" | "test"))
+    });
+    let file_name = relative.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    in_test_dir
+        || file_name == "tests.rs"
+        || file_name == "test.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+}
+
+fn is_test_only_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if attr.path().is_ident("cfg") {
+        if let syn::Meta::List(list) = &attr.meta {
+            return list.tokens.to_string() == "test";
+        }
+    }
+    false
+}
+
+/// Inclusive line ranges of top-level `#[cfg(test)]` modules and `#[test]`
+/// functions. Nested items inside non-test modules are not inspected.
+fn test_only_line_ranges(file: &syn::File) -> Vec<(usize, usize)> {
+    use syn::spanned::Spanned;
+    file.items
+        .iter()
+        .filter_map(|item| {
+            let (attrs, span) = match item {
+                syn::Item::Mod(item) => (&item.attrs, item.span()),
+                syn::Item::Fn(item) => (&item.attrs, item.span()),
+                _ => return None,
+            };
+            attrs
+                .iter()
+                .any(is_test_only_attr)
+                .then(|| (span.start().line, span.end().line))
+        })
+        .collect()
+}
+
+/// Parses `allow(OPERATOR) reason: TEXT` after the directive prefix.
+fn parse_directive_operator(body: &str) -> std::result::Result<String, String> {
+    let rest = body
+        .strip_prefix("allow(")
+        .ok_or("expected allow(OPERATOR) reason: TEXT")?;
+    let (id, rest) = rest.split_once(')').ok_or("missing ')' after the operator ID")?;
+    let operator = parse_operator(id.trim())?;
+    let reason = rest
+        .trim_start()
+        .strip_prefix("reason:")
+        .ok_or("a 'reason: TEXT' clause is mandatory")?;
+    if reason.trim().is_empty() {
+        return Err("the reason text must not be empty".to_owned());
+    }
+    Ok(operator)
+}
+
+/// Collects `// soro-mutants: allow(OPERATOR) reason: TEXT` line comments.
+/// Each directive targets the next non-blank, non-comment line. Returns
+/// (target line, operator) pairs; malformed directives are errors.
+fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(usize, String)>> {
+    if !source.contains(DIRECTIVE_PREFIX) {
+        return Ok(Vec::new());
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let mut directives = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(comment) = line.trim_start().strip_prefix("//") else {
+            continue;
+        };
+        let Some(body) = comment.trim_start().strip_prefix(DIRECTIVE_PREFIX) else {
+            continue;
+        };
+        let location = format!("{}:{}", relative.display(), index + 1);
+        let operator = match parse_directive_operator(body.trim_start()) {
+            Ok(operator) => operator,
+            Err(reason) => bail!("{location}: malformed soro-mutants directive: {reason}"),
+        };
+        let target = lines
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, next)| {
+                let next = next.trim();
+                !next.is_empty() && !next.starts_with("//")
+            })
+            .map(|(target_index, _)| target_index + 1);
+        match target {
+            Some(target) => directives.push((target, operator)),
+            None => bail!("{location}: soro-mutants directive is not followed by a statement"),
+        }
+    }
+    Ok(directives)
+}
+
+/// Drops mutants whose operator and starting line match a directive in the same file.
+fn apply_suppression_directives(
+    mutants: Vec<Mutant>,
+    directives: &[(PathBuf, usize, String)],
+) -> (Vec<Mutant>, Vec<SuppressedMutant>) {
+    let mut retained = Vec::with_capacity(mutants.len());
+    let mut suppressed = Vec::new();
+    for mutant in mutants {
+        let directed = directives.iter().any(|(file, line, operator)| {
+            *file == mutant.file && *line == mutant.span.line && *operator == mutant.operator
+        });
+        if directed {
+            suppressed.push(SuppressedMutant {
+                operator: mutant.operator,
+                reason: SUPPRESSED_BY_DIRECTIVE,
+            });
+        } else {
+            retained.push(mutant);
+        }
+    }
+    (retained, suppressed)
+}
+
 fn discover_mutants_with_suppressions(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
@@ -5519,10 +5716,13 @@ fn discover_mutants_with_suppressions(
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<(Vec<Mutant>, Vec<SuppressedMutant>)> {
+    let operators: Vec<String> = operator.map(|o| vec![o.to_owned()]).unwrap_or_default();
     let discovery = discover_mutants_detailed(
         root,
         package_dirs,
-        operator,
+        &operators,
+        &[],
+        false,
         file_filter,
         function_filter,
         exclusions,
@@ -5550,7 +5750,9 @@ struct DiscoveryStats {
 fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
-    operator: Option<&str>,
+    operators: &[String],
+    excluded_operators: &[String],
+    production_only: bool,
     file_filter: Option<&str>,
     function_filter: Option<&str>,
     exclusions: &GlobSet,
@@ -5560,6 +5762,7 @@ fn discover_mutants_detailed(
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", root.display()))?;
     let mut mutants = Vec::new();
+    let mut directives: Vec<(PathBuf, usize, String)> = Vec::new();
 
     for entry in WalkDir::new(&root).into_iter().filter_entry(|entry| {
         if ignored_entry(entry, &root) {
@@ -5592,6 +5795,11 @@ fn discover_mutants_detailed(
             continue;
         }
 
+        if production_only
+            && is_test_only_path(entry.path().strip_prefix(&root).unwrap_or(entry.path()))
+        {
+            continue;
+        }
         let source = read_rust_source(entry.path())?;
         validate_source_nesting(&source, entry.path())?;
         let relative = entry
@@ -5611,14 +5819,35 @@ fn discover_mutants_detailed(
         // Resolve only explicit local pub use soroban_sdk re-exports inside
         // this parsed file. Never consult other modules, crates, or glob imports.
         sdk_reexports::normalize(&mut syntax);
+        let test_ranges = if production_only {
+            test_only_line_ranges(&syntax)
+        } else {
+            Vec::new()
+        };
+        directives.extend(
+            parse_suppression_directives(&source, &relative)?
+                .into_iter()
+                .map(|(line, operator)| (relative.clone(), line, operator)),
+        );
         let mut visitor = SemanticVisitor::new(&source, relative);
         visitor.visit_file(&syntax);
-        mutants.extend(visitor.mutants);
+        let mut file_mutants = visitor.mutants;
+        if production_only {
+            file_mutants.retain(|m| {
+                !test_ranges
+                    .iter()
+                    .any(|(start, end)| (*start..=*end).contains(&m.span.line))
+            });
+        }
+        mutants.extend(file_mutants);
     }
 
     stats.candidates = mutants.len();
-    if let Some(operator) = operator {
-        mutants.retain(|m| m.operator == operator);
+    if !operators.is_empty() {
+        mutants.retain(|m| operators.contains(&m.operator));
+    }
+    if !excluded_operators.is_empty() {
+        mutants.retain(|m| !excluded_operators.contains(&m.operator));
     }
     if let Some(file_filter) = file_filter {
         let normalized = file_filter.replace('\\', "/");
@@ -5637,7 +5866,9 @@ fn discover_mutants_detailed(
         });
     }
 
-    let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
+    let (mutants, directive_suppressed) = apply_suppression_directives(mutants, &directives);
+    let (mut mutants, mut suppressed) = suppress_equivalent_mutants(mutants);
+    suppressed.extend(directive_suppressed);
 
     // Total ordering must never inherit WalkDir's filesystem-dependent traversal order.
     // Keep the first four keys stable: IDs and shard assignments depend on them.
@@ -10129,5 +10360,63 @@ mod discovery_quality_regressions {
             );
         }
         assert!(in_memory(unrelated).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod selection_profile_tests {
+    use super::*;
+
+    #[test]
+    fn operator_union_label_is_sorted_and_deduplicated() {
+        let operators = vec![
+            "TOKEN-001".to_owned(),
+            "AUTH-001".to_owned(),
+            "TOKEN-001".to_owned(),
+        ];
+        assert_eq!(
+            selection_identity(&operators, &[], false).as_deref(),
+            Some("AUTH-001,TOKEN-001")
+        );
+        assert_eq!(
+            selection_identity(&["AUTH-001".to_owned()], &[], false).as_deref(),
+            Some("AUTH-001")
+        );
+        assert_eq!(selection_identity(&[], &[], false), None);
+    }
+
+    #[test]
+    fn exclude_operator_conflicting_with_selection_is_rejected() {
+        let operators = vec!["AUTH-001".to_owned()];
+        assert!(validate_operator_selection(&operators, &["AUTH-001".to_owned()]).is_err());
+        assert!(validate_operator_selection(&operators, &["TOKEN-001".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn production_only_skips_test_paths_and_test_items() {
+        assert!(is_test_only_path(Path::new("tests/foo.rs")));
+        assert!(is_test_only_path(Path::new("src/foo_tests.rs")));
+        assert!(!is_test_only_path(Path::new("src/foo.rs")));
+        let file = syn::parse_file(
+            "pub fn live() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n#[test]\nfn top() {}\n",
+        )
+        .expect("fixture should parse");
+        let ranges = test_only_line_ranges(&file);
+        assert_eq!(ranges.len(), 2);
+        assert!(!ranges.iter().any(|(start, end)| (*start..=*end).contains(&1)));
+        assert!(ranges.iter().any(|(start, end)| (*start..=*end).contains(&3)));
+    }
+
+    #[test]
+    fn suppression_directives_are_parsed_and_validated() {
+        let source = "fn a() {\n    // soro-mutants: allow(AUTH-001) reason: guard is intentional\n    check();\n}\n";
+        let parsed = parse_suppression_directives(source, Path::new("src/lib.rs"))
+            .expect("valid directive should parse");
+        assert_eq!(parsed, vec![(3, "AUTH-001".to_owned())]);
+
+        let missing_reason = "// soro-mutants: allow(AUTH-001)\nfn a() {}\n";
+        assert!(parse_suppression_directives(missing_reason, Path::new("src/lib.rs")).is_err());
+        let unknown_operator = "// soro-mutants: allow(NOPE-999) reason: x\nfn a() {}\n";
+        assert!(parse_suppression_directives(unknown_operator, Path::new("src/lib.rs")).is_err());
     }
 }
