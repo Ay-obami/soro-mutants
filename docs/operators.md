@@ -1,6 +1,16 @@
 # Operator Specification
 
 This document defines the semantic contract of the v0.1 mutation operators.
+
+## Selecting operators
+
+Pass a registry ID with `--operator`, for example `--operator AUTH-001`. IDs are
+case-sensitive and must match the built-in registry exactly. An unsupported ID
+exits with code 2 and is never rewritten to a suggested operator. When the input
+is close to one or more registry IDs, the error names those nearest IDs in
+lexicographic order. Otherwise it lists the stable valid ID set. Run
+`cargo soro-mutants operators` to print the current catalog.
+
 See the [Fixture Coverage Matrix](fixture-coverage-matrix.md) for full mapping of test fixtures across all operators.
 
 ## AUTH-001 — remove authorization

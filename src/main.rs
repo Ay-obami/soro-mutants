@@ -6,7 +6,9 @@ mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
 use cargo_soro_mutants::{
-    filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard},
+    filters::{
+        parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard,
+    },
     operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
     report::{
         self, escape_html, summary_by_file, summary_by_function, summary_by_operator,
@@ -16,6 +18,8 @@ use cargo_soro_mutants::{
     sampling::{self, SampleSpec, SamplingMetadata},
     workspace::PackageSelection,
 };
+use clap::builder::{PossibleValue, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
@@ -40,6 +44,43 @@ use syn::{
 use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
+/// Clap parser that accepts registry operator IDs and reports nearest matches.
+#[derive(Clone)]
+struct OperatorValueParser;
+
+impl TypedValueParser for OperatorValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let value = value.to_str().ok_or_else(|| {
+            clap::Error::raw(ErrorKind::InvalidUtf8, "operator ID must be valid UTF-8")
+        })?;
+        if value.is_empty() {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "a value is required for --operator <OPERATOR>",
+            ));
+        }
+        parse_operator(value).map_err(|message| {
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value {value:?} for --operator <OPERATOR>: {message}"),
+            )
+        })
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(
+            BUILTIN_OPERATOR_IDS.iter().copied().map(PossibleValue::new),
+        ))
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
 #[command(version)]
@@ -55,6 +96,13 @@ enum Runner {
     Nextest,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum DiagnosticsFormat {
+    #[default]
+    Human,
+    Json,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Discover semantic mutants without executing them.
@@ -66,7 +114,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(BUILTIN_OPERATOR_IDS))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -104,6 +152,9 @@ enum Commands {
         /// Write the selected text, count, or JSON report to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Discovery diagnostic format. `json` writes a machine-readable document to stderr.
+        #[arg(long, value_enum, default_value = "human")]
+        diagnostics: DiagnosticsFormat,
     },
     /// Execute semantic mutants against a Cargo test suite.
     Test {
@@ -114,7 +165,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(BUILTIN_OPERATOR_IDS))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -275,7 +326,7 @@ enum Commands {
     },
     /// Generate shell completion scripts on stdout.
     Completions {
-        /// Target shell (bash, zsh, or fish).
+        /// Target shell (bash, zsh, fish, or powershell).
         #[arg(value_enum)]
         shell: CompletionShell,
     },
@@ -286,6 +337,8 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 impl From<CompletionShell> for Shell {
@@ -294,6 +347,7 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Bash => Shell::Bash,
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
+            CompletionShell::PowerShell => Shell::PowerShell,
         }
     }
 }
@@ -2751,7 +2805,12 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::fatal(&error);
+            if error
+                .downcast_ref::<diagnostics::JsonDiagnosticsEmitted>()
+                .is_none()
+            {
+                diagnostics::fatal(&error);
+            }
             if error.downcast_ref::<BaselineFailure>().is_some() {
                 std::process::ExitCode::from(3)
             } else if error.downcast_ref::<ScoreThresholdFailure>().is_some() {
@@ -2789,88 +2848,107 @@ fn run() -> Result<()> {
             json,
             count_only,
             output,
+            diagnostics: diagnostic_format,
         } => {
             let sample = SampleSpec::from_options(sample, sample_seed);
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
-            let selection_filters = SelectionFilters {
-                package: &package,
-                operator: operator.as_deref(),
-                exclude_globs: exclude_path
-                    .iter()
-                    .map(|glob| glob.glob().to_string())
-                    .collect(),
-                shard,
-                sample,
-                file: file.as_deref(),
-                function: function.as_deref(),
-                changed_file: &changed_file,
-                diff_base: diff_base.as_deref(),
-                changed_functions,
-            };
-            let Discovery {
-                mutants,
-                suppressed,
-                stats,
-            } = discover_mutants_detailed(
-                &root,
-                package_dirs.as_deref(),
-                operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
-                &exclusion_set(exclude_path)?,
-            )?;
-            let after_discovery = mutants.len();
-            let mutants = filter_changed_mutants(
-                &root,
-                mutants,
-                &changed_file,
-                diff_base.as_deref(),
-                changed_functions,
-            )?;
-            let (mutants, sampling) = select_sample(mutants, sample);
-            let before_sharding = mutants.len();
-            let mutants = select_shard(mutants, shard);
-            if mutants.is_empty() {
-                diagnostics::report_empty_selection(&selection_filters.empty_selection(
-                    &root,
+            let json_diagnostics = diagnostic_format == DiagnosticsFormat::Json;
+            let requested_path = path.clone();
+            let outcome = (|| -> Result<()> {
+                let root = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot resolve {}", path.display()))?;
+                let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+                let selection_filters = SelectionFilters {
+                    package: &package,
+                    operator: operator.as_deref(),
+                    exclude_globs: exclude_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    shard,
+                    sample,
+                    file: file.as_deref(),
+                    function: function.as_deref(),
+                    changed_file: &changed_file,
+                    diff_base: diff_base.as_deref(),
+                    changed_functions,
+                };
+                let Discovery {
+                    mutants,
+                    suppressed,
                     stats,
-                    after_discovery,
-                    before_sharding,
-                ));
-            }
-            let mut report = report_writer(output.as_deref())?;
-            if count_only {
-                writeln!(report, "{}", mutants.len())?;
-            } else if json {
-                writeln!(
-                    report,
-                    "{}",
-                    serde_json::to_string_pretty(&ListReport {
-                        suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
-                            count: suppressed.len(),
-                            details: &suppressed,
-                        }),
-                        ..list_report(
-                            &mutants,
-                            SelectionMetadata::capture(
-                                operator.as_deref(),
-                                file.as_deref(),
-                                function.as_deref(),
-                                shard,
-                                sampling,
-                            ),
-                        )
-                    })?
+                } = discover_mutants_detailed(
+                    &root,
+                    package_dirs.as_deref(),
+                    operator.as_deref(),
+                    file.as_deref(),
+                    function.as_deref(),
+                    &exclusion_set(exclude_path)?,
                 )?;
-            } else {
-                print_mutants(&mut report, &mutants)?;
-                if let Some(sampling) = &sampling {
-                    writeln!(report, "Sample: {}", sampling.summary())?;
+                let after_discovery = mutants.len();
+                let mutants = filter_changed_mutants(
+                    &root,
+                    mutants,
+                    &changed_file,
+                    diff_base.as_deref(),
+                    changed_functions,
+                )?;
+                let (mutants, sampling) = select_sample(mutants, sample);
+                let after_changed = mutants.len();
+                let mutants = select_shard(mutants, shard);
+                let selection =
+                    selection_filters.empty_selection(&root, stats, after_discovery, after_changed);
+                if json_diagnostics {
+                    diagnostics::emit_json_report(&diagnostics::discovery_diagnostics(
+                        &selection,
+                        mutants.is_empty(),
+                    ))?;
+                } else if mutants.is_empty() {
+                    diagnostics::report_empty_selection(&selection);
                 }
-                print_suppression_summary(&mut report, &suppressed)?;
+                let mut report = report_writer(output.as_deref())?;
+                if count_only {
+                    writeln!(report, "{}", mutants.len())?;
+                } else if json {
+                    writeln!(
+                        report,
+                        "{}",
+                        serde_json::to_string_pretty(&ListReport {
+                            suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                                count: suppressed.len(),
+                                details: &suppressed,
+                            }),
+                            ..list_report(
+                                &mutants,
+                                SelectionMetadata::capture(
+                                    operator.as_deref(),
+                                    file.as_deref(),
+                                    function.as_deref(),
+                                    shard,
+                                    sampling,
+                                ),
+                            )
+                        })?
+                    )?;
+                } else {
+                    print_mutants(&mut report, &mutants)?;
+                    if let Some(sampling) = &sampling {
+                        writeln!(report, "Sample: {}", sampling.summary())?;
+                    }
+                    print_suppression_summary(&mut report, &suppressed)?;
+                }
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => {}
+                Err(error) if json_diagnostics => {
+                    diagnostics::emit_json_report(&diagnostics::fatal_discovery_diagnostics(
+                        &error,
+                        &requested_path,
+                    ))?;
+                    return Err(diagnostics::JsonDiagnosticsEmitted.into());
+                }
+                Err(error) => return Err(error),
             }
         }
         Commands::Test {

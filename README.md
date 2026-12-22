@@ -88,7 +88,7 @@ The installed binary follows Cargo's subcommand convention, so it can be invoked
 
 ### Shell completions
 
-Generate completions directly from the CLI's Clap command definition (Bash, Zsh, and Fish):
+Generate completions directly from the CLI's Clap command definition (Bash, Zsh, Fish, and PowerShell):
 
 ```bash
 # Bash: load for the current session
@@ -104,6 +104,19 @@ cargo soro-mutants completions fish > ~/.config/fish/completions/cargo-soro-muta
 ```
 
 Create the Fish completions directory first if it does not exist. The generated scripts complete the executable `cargo-soro-mutants` (which Cargo invokes through `cargo soro-mutants`). They are not checked into the repository.
+
+PowerShell (Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Load for the current session
+cargo soro-mutants completions powershell | Out-String | Invoke-Expression
+
+# Persist: append to your profile (create it first if needed)
+New-Item -ItemType File -Force -Path $PROFILE | Out-Null
+cargo soro-mutants completions powershell >> $PROFILE
+```
+
+The PowerShell script is produced by the same `clap_complete` generator as the other shells and registers a native `Register-ArgumentCompleter` for `cargo-soro-mutants`. Limitations: like the other generated scripts it completes the `cargo-soro-mutants` executable name, not the `cargo soro-mutants` subcommand form; values such as operator IDs are offered, but file-path arguments fall back to PowerShell's default path completion. The shell name is case-sensitive on the command line (`powershell`).
 
 Set `NO_COLOR` (for example, `NO_COLOR=1 cargo soro-mutants --help`) to disable
 ANSI color in Soro Mutants output, including help and argument errors. Any value,
@@ -399,7 +412,15 @@ Treat these as command-level statuses, not codes for individual mutant outcomes.
 
 Both `list` and `test` validate `--operator` before accessing the project. IDs are
 case-sensitive: `AUTH-001`, `AUTH-002`, `EVENT-001`, `TOKEN-001`, and `TTL-001`.
-Unknown IDs exit with code 2 and list valid IDs; a valid ID with no matches succeeds.
+Unknown IDs exit with code 2. Close typos such as `AUTH-009` include nearest
+registry IDs; otherwise the error lists the stable valid ID set. Run
+`cargo soro-mutants operators` to discover the current IDs. A valid ID with no
+matches succeeds.
+
+`list --diagnostics json` writes a versioned diagnostic document to stderr while
+keeping the default human-readable notes and warnings unchanged. Each diagnostic
+has a stable `code`, a `message`, and a `path` when a project-relative file is
+relevant. See [JSON output compatibility](docs/json-output.md#discovery-diagnostics).
 
 Exclude generated or vendored sources from discovery with repeatable globs:
 

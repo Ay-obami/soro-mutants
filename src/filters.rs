@@ -10,12 +10,18 @@ use std::str::FromStr;
 /// Built-in operator IDs, re-exported from the authoritative registry.
 pub use crate::operators::BUILTIN_OPERATOR_IDS as KNOWN_OPERATOR_IDS;
 
+/// Maximum edit distance treated as a close operator-ID match.
+const OPERATOR_SUGGESTION_DISTANCE: usize = 2;
+/// Inputs longer than this skip nearest-match scoring and fall back to the full ID list.
+const OPERATOR_SUGGESTION_INPUT_LIMIT: usize = 64;
+
 /// Structured error returned when CLI filter parsing fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterParseError {
     /// The specified operator ID is not recognized.
     UnknownOperator {
         requested: String,
+        suggestions: Vec<&'static str>,
         valid: Vec<&'static str>,
     },
     /// The exclusion glob is malformed or invalid.
@@ -31,9 +37,24 @@ pub enum FilterParseError {
 impl fmt::Display for FilterParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownOperator { requested, valid } => {
-                let list = valid.join(", ");
-                write!(f, "unknown operator ID {requested:?}; valid IDs: {list}")
+            Self::UnknownOperator {
+                requested,
+                suggestions,
+                valid,
+            } => {
+                if suggestions.is_empty() {
+                    let list = valid.join(", ");
+                    write!(
+                        f,
+                        "unknown operator ID {requested:?} is not recognized; valid IDs: {list}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "unknown operator ID {requested:?} is not recognized; did you mean {}?",
+                        suggestions.join(", ")
+                    )
+                }
             }
             Self::InvalidExcludeGlob { glob, details } => {
                 write!(f, "invalid exclude-path glob {glob:?}: {details}")
@@ -56,6 +77,58 @@ impl fmt::Display for FilterParseError {
 
 impl std::error::Error for FilterParseError {}
 
+/// Return registry IDs that are close to `requested`, in stable lexicographic order.
+///
+/// Matching is case-insensitive and uses Levenshtein distance against
+/// [`KNOWN_OPERATOR_IDS`]. Only IDs within [`OPERATOR_SUGGESTION_DISTANCE`] of the
+/// nearest match are returned. Distant or oversized input yields an empty list so
+/// callers can fall back to the full registry.
+pub fn nearest_operator_ids(requested: &str) -> Vec<&'static str> {
+    if requested.chars().count() > OPERATOR_SUGGESTION_INPUT_LIMIT {
+        return Vec::new();
+    }
+
+    let needle = requested.to_ascii_uppercase();
+    let mut scored: Vec<(usize, &'static str)> = KNOWN_OPERATOR_IDS
+        .iter()
+        .copied()
+        .map(|id| (edit_distance(&needle, id), id))
+        .collect();
+    scored.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(right.1)));
+
+    let Some(&(best, _)) = scored.first() else {
+        return Vec::new();
+    };
+    if best > OPERATOR_SUGGESTION_DISTANCE {
+        return Vec::new();
+    }
+
+    let mut suggestions: Vec<&'static str> = scored
+        .into_iter()
+        .filter(|(distance, _)| *distance == best)
+        .map(|(_, id)| id)
+        .collect();
+    suggestions.sort_unstable();
+    suggestions
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+
+    for (i, left_ch) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, right_ch) in right.iter().enumerate() {
+            let substitution = previous[j] + usize::from(left_ch != right_ch);
+            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
 /// Parse and validate an operator ID against known built-in operators.
 pub fn parse_operator(value: &str) -> Result<String, String> {
     if KNOWN_OPERATOR_IDS.contains(&value) {
@@ -63,6 +136,7 @@ pub fn parse_operator(value: &str) -> Result<String, String> {
     } else {
         Err(FilterParseError::UnknownOperator {
             requested: value.to_owned(),
+            suggestions: nearest_operator_ids(value),
             valid: KNOWN_OPERATOR_IDS.to_vec(),
         }
         .to_string())
@@ -228,4 +302,58 @@ pub fn fuzz_parse_all_filters(input: &str) {
     let _ = parse_shard(input);
     let _ = parse_file_filter(input);
     let _ = parse_function_filter(input);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_typo_suggests_registry_ids_in_stable_order() {
+        let suggestions = nearest_operator_ids("AUTH-009");
+        assert_eq!(
+            suggestions,
+            vec![
+                "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007"
+            ]
+        );
+        let error = parse_operator("AUTH-009").unwrap_err();
+        assert!(error.contains("unknown operator ID \"AUTH-009\" is not recognized"));
+        assert!(error.contains(
+            "did you mean AUTH-001, AUTH-002, AUTH-003, AUTH-004, AUTH-005, AUTH-006, AUTH-007?"
+        ));
+        assert!(!error.contains("CALL-001"));
+    }
+
+    #[test]
+    fn distant_unknown_id_lists_valid_ids_without_inventing_matches() {
+        assert!(nearest_operator_ids("NOT-A-REAL-OP").is_empty());
+        let error = parse_operator("NOT-A-REAL-OP").unwrap_err();
+        assert!(error.contains("unknown operator ID \"NOT-A-REAL-OP\" is not recognized"));
+        assert!(error.contains("valid IDs: AUTH-001"));
+        assert!(error.contains("TTL-003"));
+        assert!(!error.contains("did you mean"));
+        for id in KNOWN_OPERATOR_IDS {
+            assert!(error.contains(id), "missing registry id {id} in {error}");
+        }
+    }
+
+    #[test]
+    fn suggestion_order_is_stable_across_repeated_calls() {
+        assert_eq!(
+            nearest_operator_ids("AUTH-009"),
+            nearest_operator_ids("AUTH-009")
+        );
+        assert_eq!(
+            parse_operator("AUTH-009").unwrap_err(),
+            parse_operator("AUTH-009").unwrap_err()
+        );
+    }
+
+    #[test]
+    fn valid_operator_ids_are_accepted_unchanged() {
+        for id in KNOWN_OPERATOR_IDS {
+            assert_eq!(parse_operator(id).unwrap(), *id);
+        }
+    }
 }

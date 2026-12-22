@@ -101,6 +101,42 @@ When a test run matches no mutants, an empty results array is emitted with compl
 }
 ```
 
+## Discovery diagnostics
+
+`list --diagnostics json` is opt-in. Stdout keeps the usual text, count, or
+`--json` mutant report. Stderr then contains only this document:
+
+```json
+{
+  "schema_version": 1,
+  "diagnostics": [
+    {
+      "code": "malformed_source",
+      "message": "Rust source file could not be parsed and was skipped: src/lib.rs",
+      "path": "src/lib.rs"
+    },
+    {
+      "code": "empty_selection",
+      "message": "no supported Soroban mutation sites were found in 1 scanned Rust source file(s); this is a valid empty result, not a discovery failure",
+      "path": null
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer diagnostic schema, currently `1`. |
+| `diagnostics` | Deterministically ordered array. Empty when discovery succeeds with matches and no skipped files. |
+| `code` | Stable identifier: `malformed_source`, `empty_selection`, `no_source_files`, or `invalid_discovery_input`. |
+| `message` | Human-readable explanation. |
+| `path` | Project-relative file path when the diagnostic is about one source file, the user-supplied project path for invalid discovery input, otherwise `null`. |
+
+The default `--diagnostics human` mode is unchanged. JSON diagnostics never mix
+`error:` / `warning:` / `note:` prose into the JSON stream. Discovery failures
+still exit nonzero; empty selections remain successful unless another command
+rule fails the run. `list` remains discovery-only and does not modify sources.
+
 ## Sampling fields
 
 With `--sample COUNT --sample-seed SEED`, `list` and `test` add `metadata.sampling`. It is absent otherwise.

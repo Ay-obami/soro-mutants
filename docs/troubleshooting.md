@@ -8,7 +8,7 @@ underlying test command from that project subdirectory.
 
 | Symptom | Check | Next step |
 | --- | --- | --- |
-| Invalid argument (exit 2) | Run `cargo soro-mutants test --help`. | Check operator IDs, glob syntax, mutually exclusive output modes, and one-based shard numbers. |
+| Invalid argument (exit 2) | Run `cargo soro-mutants test --help`. | Check operator IDs, glob syntax, mutually exclusive output modes, and one-based shard numbers. Close `--operator` typos include nearest registry IDs; otherwise the error lists valid IDs. `cargo soro-mutants operators` prints the catalog. |
 | Project path cannot be resolved (exit 1) | Check the path from the shell's working directory and confirm it points to the intended Cargo project or workspace. | Use an absolute path if the caller's working directory varies. Check that the project and test subdirectory are readable. |
 | Filesystem path too long (exit 1) | Check the path printed in the copy or directory creation diagnostic. | Move the checkout nearer the filesystem root or choose a shorter `--target-dir` (where applicable); keep directory nesting and filenames short. |
 | No matching mutants (usually exit 0) | Read the `note:` and `warning:` lines on stderr, then run `cargo soro-mutants list . --count-only` and add your filters one at a time. | See [empty selections](#empty-selections). An empty selection skips the baseline. A positive score threshold on an empty selection exits 4. |
@@ -56,7 +56,9 @@ A run whose selection is empty exits 0, skips the baseline, and prints the
 usual empty report on stdout (`No matching Soroban semantic mutants found.`,
 `Discovered 0 semantic mutants`, `0` for `--count-only`, or an empty JSON,
 Markdown, HTML, or SARIF report). Stderr then explains why, and distinguishes a
-valid empty result from a discovery problem:
+valid empty result from a discovery problem. Scripts that should not parse this
+prose can pass `list --diagnostics json` and read the versioned diagnostic
+document described in [JSON output compatibility](json-output.md#discovery-diagnostics):
 
 | Stderr line | Meaning |
 | --- | --- |
