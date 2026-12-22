@@ -205,7 +205,7 @@ Use `--html` to generate one self-contained HTML file with inline CSS, no script
 cargo soro-mutants test /path/to/project --html --output mutation-report.html
 ```
 
-The report includes outcome counts, semantic score, a per-operator breakdown, and each mutant's status, location, description, original code, and replacement code. Source and descriptions are HTML-escaped. `--html`, `--markdown`, and `--json` are mutually exclusive. With no `--output`, the HTML is written to stdout; empty successful runs still produce a valid HTML page.
+The report includes outcome counts, semantic score, a per-operator breakdown, accessible script-free operator and outcome filters with visible total and filtered counts, and each mutant's status, location, description, and expandable inline original-versus-mutant diff. Source and descriptions are HTML-escaped so hostile HTML renders strictly as text. `--html`, `--markdown`, `--json`, `--sarif`, `--csv`, and `--junit` are mutually exclusive. With no `--output`, the HTML is written to stdout; empty successful runs still produce a valid HTML page. See [HTML report contract](docs/html-report.md).
 
 To retain reports from GitHub Actions, run `cargo soro-mutants test . --html --output mutation-report.html`, then add an artifact upload step (set `if: always()` if you need reports from failed score thresholds):
 
@@ -218,6 +218,26 @@ To retain reports from GitHub Actions, run `cargo soro-mutants test . --html --o
 ```
 
 Download and open the artifact locally in a browser; no dashboard or web server is necessary.
+
+### CSV result tables
+
+Use `--csv` to emit an RFC 4180 CSV result table with deterministic ordering, stable mutant fingerprints, source locations, outcomes, and quoted multi-line edits:
+
+```bash
+cargo soro-mutants test /path/to/project --csv --output mutation-results.csv
+```
+
+See [CSV report contract](docs/csv-report.md).
+
+### JUnit XML reports
+
+Use `--junit` to emit a JUnit XML report for CI dashboards. Surviving mutants map to `<failure>`, `TIMEOUT` maps to `<error>`, and `UNVIABLE` maps to `<skipped>` so infrastructure outcomes are never counted as kills:
+
+```bash
+cargo soro-mutants test /path/to/project --junit --output mutation-results.xml
+```
+
+See [JUnit XML report contract](docs/junit-report.md).
 
 ### GitHub Actions job summary
 

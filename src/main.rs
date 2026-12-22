@@ -261,8 +261,14 @@ enum Commands {
         #[arg(long, conflicts_with = "json")]
         html: bool,
         /// Emit SARIF 2.1.0 code-scanning results for surviving mutants.
-        #[arg(long, conflicts_with_all = ["json", "markdown", "html"])]
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "csv", "junit"])]
         sarif: bool,
+        /// Emit an RFC 4180 CSV result table for offline analysis.
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "sarif", "junit"])]
+        csv: bool,
+        /// Emit a JUnit XML report for mutation testing CI dashboards.
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "sarif", "csv"])]
+        junit: bool,
         /// Emit GitHub Actions warning annotations for surviving mutants on stderr.
         #[arg(long)]
         github_annotations: bool,
@@ -3199,6 +3205,8 @@ fn run() -> Result<()> {
             markdown,
             html,
             sarif,
+            csv,
+            junit,
             github_annotations,
             github_summary,
             min_score,
@@ -3319,6 +3327,10 @@ fn run() -> Result<()> {
                     print_html_report(&mut report, &[])?;
                 } else if sarif {
                     print_sarif_report(&mut report, &[])?;
+                } else if csv {
+                    print_csv_report(&mut report, &[])?;
+                } else if junit {
+                    print_junit_report(&mut report, &[])?;
                 } else {
                     if let Some(run_timing) = metadata.timing {
                         writeln!(
@@ -3442,7 +3454,8 @@ fn run() -> Result<()> {
                 .as_deref()
                 .map(|dir| root.join(dir))
                 .unwrap_or_else(|| root.clone());
-            let text_progress = !json && !markdown && !html && !sarif && !no_progress;
+            let text_progress =
+                !json && !markdown && !html && !sarif && !csv && !junit && !no_progress;
             if text_progress {
                 writeln!(
                     report,
@@ -3656,6 +3669,10 @@ fn run() -> Result<()> {
                 print_html_report(&mut report, &results)?;
             } else if sarif {
                 print_sarif_report(&mut report, &results)?;
+            } else if csv {
+                print_csv_report(&mut report, &results)?;
+            } else if junit {
+                print_junit_report(&mut report, &results)?;
             } else {
                 if let Some(run_timing) = metadata.timing {
                     writeln!(
@@ -3671,7 +3688,7 @@ fn run() -> Result<()> {
                 print_summary(&mut report, &results)?;
                 print_suppression_summary(&mut report, &suppressed)?;
             }
-            if !suppressed.is_empty() && (markdown || html || sarif) {
+            if !suppressed.is_empty() && (markdown || html || sarif || csv || junit) {
                 print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
             }
             if github_annotations {
@@ -7289,6 +7306,153 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn mutant_location(mutant: &Mutant) -> String {
+    let path = normalized_report_path(&mutant.file);
+    if mutant.span.line == mutant.span.end_line {
+        format!("{path}:{}", mutant.span.line)
+    } else {
+        format!(
+            "{path}:{}:{}-{}:{}",
+            mutant.span.line, mutant.span.column, mutant.span.end_line, mutant.span.end_column
+        )
+    }
+}
+
+fn mutant_fingerprint(mutant: &Mutant) -> String {
+    let mut hasher = DeterministicHasher::new();
+    hasher.write_str(&mutant.operator);
+    hasher.write_str(&normalized_report_path(&mutant.file));
+    hasher.write_str(&mutant.span.line.to_string());
+    hasher.write_str(&mutant.span.column.to_string());
+    hasher.write_str(&mutant.span.end_line.to_string());
+    hasher.write_str(&mutant.span.end_column.to_string());
+    hasher.write_str(&mutant.original);
+    hasher.write_str(&mutant.replacement);
+    hasher.hex()
+}
+
+fn sorted_results(results: &[MutantResult]) -> Vec<&MutantResult> {
+    let mut ordered: Vec<&MutantResult> = results.iter().collect();
+    ordered.sort_by(|a, b| {
+        let ma = &a.mutant;
+        let mb = &b.mutant;
+        (
+            normalized_report_path(&ma.file),
+            ma.span.line,
+            ma.span.column,
+            ma.span.end_line,
+            ma.span.end_column,
+            ma.operator.as_str(),
+            ma.id.as_str(),
+            mutant_fingerprint(ma),
+        )
+            .cmp(&(
+                normalized_report_path(&mb.file),
+                mb.span.line,
+                mb.span.column,
+                mb.span.end_line,
+                mb.span.end_column,
+                mb.operator.as_str(),
+                mb.id.as_str(),
+                mutant_fingerprint(mb),
+            ))
+    });
+    ordered
+}
+
+struct InlineDiff<'a> {
+    prefix: &'a str,
+    removed: &'a str,
+    added: &'a str,
+    suffix: &'a str,
+}
+
+fn compute_inline_diff<'a>(original: &'a str, replacement: &'a str) -> InlineDiff<'a> {
+    let prefix_len = original
+        .chars()
+        .zip(replacement.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let orig_rem = &original[prefix_len..];
+    let repl_rem = &replacement[prefix_len..];
+    let suffix_len = orig_rem
+        .chars()
+        .rev()
+        .zip(repl_rem.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let orig_mid_end = orig_rem.len() - suffix_len;
+    let repl_mid_end = repl_rem.len() - suffix_len;
+    InlineDiff {
+        prefix: &original[..prefix_len],
+        removed: &orig_rem[..orig_mid_end],
+        added: &repl_rem[..repl_mid_end],
+        suffix: &orig_rem[orig_mid_end..],
+    }
+}
+
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{09}' | '\u{0A}' | '\u{0D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn escape_xml_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+fn escape_csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        value.to_owned()
+    }
+}
+
 fn print_html_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
     use std::collections::BTreeMap;
 
@@ -7304,6 +7468,11 @@ fn print_html_report(report: &mut dyn Write, results: &[MutantResult]) -> Result
         counts[index] += 1;
         by_operator.entry(&result.mutant.operator).or_default()[index] += 1;
     }
+    let operator_indices: BTreeMap<&str, usize> = by_operator
+        .keys()
+        .enumerate()
+        .map(|(idx, &op)| (op, idx))
+        .collect();
     let viable = counts[0] + counts[1];
     let score = if viable == 0 {
         0.0
@@ -7325,11 +7494,41 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: .55rem; border-bottom: 1px solid #dce4e9; text-align: left; }
 th { background: #edf2f5; }
 article { border-top: 1px solid #dce4e9; padding: 1rem 0; }
-pre { overflow-x: auto; padding: .75rem; background: #f1f4f5; border-radius: 6px; }
+pre { overflow-x: auto; padding: .75rem; background: #f1f4f5; border-radius: 6px; margin: .35rem 0 .75rem; }
 small { color: #516577; }
+.filters { display: grid; gap: .75rem; margin: .75rem 0 1rem; }
+.filter-group { border: 1px solid #dce4e9; border-radius: 8px; padding: .6rem .9rem; margin: 0; display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; }
+.filter-group legend { font-weight: 600; padding: 0 .35rem; font-size: .95rem; }
+.filter-option { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; font-size: .92rem; padding: .15rem .3rem; border-radius: 4px; }
+.filter-option input { margin: 0; }
+.filter-option input:focus-visible { outline: 2px solid #0b5cad; outline-offset: 2px; }
+.filter-hint { margin: 0; font-size: .85rem; color: #516577; }
+.mutant-results { display: flex; flex-direction: column; counter-reset: visible-mutants; }
+.mutant-results > .filter-status { order: -1; margin: 0 0 .75rem; padding: .5rem .75rem; background: #edf2f5; border-radius: 6px; font-size: .95rem; font-weight: 600; }
+.filtered-count::after { content: counter(visible-mutants); }
+.mutant-list > article.mutant { counter-increment: visible-mutants; }
+.report:has(#filter-outcome-killed:checked) .mutant-list > article.mutant:not([data-outcome="KILLED"]),
+.report:has(#filter-outcome-survived:checked) .mutant-list > article.mutant:not([data-outcome="SURVIVED"]),
+.report:has(#filter-outcome-unviable:checked) .mutant-list > article.mutant:not([data-outcome="UNVIABLE"]),
+.report:has(#filter-outcome-timeout:checked) .mutant-list > article.mutant:not([data-outcome="TIMEOUT"]) { display: none; }
+"#.as_bytes())?;
+    for idx in 0..operator_indices.len() {
+        writeln!(
+            report,
+            ".report:has(#filter-op-{idx}:checked) .mutant-list > article.mutant:not([data-op-idx=\"{idx}\"]) {{ display: none; }}"
+        )?;
+    }
+    report.write_all(r#"details.mutant-diff { margin-top: .5rem; border: 1px solid #dce4e9; border-radius: 6px; padding: .5rem .75rem; background: #fafbfc; }
+details.mutant-diff > summary { cursor: pointer; font-weight: 600; }
+details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outline-offset: 2px; border-radius: 4px; }
+.diff-view { margin-top: .5rem; }
+.diff-label { margin: .5rem 0 .2rem; font-size: .9rem; font-weight: 600; }
+.diff-del { background: #fde8e8; color: #7a1c1c; text-decoration: line-through; padding: 0 .15rem; border-radius: 3px; }
+.diff-ins { background: #e6f4ea; color: #13552b; text-decoration: underline; padding: 0 .15rem; border-radius: 3px; }
 </style>
 </head>
 <body>
+<main class="report">
 <h1>Soro Mutants Report</h1>
 <section><h2>Summary</h2>
 <table><thead><tr><th>Metric</th><th>Count</th></tr></thead><tbody>
@@ -7349,7 +7548,7 @@ small { color: #516577; }
         counts[0]
     )?;
     writeln!(report, "<section><h2>By operator</h2><table><thead><tr><th>Operator</th><th>Killed</th><th>Survived</th><th>Unviable</th><th>Timeout</th></tr></thead><tbody>")?;
-    for (operator, values) in by_operator {
+    for (operator, values) in &by_operator {
         writeln!(
             report,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -7362,39 +7561,310 @@ small { color: #516577; }
     }
     writeln!(
         report,
-        "</tbody></table></section><section><h2>Mutant details</h2>"
+        "</tbody></table></section><section aria-label=\"Mutant details\"><h2>Mutant details</h2>"
     )?;
     if results.is_empty() {
         writeln!(report, "<p>No matching mutants.</p>")?;
-    }
-    for result in results {
-        let mutant = &result.mutant;
-        let location = if mutant.span.line == mutant.span.end_line {
-            format!("{}:{}", mutant.file.display(), mutant.span.line)
-        } else {
-            format!(
-                "{}:{}:{}-{}:{}",
-                mutant.file.display(),
-                mutant.span.line,
-                mutant.span.column,
-                mutant.span.end_line,
-                mutant.span.end_column
-            )
-        };
+    } else {
         writeln!(
             report,
-            "<article><h3>{} — {} — {}</h3><small>{} (function: {})</small><p>{}</p><p>Original</p><pre><code>{}</code></pre><p>Replacement</p><pre><code>{}</code></pre></article>",
-            escape_html(&mutant.id),
-            escape_html(&mutant.operator),
-            outcome_label(&result.outcome),
-            escape_html(&location),
-            escape_html(mutant.function.as_deref().unwrap_or("unknown")),
-            escape_html(&mutant.description),
-            escape_html(&mutant.original),
-            escape_html(&mutant.replacement)
+            "<form class=\"filters\" aria-label=\"Filter mutants\">"
+        )?;
+        writeln!(
+            report,
+            "<fieldset class=\"filter-group\"><legend>Filter by outcome</legend>"
+        )?;
+        writeln!(
+            report,
+            "<label class=\"filter-option\" for=\"filter-outcome-all\"><input type=\"radio\" id=\"filter-outcome-all\" name=\"outcome\" value=\"ALL\" checked>All outcomes ({})</label>",
+            results.len()
+        )?;
+        for (id_suffix, value, label, count) in [
+            ("killed", "KILLED", "KILLED", counts[0]),
+            ("survived", "SURVIVED", "SURVIVED", counts[1]),
+            ("unviable", "UNVIABLE", "UNVIABLE", counts[2]),
+            ("timeout", "TIMEOUT", "TIMEOUT", counts[3]),
+        ] {
+            writeln!(
+                report,
+                "<label class=\"filter-option\" for=\"filter-outcome-{id_suffix}\"><input type=\"radio\" id=\"filter-outcome-{id_suffix}\" name=\"outcome\" value=\"{value}\">{label} ({count})</label>"
+            )?;
+        }
+        writeln!(report, "</fieldset>")?;
+        writeln!(
+            report,
+            "<fieldset class=\"filter-group\"><legend>Filter by operator</legend>"
+        )?;
+        writeln!(
+            report,
+            "<label class=\"filter-option\" for=\"filter-op-all\"><input type=\"radio\" id=\"filter-op-all\" name=\"operator\" value=\"ALL\" checked>All operators ({})</label>",
+            results.len()
+        )?;
+        for (operator, values) in &by_operator {
+            let idx = operator_indices[operator];
+            let total = values.iter().sum::<usize>();
+            let escaped_op = escape_html(operator);
+            writeln!(
+                report,
+                "<label class=\"filter-option\" for=\"filter-op-{idx}\"><input type=\"radio\" id=\"filter-op-{idx}\" name=\"operator\" value=\"{escaped_op}\">{escaped_op} ({total})</label>"
+            )?;
+        }
+        writeln!(report, "</fieldset>")?;
+        writeln!(
+            report,
+            "<p class=\"filter-hint\">Use Tab to switch filter groups and arrow keys to select a filter.</p></form>"
+        )?;
+        writeln!(
+            report,
+            "<div class=\"mutant-results\"><div class=\"mutant-list\">"
+        )?;
+        for result in results {
+            let mutant = &result.mutant;
+            let op_idx = operator_indices[mutant.operator.as_str()];
+            let outcome = outcome_label(&result.outcome);
+            let fingerprint = mutant_fingerprint(mutant);
+            let location = mutant_location(mutant);
+            let diff = compute_inline_diff(&mutant.original, &mutant.replacement);
+            let mut inline_html = String::new();
+            if !diff.prefix.is_empty() {
+                inline_html.push_str("<span class=\"diff-ctx\">");
+                inline_html.push_str(&escape_html(diff.prefix));
+                inline_html.push_str("</span>");
+            }
+            if !diff.removed.is_empty() {
+                inline_html.push_str("<del class=\"diff-del\">");
+                inline_html.push_str(&escape_html(diff.removed));
+                inline_html.push_str("</del>");
+            }
+            if !diff.added.is_empty() {
+                inline_html.push_str("<ins class=\"diff-ins\">");
+                inline_html.push_str(&escape_html(diff.added));
+                inline_html.push_str("</ins>");
+            }
+            if !diff.suffix.is_empty() {
+                inline_html.push_str("<span class=\"diff-ctx\">");
+                inline_html.push_str(&escape_html(diff.suffix));
+                inline_html.push_str("</span>");
+            }
+            writeln!(
+                report,
+                "<article class=\"mutant\" data-fingerprint=\"{fingerprint}\" data-operator=\"{}\" data-op-idx=\"{op_idx}\" data-outcome=\"{outcome}\"><h3>{} — {} — {}</h3><small>{} (function: {})</small><p>{}</p><details class=\"mutant-diff\"><summary>Original vs. mutant diff</summary><div class=\"diff-view\"><p class=\"diff-label\">Inline diff</p><pre class=\"inline-diff\"><code>{inline_html}</code></pre><p class=\"diff-label\">Original</p><pre><code>{}</code></pre><p class=\"diff-label\">Replacement</p><pre><code>{}</code></pre></div></details></article>",
+                escape_html(&mutant.operator),
+                escape_html(&mutant.id),
+                escape_html(&mutant.operator),
+                outcome,
+                escape_html(&location),
+                escape_html(mutant.function.as_deref().unwrap_or("unknown")),
+                escape_html(&mutant.description),
+                escape_html(&mutant.original),
+                escape_html(&mutant.replacement)
+            )?;
+        }
+        // Placed after .mutant-list so the CSS counter counts only visible mutants;
+        // flex order: -1 renders it visually above the list.
+        writeln!(
+            report,
+            "</div><p class=\"filter-status\" role=\"status\" aria-live=\"polite\">Showing <span class=\"filtered-count\"></span> of <span class=\"total-count\">{}</span> mutants</p></div>",
+            results.len()
         )?;
     }
-    writeln!(report, "</section></body></html>")?;
+    writeln!(report, "</section></main></body></html>")?;
+    Ok(())
+}
+
+fn print_csv_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+    write!(
+        report,
+        "fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement\r\n"
+    )?;
+    for result in sorted_results(results) {
+        let mutant = &result.mutant;
+        let fields = [
+            mutant_fingerprint(mutant),
+            mutant.id.clone(),
+            mutant.operator.clone(),
+            normalized_report_path(&mutant.file),
+            mutant.span.line.to_string(),
+            mutant.span.column.to_string(),
+            mutant.span.end_line.to_string(),
+            mutant.span.end_column.to_string(),
+            mutant_location(mutant),
+            mutant.function.clone().unwrap_or_default(),
+            outcome_label(&result.outcome).to_owned(),
+            mutant.description.clone(),
+            mutant.original.clone(),
+            mutant.replacement.clone(),
+        ];
+        let encoded = fields
+            .iter()
+            .map(|field| escape_csv_field(field))
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(report, "{encoded}\r\n")?;
+    }
+    Ok(())
+}
+
+fn print_junit_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+    let ordered = sorted_results(results);
+    let killed = ordered
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Killed))
+        .count();
+    let survived = ordered
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Survived))
+        .count();
+    let unviable = ordered
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Unviable))
+        .count();
+    let timeout = ordered
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Timeout))
+        .count();
+    let viable = killed + survived;
+    let score = if viable == 0 {
+        0.0
+    } else {
+        killed as f64 * 100.0 / viable as f64
+    };
+
+    writeln!(report, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    writeln!(
+        report,
+        "<testsuites name=\"soro-mutants\" tests=\"{}\" failures=\"{survived}\" errors=\"{timeout}\" skipped=\"{unviable}\">",
+        ordered.len()
+    )?;
+    writeln!(
+        report,
+        "  <testsuite name=\"soro-mutants\" tests=\"{}\" failures=\"{survived}\" errors=\"{timeout}\" skipped=\"{unviable}\">",
+        ordered.len()
+    )?;
+    writeln!(report, "    <properties>")?;
+    writeln!(
+        report,
+        "      <property name=\"killed\" value=\"{killed}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"survived\" value=\"{survived}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"unviable\" value=\"{unviable}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"timeout\" value=\"{timeout}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"semantic_score\" value=\"{score:.1}\"/>"
+    )?;
+    writeln!(report, "    </properties>")?;
+
+    for result in ordered {
+        let mutant = &result.mutant;
+        let fingerprint = mutant_fingerprint(mutant);
+        let location = mutant_location(mutant);
+        let function = mutant.function.as_deref().unwrap_or("unknown");
+        let name = format!("{} {} ({})", mutant.id, location, function);
+        let time_attr = result
+            .timing
+            .map(|t| format!(" time=\"{:.3}\"", t.total_ms as f64 / 1000.0))
+            .unwrap_or_default();
+        let file = normalized_report_path(&mutant.file);
+        match result.outcome {
+            Outcome::Killed => {
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}/>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+            }
+            Outcome::Survived => {
+                let message = format!(
+                    "Surviving mutant {} ({}): tests did not detect {}",
+                    mutant.id, mutant.operator, mutant.description
+                );
+                let body = format!(
+                    "outcome=SURVIVED\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=Test-quality signal; does not establish a confirmed security vulnerability.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <failure type=\"SURVIVED\" message=\"{}\">{}</failure>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+            Outcome::Timeout => {
+                let message = format!(
+                    "Infrastructure outcome TIMEOUT for {} ({}); not counted as killed",
+                    mutant.id, mutant.operator
+                );
+                let body = format!(
+                    "outcome=TIMEOUT\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=TIMEOUT is an infrastructure outcome and is not counted as KILLED.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <error type=\"TIMEOUT\" message=\"{}\">{}</error>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+            Outcome::Unviable => {
+                let message = format!(
+                    "Infrastructure outcome UNVIABLE for {} ({}); not counted as killed",
+                    mutant.id, mutant.operator
+                );
+                let body = format!(
+                    "outcome=UNVIABLE\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=UNVIABLE is an infrastructure outcome and is not counted as KILLED.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <skipped type=\"UNVIABLE\" message=\"{}\">{}</skipped>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+        }
+    }
+    writeln!(report, "  </testsuite>")?;
+    writeln!(report, "</testsuites>")?;
     Ok(())
 }
 
@@ -8173,6 +8643,215 @@ mod tests {
             html.contains("&lt;script&gt;alert(&#39;x&#39; &amp; &quot;y&quot;)&lt;/script&gt;")
         );
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn html_report_includes_accessible_filters_and_expandable_inline_diff() {
+        let mut hostile = report_mutant();
+        hostile.id = "M0001".into();
+        hostile.operator = "AUTH<script>\"]".into();
+        hostile.original = "check(\"<script>old</script>\")".into();
+        hostile.replacement = "check(\"<script>new</script>\")".into();
+
+        let mut second = report_mutant();
+        second.id = "M0002".into();
+        second.operator = "TTL-001".into();
+        second.span.line = 10;
+        second.span.end_line = 10;
+        second.original = "env.storage().extend_ttl(10, 20)".into();
+        second.replacement = "()".into();
+
+        let results = [
+            MutantResult {
+                mutant: hostile,
+                outcome: Outcome::Survived,
+                timing: None,
+            },
+            MutantResult {
+                mutant: second,
+                outcome: Outcome::Killed,
+                timing: None,
+            },
+        ];
+
+        let mut output = Vec::new();
+        print_html_report(&mut output, &results).unwrap();
+        let html = String::from_utf8(output).unwrap();
+
+        // Offline, script-free, accessible filter controls
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("http://"));
+        assert!(html.contains("<form class=\"filters\" aria-label=\"Filter mutants\">"));
+        assert!(html.contains("<legend>Filter by outcome</legend>"));
+        assert!(html.contains("<legend>Filter by operator</legend>"));
+        assert!(html.contains("type=\"radio\" id=\"filter-outcome-all\" name=\"outcome\""));
+        assert!(html.contains("type=\"radio\" id=\"filter-op-all\" name=\"operator\""));
+        assert!(html.contains("role=\"status\" aria-live=\"polite\""));
+        assert!(html.contains("<span class=\"total-count\">2</span>"));
+        assert!(html.contains("counter-reset: visible-mutants;"));
+        assert!(html.contains(".filtered-count::after { content: counter(visible-mutants); }"));
+        // Hostile operator escaped in markup and never interpolated into CSS selectors
+        assert!(html.contains("AUTH&lt;script&gt;&quot;]"));
+        assert!(!html.contains("#filter-op-AUTH"));
+        assert!(html.contains("data-op-idx=\"0\""));
+        assert!(html.contains("data-op-idx=\"1\""));
+        // Expandable inline diff emphasizing only the changed span, safely escaped
+        assert!(html.contains(
+            "<details class=\"mutant-diff\"><summary>Original vs. mutant diff</summary>"
+        ));
+        assert!(html.contains("<span class=\"diff-ctx\">check(&quot;&lt;script&gt;</span><del class=\"diff-del\">old</del><ins class=\"diff-ins\">new</ins><span class=\"diff-ctx\">&lt;/script&gt;&quot;)</span>"));
+    }
+
+    #[test]
+    fn inline_diff_handles_utf8_and_empty_changes_without_panicking() {
+        let diff = compute_inline_diff("let msg = \"🦀 hello!\";", "let msg = \"🦀 world!\";");
+        assert_eq!(diff.prefix, "let msg = \"🦀 ");
+        assert_eq!(diff.removed, "hello");
+        assert_eq!(diff.added, "world");
+        assert_eq!(diff.suffix, "!\";");
+        assert_eq!(
+            format!("{}{}{}", diff.prefix, diff.removed, diff.suffix),
+            "let msg = \"🦀 hello!\";"
+        );
+        assert_eq!(
+            format!("{}{}{}", diff.prefix, diff.added, diff.suffix),
+            "let msg = \"🦀 world!\";"
+        );
+        let identical = compute_inline_diff("same", "same");
+        assert_eq!(identical.prefix, "same");
+        assert!(identical.removed.is_empty());
+        assert!(identical.added.is_empty());
+        assert!(identical.suffix.is_empty());
+    }
+
+    #[test]
+    fn csv_report_quotes_multiline_edits_and_orders_deterministically() {
+        let mut a = report_mutant();
+        a.id = "M0001".into();
+        a.file = PathBuf::from("src/a.rs");
+        a.span.line = 2;
+        a.original = "foo(\"x\",\n\"y\")".into();
+        a.replacement = "bar(\r\nbaz)".into();
+        a.description = "multi, \"line\"\nedit".into();
+
+        let mut b = report_mutant();
+        b.id = "M0002".into();
+        b.file = PathBuf::from("src/b.rs");
+        b.span.line = 1;
+        b.function = None;
+
+        let forward = [
+            MutantResult {
+                mutant: b.clone(),
+                outcome: Outcome::Unviable,
+                timing: None,
+            },
+            MutantResult {
+                mutant: a.clone(),
+                outcome: Outcome::Survived,
+                timing: None,
+            },
+        ];
+        let reversed = [
+            MutantResult {
+                mutant: a.clone(),
+                outcome: Outcome::Survived,
+                timing: None,
+            },
+            MutantResult {
+                mutant: b,
+                outcome: Outcome::Unviable,
+                timing: None,
+            },
+        ];
+
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        print_csv_report(&mut out1, &forward).unwrap();
+        print_csv_report(&mut out2, &reversed).unwrap();
+        assert_eq!(out1, out2);
+
+        let csv = String::from_utf8(out1).unwrap();
+        assert!(csv.starts_with("fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement\r\n"));
+        let fp_a = mutant_fingerprint(&a);
+        assert!(csv.contains(&format!("{fp_a},M0001,AUTH-001,src/a.rs,2,4,2,23,src/a.rs:2,guarded,SURVIVED,\"multi, \"\"line\"\"\nedit\",\"foo(\"\"x\"\",\n\"\"y\"\")\",\"bar(\r\nbaz)\"\r\n")));
+        assert!(csv.contains(",M0002,AUTH-001,src/b.rs,1,4,2,23,src/b.rs:1:4-2:23,,UNVIABLE,"));
+
+        // Fingerprint is stable across mutant IDs
+        let mut renamed = a.clone();
+        renamed.id = "M0099".into();
+        assert_eq!(mutant_fingerprint(&a), mutant_fingerprint(&renamed));
+    }
+
+    #[test]
+    fn junit_report_maps_outcomes_escapes_xml_and_excludes_infra_from_kills() {
+        let make = |id: &str, line: usize, outcome: Outcome, original: &str| MutantResult {
+            mutant: Mutant {
+                id: id.into(),
+                operator: "AUTH-001".into(),
+                file: PathBuf::from("src/lib.rs"),
+                function: Some("check&<\"'>\0".into()),
+                span: SourceSpan {
+                    line,
+                    column: 1,
+                    end_line: line,
+                    end_column: 10,
+                },
+                original: original.into(),
+                replacement: "()".into(),
+                description: "remove <auth> & \"verify\"\t'it'\x0b".into(),
+                start_byte: 0,
+                end_byte: 0,
+            },
+            outcome,
+            timing: None,
+        };
+
+        let results = [
+            make("M0004", 40, Outcome::Timeout, "timeout_call()"),
+            make("M0002", 20, Outcome::Survived, "bad <xml> & \"q\" 's' \0"),
+            make("M0003", 30, Outcome::Unviable, "broken()"),
+            make("M0001", 10, Outcome::Killed, "killed_call()"),
+        ];
+
+        let mut out = Vec::new();
+        print_junit_report(&mut out, &results).unwrap();
+        let xml = String::from_utf8(out).unwrap();
+
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(xml.contains("tests=\"4\" failures=\"1\" errors=\"1\" skipped=\"1\""));
+        assert!(xml.contains("<property name=\"killed\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"survived\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"unviable\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"timeout\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"semantic_score\" value=\"50.0\"/>"));
+        assert!(xml.contains("<failure type=\"SURVIVED\""));
+        assert!(xml.contains("<error type=\"TIMEOUT\""));
+        assert!(xml.contains("<skipped type=\"UNVIABLE\""));
+        // Invalid XML 1.0 control chars replaced and entities escaped
+        assert!(!xml.contains('\0'));
+        assert!(!xml.contains('\x0b'));
+        assert!(xml.contains("&lt;xml&gt; &amp; &quot;q&quot; &apos;s&apos; \u{FFFD}"));
+        assert!(xml.contains("&#9;"));
+        // Deterministic ordering by file/line
+        let pos1 = xml.find("M0001").unwrap();
+        let pos2 = xml.find("M0002").unwrap();
+        let pos3 = xml.find("M0003").unwrap();
+        let pos4 = xml.find("M0004").unwrap();
+        assert!(pos1 < pos2 && pos2 < pos3 && pos3 < pos4);
+
+        // Score-independent outcome semantics: infra-only run has score 0.0 and explicit status
+        let infra_only = [
+            make("M0001", 1, Outcome::Unviable, "a"),
+            make("M0002", 2, Outcome::Timeout, "b"),
+        ];
+        let mut infra_out = Vec::new();
+        print_junit_report(&mut infra_out, &infra_only).unwrap();
+        let infra_xml = String::from_utf8(infra_out).unwrap();
+        assert!(infra_xml.contains("tests=\"2\" failures=\"0\" errors=\"1\" skipped=\"1\""));
+        assert!(infra_xml.contains("<property name=\"killed\" value=\"0\"/>"));
+        assert!(infra_xml.contains("<property name=\"semantic_score\" value=\"0.0\"/>"));
     }
 
     #[test]
