@@ -3218,6 +3218,7 @@ fn run() -> Result<()> {
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
             let mut test_command = resolve_runner_command(runner, &test_command)?;
             if !package.is_empty() {
+                validate_package_scope(&package, &test_command)?;
                 // #183: validate package names before they become shell words.
                 let package_words = command::package_words(&package)?;
                 if runner == Runner::Nextest && test_command == "cargo nextest run" {
@@ -6884,6 +6885,84 @@ fn copy_wasm_fixtures(root: &Path, destination: &Path, ignored: &[PathBuf]) -> R
     Ok(())
 }
 
+/// Reject a custom test command whose Cargo package scope contradicts the
+/// CLI `--package` selection, before discovery or the baseline runs.
+///
+/// The default commands carry no explicit scope and get `-p <package>`
+/// appended by the caller, so they never conflict. A custom command is
+/// executed exactly as written: an explicit `-p`/`--package` selection must
+/// match the CLI selection, `--workspace`/`--all` must not widen it, and a
+/// bare `--manifest-path` must not silently replace it. Custom commands
+/// without any recognizable Cargo scope (for example `./scripts/test.sh`)
+/// keep the documented run-as-written behaviour.
+fn validate_package_scope(package: &[String], test_command: &str) -> Result<()> {
+    use std::collections::BTreeSet;
+
+    let selected: BTreeSet<&str> = package.iter().map(String::as_str).collect();
+    let mut explicit: BTreeSet<String> = BTreeSet::new();
+    let mut workspace_scope = false;
+    let mut manifest_path: Option<String> = None;
+
+    let mut words = test_command
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
+        .map(|word| word.trim_matches(|ch| matches!(ch, '\'' | '"' | ',')))
+        .filter(|word| !word.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        match word {
+            // Everything after `--` is passed to the test binary, not Cargo.
+            "--" => break,
+            "-p" | "--package" => {
+                if let Some(value) = words.next() {
+                    explicit.insert(value.to_owned());
+                }
+            }
+            "--workspace" | "--all" | "--exclude" => workspace_scope = true,
+            "--manifest-path" => {
+                manifest_path = words.next().map(str::to_owned);
+            }
+            _ => {
+                if let Some(value) = word.strip_prefix("--package=") {
+                    explicit.insert(value.to_owned());
+                } else if let Some(value) = word.strip_prefix("--manifest-path=") {
+                    manifest_path = Some(value.to_owned());
+                } else if word.starts_with("--exclude=") {
+                    workspace_scope = true;
+                } else if let Some(value) = word.strip_prefix("-p") {
+                    // Attached form, e.g. `-ppackage-a`. `-p` alone was
+                    // handled above, so a non-empty tail is the package.
+                    if !value.is_empty() && !value.starts_with('-') {
+                        explicit.insert(value.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let selected_list = selected.iter().copied().collect::<Vec<_>>().join(", ");
+    if workspace_scope {
+        bail!(
+            "package selection conflict: --package selects [{selected_list}] but --test-command uses --workspace/--all, which widens the test scope; drop --package or scope the test command to the selected package(s) before running"
+        );
+    }
+    if !explicit.is_empty() {
+        let explicit_refs: BTreeSet<&str> = explicit.iter().map(String::as_str).collect();
+        if explicit_refs != selected {
+            let explicit_list = explicit.iter().cloned().collect::<Vec<_>>().join(", ");
+            bail!(
+                "package selection conflict: --package selects [{selected_list}] but --test-command selects [{explicit_list}]; align the two selections or drop one before running"
+            );
+        }
+        return Ok(());
+    }
+    if let Some(manifest) = manifest_path {
+        bail!(
+            "package selection conflict: --package selects [{selected_list}] but --test-command uses --manifest-path {manifest} without -p/--package, so the test scope may differ from mutation discovery; add the matching -p selection to the test command or drop --package before running"
+        );
+    }
+    Ok(())
+}
+
 fn resolve_runner_command(runner: Runner, test_command: &str) -> Result<String> {
     let resolved = match runner {
         Runner::CargoTest => test_command.to_owned(),
@@ -8077,6 +8156,52 @@ mod tests {
             .unwrap()
             .contains("pub fn value() -> i32 { 1 }"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_scope_accepts_matching_and_unscoped_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q",
+            "cargo nextest run",
+            "cargo test -q -p package-a",
+            "cargo test -q --package package-a",
+            "cargo test -q --package=package-a",
+            "cargo test -q -ppackage-a",
+            "cargo test -q --manifest-path Cargo.toml -p package-a",
+            "./scripts/test.sh",
+            // Package-looking words after `--` belong to the test binary.
+            "cargo test -q -p package-a -- -p package-b",
+        ] {
+            assert!(
+                validate_package_scope(&package, command).is_ok(),
+                "{command}"
+            );
+        }
+        let both = vec!["package-b".to_owned(), "package-a".to_owned()];
+        assert!(validate_package_scope(&both, "cargo test -q -p package-a -p package-b").is_ok());
+    }
+
+    #[test]
+    fn package_scope_rejects_contradictory_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q -p package-b",
+            "cargo test -q --package=package-b",
+            "cargo test -q -p package-a -p package-b",
+            "cargo test -q --workspace",
+            "cargo test -q --all",
+            "cargo test -q --manifest-path contracts/Cargo.toml",
+            "cargo test -q --manifest-path=contracts/Cargo.toml",
+        ] {
+            let error = validate_package_scope(&package, command)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("package selection conflict"),
+                "{command}: {error}"
+            );
+        }
     }
 
     #[test]
