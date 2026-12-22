@@ -13,6 +13,21 @@ Soro Mutants executes a dedicated, separate compile gate (by default using `carg
 
 The compile-only fixture suite verifies that representative mutants for all operator families produce syntactically valid Rust and reach this compile viability gate cleanly without parser failure or AST corruption.
 
+## Cargo Feature Selections
+
+When the configured test command selects Cargo features, the compile gate uses the equivalent selection. Only `--no-run` is inserted after the `test` subcommand; every other argument is preserved, so `--features`/`-F`, `--no-default-features`, and `--all-features` compile the mutant under the same features as the baseline and test phases:
+
+```bash
+cargo soro-mutants test . --test-command 'cargo test -q --no-default-features --features extra'
+# compile gate: cargo test --no-run -q --no-default-features --features extra
+```
+
+The same preservation applies to a `cargo nextest run` test command, whose feature selection is compiled through `cargo test --no-run` with the same flags. A test command without a recognizable `cargo test` invocation declines compile-gate inference and runs entirely in the test phase. Regression coverage lives in `tests/compile_gate_cargo_features_cli.rs`:
+
+```bash
+cargo test --test compile_gate_cargo_features_cli
+```
+
 ## Compile-Only Fixtures
 
 Located under `fixtures/compile-only/`:
