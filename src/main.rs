@@ -6914,17 +6914,35 @@ fn ensure_nextest_available() -> Result<()> {
     Ok(())
 }
 
+/// Drop test-binary arguments (everything from a standalone `--`) from a
+/// command being turned into a compile gate. Those arguments select or
+/// configure test execution; they are not Cargo flags, so feature-looking
+/// words after `--` must not be read as Cargo feature selection and a
+/// `--no-run` after `--` must not suppress the real compile gate.
+fn strip_test_binary_args(command: &str) -> &str {
+    if let Some(index) = command.find(" -- ") {
+        &command[..index]
+    } else if let Some(stripped) = command.strip_suffix(" --") {
+        stripped
+    } else {
+        command
+    }
+}
+
 fn compile_command_for(test_command: &str) -> Option<String> {
     if let Some(stripped) = test_command.strip_prefix("cargo nextest run") {
-        let tail = stripped.trim();
+        // Preserve the Cargo selection flags nextest was given (package,
+        // --features, --no-default-features, --all-features, ...) so the
+        // compile gate builds exactly what the test phase would build.
+        let tail = strip_test_binary_args(stripped.trim())
+            .replace(" --no-run", "")
+            .trim()
+            .to_owned();
         if tail.is_empty() {
             return Some("cargo test --no-run".to_string());
         } else {
             return Some(format!("cargo test --no-run {}", tail));
         }
-    }
-    if test_command.contains("--no-run") {
-        return Some(test_command.to_string());
     }
 
     let cargo_index = test_command.find("cargo ")?;
@@ -6945,13 +6963,22 @@ fn compile_command_for(test_command: &str) -> Option<String> {
         return None;
     };
 
+    // Only the part before `--` is Cargo's. Feature selection there
+    // (--features, --no-default-features, --all-features) is preserved
+    // verbatim below, so the gate compiles with the same features as the
+    // baseline and mutant test phases.
+    let cargo_part = strip_test_binary_args(test_command);
+    if cargo_part.split_whitespace().any(|word| word == "--no-run") {
+        return Some(cargo_part.to_string());
+    }
+
     let test_start = after_cargo + test_offset;
     let test_end = test_start + "test".len();
 
     Some(format!(
         "{}test --no-run{}",
-        &test_command[..test_start],
-        &test_command[test_end..]
+        &cargo_part[..test_start],
+        &cargo_part[test_end..]
     ))
 }
 
@@ -9933,6 +9960,64 @@ mod tests {
             compile_command_for("cargo nextest run").as_deref(),
             Some("cargo test --no-run")
         );
+    }
+
+    #[test]
+    fn compile_gate_preserves_cargo_feature_selection() {
+        for (command, expected) in [
+            (
+                "cargo test -q --features extra",
+                "cargo test --no-run -q --features extra",
+            ),
+            (
+                "cargo test -q --features=extra,other",
+                "cargo test --no-run -q --features=extra,other",
+            ),
+            (
+                "cargo test -q --no-default-features",
+                "cargo test --no-run -q --no-default-features",
+            ),
+            (
+                "cargo test -q --all-features",
+                "cargo test --no-run -q --all-features",
+            ),
+            (
+                "cargo +stable test -q -p pool --no-default-features --features extra",
+                "cargo +stable test --no-run -q -p pool --no-default-features --features extra",
+            ),
+            (
+                "cargo nextest run --features extra",
+                "cargo test --no-run --features extra",
+            ),
+            (
+                "cargo nextest run --no-default-features --all-features",
+                "cargo test --no-run --no-default-features --all-features",
+            ),
+            // Test-binary arguments are not Cargo flags: they are dropped
+            // from the gate instead of leaking into feature selection.
+            (
+                "cargo test -q --features extra -- --nocapture",
+                "cargo test --no-run -q --features extra",
+            ),
+            (
+                "cargo test -q -- --features extra",
+                "cargo test --no-run -q",
+            ),
+            (
+                "cargo test -q --no-default-features -- --no-run",
+                "cargo test --no-run -q --no-default-features",
+            ),
+            (
+                "cargo test --no-run -q --all-features -- --nocapture",
+                "cargo test --no-run -q --all-features",
+            ),
+        ] {
+            assert_eq!(
+                compile_command_for(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
     }
 }
 
