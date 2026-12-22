@@ -72,7 +72,7 @@ fn assert_gate_keeps_feature_selection(fixture: &Fixture, test_command: &str) {
     // If the compile gate dropped the feature selection, the gated
     // compile_error! would fire and the mutant would be UNVIABLE instead.
     assert!(stdout.contains("Survived  : 1"), "{test_command}: {stdout}");
-    assert!(!stdout.contains("Unviable : 1"), "{test_command}: {stdout}");
+    assert!(!stdout.contains("Unviable  : 1"), "{test_command}: {stdout}");
 }
 
 #[test]
