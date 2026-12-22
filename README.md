@@ -314,7 +314,8 @@ cargo soro-mutants test /path/to/project --resume --progress-file /path/to/progr
 - Only mutants with valid completed results are skipped upon resume; interrupted or partially completed mutants are re-executed.
 - Resuming is refused with a clear diagnostic if the source code, toolchain, test command, operator configuration, or workspace changes between runs.
 - Malformed or incompatible progress files are rejected safely.
-- The progress file is automatically cleaned up when running `cargo soro-mutants clean`.
+- Concurrent runs sharing one progress file are refused with `another run is already using progress file ...`: each run holds an exclusive `<progress-file>.lock` (an advisory OS lock on Unix, removed with the run on Windows) for its whole lifetime, so two runs can never silently overwrite each other's checkpoint.
+- The progress file and its lock are automatically cleaned up when running `cargo soro-mutants clean`.
 
 ### Versioned mutation corpus manifest
 

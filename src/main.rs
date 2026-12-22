@@ -906,6 +906,93 @@ fn save_progress_atomic(path: &Path, progress: &RunProgress) -> Result<()> {
     Ok(())
 }
 
+/// `<progress-file>.lock`, the sibling lock file guarding `progress_path`.
+fn lock_path_for(progress_path: &Path) -> PathBuf {
+    let mut name = progress_path
+        .file_name()
+        .map_or_else(|| OsString::from("progress.json"), OsString::from);
+    name.push(".lock");
+    progress_path.with_file_name(name)
+}
+
+/// Exclusive ownership of a progress file for the lifetime of one run.
+///
+/// Two runs sharing a progress path must never silently overwrite each other's
+/// checkpoint. On Unix the lock is an advisory `flock` held on an open
+/// descriptor, so the kernel releases it even when the process crashes and a
+/// stale lock can never block a later run. On Windows the lock file's existence
+/// is the lock; it is removed when the run finishes.
+#[cfg(unix)]
+struct ProgressLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        use rustix::fs::{flock, FlockOperation};
+
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("cannot open progress lock at {}", lock_path.display()))?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => bail!(
+                "another run is already using progress file at {}",
+                progress_path.display()
+            ),
+            Err(error) => Err(error)
+                .with_context(|| format!("cannot lock progress file at {}", lock_path.display())),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ProgressLock {
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                drop(file);
+                Ok(Self { path: lock_path })
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+                "another run is already using progress file at {} (lock file: {}; delete it when no run is active)",
+                progress_path.display(),
+                lock_path.display()
+            ),
+            Err(error) => Err(error).with_context(|| {
+                format!("cannot create progress lock at {}", lock_path.display())
+            }),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProgressLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Default)]
 struct DeterministicHasher(u64);
 
@@ -3394,6 +3481,11 @@ fn run() -> Result<()> {
                 test_timeout_seconds: timeouts.test,
             };
 
+            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
+            // Acquired before any progress or cache state is touched so two
+            // runs sharing this path fail loudly instead of overwriting it.
+            let _progress_lock = ProgressLock::acquire(&progress_path)?;
+
             validate_and_isolate_cache(
                 &cache_base,
                 &baseline_target_dir,
@@ -3402,7 +3494,6 @@ fn run() -> Result<()> {
                 &current_identity,
             )?;
 
-            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
             let mut progress = if resume {
                 load_and_validate_progress(&progress_path, &current_identity)?
             } else {
@@ -6447,6 +6538,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     let parallel = parallel_target_root(root, target_dir);
     let base = target_dir_base(root, target_dir);
     let progress = base.join("progress.json");
+    let progress_lock = lock_path_for(&progress);
     let identity = base.join("cache-identity.json");
     let result_cache = result_cache_path(&base);
     let target_root = baseline.parent().unwrap_or(root);
@@ -6461,6 +6553,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
         mutants,
         parallel,
         progress,
+        progress_lock,
         identity,
         result_cache,
     ]
@@ -6484,6 +6577,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
                             | "mutants-shared"
                             | "mutants-parallel"
                             | "progress.json"
+                            | "progress.json.lock"
                             | "cache-identity.json"
                             | "result-cache.json"
                     )
