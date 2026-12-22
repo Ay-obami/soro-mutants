@@ -289,7 +289,21 @@ cargo soro-mutants test . --operator AUTH-001 --cache
 # Disable reads/writes, or delete stored results before a run.
 cargo soro-mutants test . --no-cache
 cargo soro-mutants test . --cache --clear-cache
+
+# Bound the cache (opt-in): keep at most 500 outcomes, or drop outcomes
+# whose cache file was last written more than 7 days ago.
+cargo soro-mutants test . --cache --cache-max-entries 500
+cargo soro-mutants test . --cache --cache-max-age 7d
+
+# Preview what retention would remove without touching the cache or running mutants.
+cargo soro-mutants test . --cache --cache-max-entries 500 --cache-prune-dry-run
 ```
+
+Retention bounds are off by default. Pruning rewrites only the stored
+`entries`: the cache identity, `cache-identity.json`, and the Cargo build
+caches are never touched, and the oldest entries are evicted first so
+eviction is deterministic. Each action is reported on stderr
+(`result cache pruned: ...` or `result cache expired: ...`).
 
 The key includes source identity, the full workspace, lockfile and toolchain
 files, the resolved test command, rustc/cargo versions, all selection filters,

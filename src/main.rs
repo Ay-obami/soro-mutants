@@ -293,6 +293,15 @@ enum Commands {
         /// Clear persistent mutation results under --target-dir before starting this run.
         #[arg(long)]
         clear_cache: bool,
+        /// Discard stored outcomes older than DURATION when loading the cache (requires --cache).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, requires = "cache")]
+        cache_max_age: Option<u64>,
+        /// Keep at most N stored outcomes, evicting the oldest first (requires --cache).
+        #[arg(long, value_name = "N", requires = "cache")]
+        cache_max_entries: Option<u64>,
+        /// Report what retention pruning would remove, then exit without running mutants.
+        #[arg(long, requires = "cache")]
+        cache_prune_dry_run: bool,
     },
     /// Remove Soro Mutants scratch and build-cache directories.
     Clean {
@@ -1162,6 +1171,119 @@ fn cache_parse_failure(content: &str, error: &serde_json::Error) -> String {
         }
     }
     "malformed cache".to_owned()
+}
+
+/// Opt-in retention bounds for the persistent result cache.
+#[derive(Clone, Copy, Debug, Default)]
+struct CacheRetention {
+    max_age_seconds: Option<u64>,
+    max_entries: Option<u64>,
+}
+
+impl CacheRetention {
+    fn is_active(self) -> bool {
+        self.max_age_seconds.is_some() || self.max_entries.is_some()
+    }
+}
+
+/// What retention would remove from a cache, computed without modifying it.
+struct CachePrunePlan {
+    /// The cache file is older than `max_age_seconds`, so every entry goes.
+    expired: bool,
+    /// Entries beyond `max_entries`, counted from the oldest first.
+    evict: usize,
+    total: usize,
+}
+
+/// Whole-file age in seconds, or `None` when the timestamp is unavailable.
+fn cache_file_age_seconds(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(elapsed.as_secs())
+}
+
+/// Deterministic eviction: expiry drops every entry; size keeps the newest
+/// `max_entries` and evicts the remainder from the oldest first. The stored
+/// identity is never part of the plan, so pruning cannot invalidate it.
+fn plan_cache_prune(
+    cache: &PersistentResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> CachePrunePlan {
+    let total = cache.entries.len();
+    let expired = retention
+        .max_age_seconds
+        .is_some_and(|max_age| cache_file_age_seconds(cache_path).is_some_and(|age| age > max_age));
+    let evict = if expired {
+        0
+    } else {
+        retention.max_entries.map_or(0, |max| {
+            total.saturating_sub(usize::try_from(max).unwrap_or(usize::MAX))
+        })
+    };
+    CachePrunePlan {
+        expired,
+        evict,
+        total,
+    }
+}
+
+/// Apply a prune plan in memory; the end-of-run save persists it. Only
+/// `entries` change: identity files and Cargo caches are never touched.
+fn apply_cache_prune(cache: &mut PersistentResultCache, plan: &CachePrunePlan) {
+    if plan.expired {
+        cache.entries.clear();
+    } else if plan.evict > 0 {
+        cache.entries.drain(..plan.evict);
+    } else {
+        return;
+    }
+    cache.refresh_hash();
+}
+
+/// Dry-run output for retention pruning, modeled on `clean --dry-run`.
+fn report_cache_prune(
+    report: &mut dyn Write,
+    cache: &PersistentResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> Result<()> {
+    if !cache_path.exists() {
+        writeln!(report, "No result cache found at {}.", cache_path.display())?;
+        return Ok(());
+    }
+    if cache.entries.is_empty() {
+        writeln!(
+            report,
+            "No stored outcomes found at {}.",
+            cache_path.display()
+        )?;
+        return Ok(());
+    }
+    let plan = plan_cache_prune(cache, cache_path, retention);
+    if plan.expired {
+        writeln!(
+            report,
+            "Would discard {} stored outcome(s) from {} (older than {}s)",
+            plan.total,
+            cache_path.display(),
+            retention.max_age_seconds.unwrap_or_default()
+        )?;
+    } else if plan.evict > 0 {
+        writeln!(
+            report,
+            "Would prune {} stored outcome(s) from {}, keeping the newest {}",
+            plan.evict,
+            cache_path.display(),
+            plan.total - plan.evict
+        )?;
+    } else {
+        writeln!(
+            report,
+            "Result cache is within the retention limits; nothing to prune"
+        )?;
+    }
+    Ok(())
 }
 
 fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<()> {
@@ -3327,7 +3449,16 @@ fn run() -> Result<()> {
             cache,
             no_cache,
             clear_cache,
+            cache_max_age,
+            cache_max_entries,
+            cache_prune_dry_run,
         } => {
+            if cache_max_entries == Some(0) {
+                bail!("--cache-max-entries must be greater than zero");
+            }
+            if cache_prune_dry_run && cache_max_age.is_none() && cache_max_entries.is_none() {
+                bail!("--cache-prune-dry-run requires --cache-max-age or --cache-max-entries");
+            }
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
             } else {
@@ -3525,14 +3656,6 @@ fn run() -> Result<()> {
                 &current_identity,
             )?;
 
-            let mut progress = if resume {
-                load_and_validate_progress(&progress_path, &current_identity)?
-            } else {
-                let prog = RunProgress::new(current_identity);
-                save_progress_atomic(&progress_path, &prog)?;
-                prog
-            };
-
             let cache_file = result_cache_path(&cache_base);
             if clear_cache && cache_file.exists() {
                 pathguard::require_owned_cache_path(&cache_file, &cache_base)?;
@@ -3556,6 +3679,43 @@ fn run() -> Result<()> {
                     diagnostics::note("persistent result cache disabled");
                 }
                 PersistentResultCache::empty(result_identity.clone())
+            };
+
+            let retention = CacheRetention {
+                max_age_seconds: cache_max_age,
+                max_entries: cache_max_entries,
+            };
+            if cache_enabled && retention.is_active() {
+                if cache_prune_dry_run {
+                    report_cache_prune(&mut report, &result_cache, &cache_file, retention)?;
+                    return Ok(());
+                }
+                let plan = plan_cache_prune(&result_cache, &cache_file, retention);
+                if plan.expired {
+                    apply_cache_prune(&mut result_cache, &plan);
+                    diagnostics::warning(&format!(
+                        "result cache expired: discarded {} stored outcome(s) older than {}s at {}",
+                        plan.total,
+                        retention.max_age_seconds.unwrap_or_default(),
+                        cache_file.display()
+                    ));
+                } else if plan.evict > 0 {
+                    apply_cache_prune(&mut result_cache, &plan);
+                    diagnostics::note(&format!(
+                        "result cache pruned: removed {} of {} stored outcome(s), keeping the newest {}",
+                        plan.evict,
+                        plan.total,
+                        plan.total - plan.evict
+                    ));
+                }
+            }
+
+            let mut progress = if resume {
+                load_and_validate_progress(&progress_path, &current_identity)?
+            } else {
+                let prog = RunProgress::new(current_identity);
+                save_progress_atomic(&progress_path, &prog)?;
+                prog
             };
             let mut cache_hits = 0usize;
             let mut cache_misses = 0usize;

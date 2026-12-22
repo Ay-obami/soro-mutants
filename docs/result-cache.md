@@ -92,6 +92,32 @@ Any change to an identity input above invalidates the cache. In particular:
 Because invalidation is conservative, a change to an unrelated field causes
 extra executions rather than a stale reuse. This is intentional.
 
+## Retention and pruning (opt-in)
+
+Two independent bounds keep `result-cache.json` bounded. Both are **off by
+default** and only apply together with `--cache`:
+
+- `--cache-max-age DURATION` — a cache file whose last write is older than
+  DURATION is discarded on load (the age comes from the file timestamp).
+- `--cache-max-entries N` — at most N stored outcomes are kept; the oldest
+  entries (first recorded) are evicted first, so eviction is deterministic.
+  N must be greater than zero.
+
+`--cache-prune-dry-run` reports what the active bounds would remove
+(`Would prune ...` / `Would discard ...`) and exits without modifying the
+cache or running mutants. It requires at least one retention bound.
+
+Pruning rewrites only the `entries` array: the stored `identity`,
+`cache-identity.json`, and the baseline/mutant Cargo caches are never touched,
+so a pruned cache stays valid for the same identity. Each applied action is
+reported on stderr (`result cache pruned: ...` / `result cache expired: ...`).
+
+```bash
+cargo soro-mutants test /path/to/project --cache --cache-max-entries 500
+cargo soro-mutants test /path/to/project --cache --cache-max-age 7d
+cargo soro-mutants test /path/to/project --cache --cache-max-entries 500 --cache-prune-dry-run
+```
+
 ## Disabling and clearing
 
 ```bash
@@ -132,8 +158,9 @@ cargo soro-mutants test fixtures/weak-auth \
 
 - [`tests/result_cache_cli.rs`](../tests/result_cache_cli.rs) covers repeated
   hits, invalidation on test-command and source changes, `--no-cache`,
-  `--clear-cache`, tampered-entry (contamination) detection, and recovery from
-  truncated or invalid-outcome cache files.
+  `--clear-cache`, tampered-entry (contamination) detection, recovery from
+  truncated or invalid-outcome cache files, and `--cache-max-entries`,
+  `--cache-max-age`, and `--cache-prune-dry-run` retention behavior.
 - [`tests/cache_isolation_cli.rs`](../tests/cache_isolation_cli.rs) covers the
   separate baseline/mutant build-cache isolation rules.
 

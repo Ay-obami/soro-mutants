@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +66,21 @@ fn run_test_with_command(
 
 fn run_test(root: &Path, target: &Path, extra: &[&str]) -> std::process::Output {
     run_test_with_command(root, target, "true", extra)
+}
+
+/// Runs every discovered mutant (no `--operator` filter) so retention tests
+/// see the full four-mutant set of the copied weak-auth source.
+fn run_full(root: &Path, target: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+        .arg("test")
+        .arg(root)
+        .arg("--target-dir")
+        .arg(target)
+        .arg("--test-command")
+        .arg("true")
+        .args(extra)
+        .output()
+        .expect("soro-mutants should run")
 }
 
 fn stderr(output: &std::process::Output) -> String {
@@ -246,5 +261,109 @@ fn invalid_outcome_values_are_reported_and_reexecuted() {
     assert!(
         stdout(&third).contains("(cache hit)"),
         "the corrupt cache file should be repaired by the previous run"
+    );
+}
+
+#[test]
+fn cache_max_entries_prunes_the_oldest_stored_outcomes() {
+    let temp = TempDir::new("prune-size");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+
+    let first = run_full(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first).matches("(cache hit)").count(), 0);
+
+    let second = run_full(&root, &target, &["--cache", "--cache-max-entries", "2"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("result cache pruned: removed 2 of 4 stored outcome(s)"),
+        "{}",
+        stderr(&second)
+    );
+    assert_eq!(stdout(&second).matches("(cache hit)").count(), 2);
+    assert_eq!(stdout(&second).matches("cache miss").count(), 2);
+
+    // Pruning rewrites only the entries: identity and Cargo caches survive.
+    assert!(target.join("cache-identity.json").exists());
+    assert!(target.join("baseline").exists());
+    assert!(target.join("mutants-shared").exists());
+    let cache: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(target.join("result-cache.json")).unwrap())
+            .unwrap();
+    assert!(cache["identity"]["source_hash"].is_string());
+    assert_eq!(cache["entries"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn cache_prune_dry_run_reports_without_modifying_the_cache() {
+    let temp = TempDir::new("prune-dry");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+
+    let first = run_full(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let cache_path = target.join("result-cache.json");
+    let before = fs::read_to_string(&cache_path).unwrap();
+
+    let second = run_full(
+        &root,
+        &target,
+        &[
+            "--cache",
+            "--cache-max-entries",
+            "2",
+            "--cache-prune-dry-run",
+        ],
+    );
+    assert!(second.status.success(), "{}", stderr(&second));
+    let out = stdout(&second);
+    assert!(out.contains("Would prune 2 stored outcome(s)"), "{out}");
+    assert!(
+        !out.contains("Baseline:"),
+        "dry run must not execute mutants"
+    );
+    assert!(
+        fs::read_to_string(&cache_path).unwrap() == before,
+        "dry run must not modify the cache file"
+    );
+
+    let third = run_full(&root, &target, &["--cache"]);
+    assert!(third.status.success(), "{}", stderr(&third));
+    assert_eq!(
+        stdout(&third).matches("(cache hit)").count(),
+        4,
+        "the cache must be untouched by the dry run"
+    );
+}
+
+#[test]
+fn cache_max_age_discards_stale_stored_outcomes() {
+    let temp = TempDir::new("prune-age");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+
+    let first = run_full(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    std::thread::sleep(Duration::from_secs(2));
+
+    let second = run_full(&root, &target, &["--cache", "--cache-max-age", "1s"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second)
+            .contains("result cache expired: discarded 4 stored outcome(s) older than 1s"),
+        "{}",
+        stderr(&second)
+    );
+    assert_eq!(stdout(&second).matches("(cache hit)").count(), 0);
+    assert!(target.join("cache-identity.json").exists());
+
+    let third = run_full(&root, &target, &["--cache"]);
+    assert!(third.status.success(), "{}", stderr(&third));
+    assert_eq!(
+        stdout(&third).matches("(cache hit)").count(),
+        4,
+        "an expired cache should be rebuilt by the run that discarded it"
     );
 }
