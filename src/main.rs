@@ -951,6 +951,7 @@ impl ProgressLock {
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("cannot open progress lock at {}", lock_path.display()))?;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
