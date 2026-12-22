@@ -32,6 +32,9 @@ pub const KNOWN_OPERATOR_IDS: &[&str] = &[
     "TTL-001",
     "TTL-002",
     "TTL-003",
+    "TTL-004",
+    "TTL-005",
+    "TTL-006"
 ];
 
 /// Structured error returned when CLI filter parsing fails.
