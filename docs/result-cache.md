@@ -47,6 +47,7 @@ match the current run. These are the complete inputs to the key:
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |
+| `test_retries` | Extra test-command attempts per mutant (`--test-retries`); retries can change outcomes for flaky tests |
 | format `version` | Cache schema version; unknown versions are discarded |
 
 Within a matching identity, an individual mutant is matched by

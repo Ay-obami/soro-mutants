@@ -175,7 +175,23 @@ cargo soro-mutants test /path/to/project \
   --test-timeout 60
 ```
 
-The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`.
+The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`; in `--json` output each `TIMEOUT` result carries an optional `timeout_phase` of `compile` or `test` naming the phase that exceeded its budget.
+
+### Fail-fast and flaky-test retries
+
+Pass `--fail-fast` to `test` to stop scheduling mutants after the first surviving mutant. Completed results and local progress are preserved, and the run is reported explicitly as partial: text output prints a `Partial run:` line before the summary, and `--json` adds `"partial": true` at the report root. The score always covers only the mutants that actually executed, so a partial run never presents itself as a full-run score. Without the flag, every selected mutant executes as before.
+
+```bash
+cargo soro-mutants test /path/to/project --fail-fast
+```
+
+Pass `--test-retries N` to repeat a failed mutant test command up to N extra times before recording the outcome. A retry that passes marks the result `SURVIVED` with `retry.flaky: true`; retries that all fail keep the `KILLED` outcome with `retry.flaky: false`, and `retry.inconsistent` records failed attempts that disagreed on their failure classification. Infrastructure failures are never retried and never promoted to `KILLED`: launch failures stay fatal runner errors, and a signal-killed test process becomes `UNVIABLE` with `failure_reason: "signal"`. Non-kill outcomes may carry a fixed, non-secret `failure_reason` label such as `compile_failure` or `signal` — never raw command output. Retries are off by default.
+
+```bash
+cargo soro-mutants test /path/to/project --test-retries 2
+```
+
+Both options are opt-in: baseline gating, original checkout integrity, and default behavior are unchanged.
 
 ### Parallel mutant execution
 
