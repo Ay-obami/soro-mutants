@@ -177,6 +177,18 @@ cargo soro-mutants test /path/to/project \
 
 The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`.
 
+### Overall run budget
+
+`--run-budget DURATION` sets a wall-clock ceiling for mutant execution that is independent of the per-phase timeouts (the baseline always runs first and is not counted):
+
+```bash
+cargo soro-mutants test /path/to/project \
+  --test-timeout 60 \
+  --run-budget 1h
+```
+
+When the budget elapses, no new mutants are scheduled (mutants already in flight finish), every completed outcome stays checkpointed in the progress file, and the run reports the unfinished count separately: on stderr as `run budget reached: N mutant(s) were not executed` and in the text summary as `Unfinished: N (run budget reached)`. The exit status stays 0; rerun with `--resume` to execute the remainder.
+
 ### Parallel mutant execution
 
 Mutants run serially by default. Use `--jobs N` (or `-j N`) to execute up to N mutants concurrently:
@@ -408,7 +420,7 @@ Diagnostics go to stderr with a lowercase `error: `, `warning: `, or `note: ` pr
 | `3` | Clean baseline test command failed or timed out; mutation outcomes cannot be trusted. |
 | `4` | Opt-in `--min-score` threshold failed; actual semantic score is below the requested minimum. |
 
-Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work.
+Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work. A `--run-budget` stop is not an error: it exits `0` and reports the unfinished count separately.
 
 ### Discovery filters and CI shards
 

@@ -244,6 +244,9 @@ enum Commands {
         /// Timeout in seconds for baseline and mutant test commands.
         #[arg(long, value_parser = parse_duration, allow_hyphen_values = true)]
         test_timeout: Option<u64>,
+        /// Overall wall-clock budget for mutant execution; when it elapses, no new mutants are scheduled and unfinished mutants are reported separately.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, allow_hyphen_values = true)]
+        run_budget: Option<u64>,
         /// Number of mutants to execute concurrently (1 keeps serial execution).
         /// Each worker uses its own scratch worktree and Cargo target directory.
         #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
@@ -3433,6 +3436,7 @@ fn run() -> Result<()> {
             timeout,
             compile_timeout,
             test_timeout,
+            run_budget,
             jobs,
             timing,
             json,
@@ -3847,6 +3851,7 @@ fn run() -> Result<()> {
                     scratch_root: &scratch_root,
                     jobs: usize::from(jobs),
                     timing,
+                    run_budget,
                 },
                 &mut |mutant, outcome| {
                     if text_progress {
@@ -3870,24 +3875,37 @@ fn run() -> Result<()> {
                 },
             )?;
 
+            let mut unfinished = 0usize;
             for (pending_pos, execution) in pending_executions.into_iter().enumerate() {
                 let index = pending_indices[pending_pos];
-                outcome_slots[index] = Some(execution.outcome);
-                timing_slots[index] = execution.timing;
+                match execution {
+                    Some(execution) => {
+                        outcome_slots[index] = Some(execution.outcome);
+                        timing_slots[index] = execution.timing;
+                    }
+                    None => unfinished += 1,
+                }
+            }
+            if unfinished > 0 {
+                diagnostics::warning(&format!(
+                    "run budget reached: {unfinished} mutant(s) were not executed"
+                ));
             }
 
-            let results = mutants
-                .into_iter()
-                .zip(outcome_slots)
-                .zip(timing_slots)
-                .map(|((mutant, outcome), mutant_timing)| {
-                    Ok(MutantResult {
+            let mut results = Vec::with_capacity(mutants.len());
+            for ((mutant, outcome), mutant_timing) in
+                mutants.into_iter().zip(outcome_slots).zip(timing_slots)
+            {
+                match outcome {
+                    Some(outcome) => results.push(MutantResult {
                         mutant,
-                        outcome: outcome.context("mutation execution ended without an outcome")?,
+                        outcome,
                         timing: mutant_timing,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    }),
+                    None if unfinished > 0 => {}
+                    None => bail!("mutation execution ended without an outcome"),
+                }
+            }
             let mutant_wall_ms = duration_ms(mutant_phase_started.elapsed());
 
             if timing {
@@ -3951,6 +3969,9 @@ fn run() -> Result<()> {
                     )?;
                 }
                 print_summary(&mut report, &results)?;
+                if unfinished > 0 {
+                    writeln!(report, "  Unfinished: {unfinished} (run budget reached)")?;
+                }
                 print_suppression_summary(&mut report, &suppressed)?;
             }
             if !suppressed.is_empty() && (markdown || html || sarif) {
@@ -6828,9 +6849,12 @@ struct ExecutionSettings<'a> {
     scratch_root: &'a Path,
     jobs: usize,
     timing: bool,
+    /// Overall wall-clock budget in seconds for the execution phase (`None`
+    /// runs every mutant to completion).
+    run_budget: Option<u64>,
 }
 
-/// Execute every mutant and return their outcomes in input order.
+/// Execute mutants and return their outcomes in input order.
 ///
 /// `on_result` is called on the calling thread, in input order, as soon as the
 /// next outcome in sequence is available. Output is therefore identical for
@@ -6842,17 +6866,24 @@ struct ExecutionSettings<'a> {
 /// `.soro-mutants-worktree/worker-N` and its own Cargo target directory under
 /// `mutants-parallel/worker-N`, so concurrent mutants never share source files
 /// or build output, and no worker can write to the baseline cache.
+///
+/// When `--run-budget` elapses, no further mutant is scheduled: in-flight
+/// mutants finish and every already-reported outcome stays checkpointed. The
+/// corresponding slots of unscheduled mutants are returned as `None`.
 fn execute_mutants(
     root: &Path,
     mutants: &[Mutant],
     settings: &ExecutionSettings<'_>,
     on_result: &mut dyn FnMut(&Mutant, &Outcome) -> Result<()>,
-) -> Result<Vec<MutantExecution>> {
+) -> Result<Vec<Option<MutantExecution>>> {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
 
+    let deadline = settings
+        .run_budget
+        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
     let (baseline_target, serial_target) = target_dirs(root, settings.target_dir);
     let mut ignored = soro_target_base(root, settings.target_dir)
         .into_iter()
@@ -6864,8 +6895,11 @@ fn execute_mutants(
 
     if workers <= 1 {
         let scratch = settings.scratch_root.to_path_buf();
-        let mut executions = Vec::with_capacity(mutants.len());
-        for mutant in mutants {
+        let mut executions: Vec<Option<MutantExecution>> = vec![None; mutants.len()];
+        for (index, mutant) in mutants.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             let execution = execute_mutant(
                 root,
                 mutant,
@@ -6879,7 +6913,7 @@ fn execute_mutants(
                 settings.timing,
             )?;
             on_result(mutant, &execution.outcome)?;
-            executions.push(execution);
+            executions[index] = Some(execution);
         }
         return Ok(executions);
     }
@@ -6910,6 +6944,9 @@ fn execute_mutants(
             let (next, stop, ignored) = (&next, &stop, &ignored);
             scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::SeqCst);
                     let Some(mutant) = mutants.get(index) else {
                         break;
@@ -6977,10 +7014,7 @@ fn execute_mutants(
         return Err(error);
     }
     cleanup?;
-    slots
-        .into_iter()
-        .map(|slot| slot.context("parallel mutant execution ended without an outcome"))
-        .collect()
+    Ok(slots)
 }
 
 /// The Soro Mutants cache base when it lives inside the project root. It is
@@ -10057,6 +10091,7 @@ mod tests {
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
                     jobs,
                     timing: false,
+                    run_budget: None,
                 },
                 &mut |mutant, outcome| {
                     reported.push((mutant.id.clone(), outcome_label(outcome)));
@@ -10067,7 +10102,14 @@ mod tests {
 
             let labels = outcomes
                 .iter()
-                .map(|execution| outcome_label(&execution.outcome))
+                .map(|execution| {
+                    outcome_label(
+                        &execution
+                            .as_ref()
+                            .expect("every scheduled mutant should have an outcome")
+                            .outcome,
+                    )
+                })
                 .collect::<Vec<_>>();
             assert_eq!(labels, ["KILLED", "SURVIVED", "SURVIVED"], "jobs={jobs}");
             assert_eq!(
