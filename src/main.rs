@@ -232,6 +232,11 @@ enum Commands {
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
+        /// Explicit compile-viability command for each mutant, overriding the
+        /// gate inferred from --test-command. Use for shell or wrapper test
+        /// commands whose compilation cannot be inferred.
+        #[arg(long, value_name = "COMMAND")]
+        compile_command: Option<String>,
         /// Run tests using cargo test (default) or an installed cargo-nextest.
         #[arg(long, value_enum, default_value_t = Runner::CargoTest)]
         runner: Runner,
@@ -615,6 +620,8 @@ struct RunMetadata {
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     compile_timeout_seconds: u64,
     test_timeout_seconds: u64,
     operator_filter: Option<String>,
@@ -631,6 +638,7 @@ struct RunMetadata {
 impl RunMetadata {
     fn capture(
         test_command: &str,
+        compile_command: Option<&str>,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
         file_filter: Option<&str>,
@@ -641,6 +649,7 @@ impl RunMetadata {
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
+            compile_command: compile_command.map(redact_environment_secrets),
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
@@ -669,6 +678,8 @@ struct CacheIdentity {
     workspace_root: PathBuf,
     source_hash: String,
     test_command: String,
+    #[serde(default)]
+    compile_command: Option<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     packages: Vec<String>,
@@ -687,6 +698,8 @@ struct ResultCacheIdentity {
     lockfile_hash: String,
     toolchain_file_hash: String,
     test_command: String,
+    #[serde(default)]
+    compile_command: Option<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     packages: Vec<String>,
@@ -880,6 +893,9 @@ fn load_and_validate_progress(path: &Path, expected: &CacheIdentity) -> Result<R
             prev.test_command,
             expected.test_command
         );
+    }
+    if prev.compile_command != expected.compile_command {
+        bail!("cannot resume: compile command changed since the previous run");
     }
     if prev.rustc_version != expected.rustc_version || prev.cargo_version != expected.cargo_version
     {
@@ -3189,6 +3205,7 @@ fn run() -> Result<()> {
             target_dir,
             scratch_dir,
             test_command,
+            compile_command,
             runner,
             timeout,
             compile_timeout,
@@ -3226,8 +3243,11 @@ fn run() -> Result<()> {
                     test_command = format!("cargo test -q {package_words}");
                 }
             }
+            let compile_command =
+                resolve_compile_command(compile_command.as_deref(), &test_command)?;
             let mut metadata = RunMetadata::capture(
                 &test_command,
+                compile_command.as_deref(),
                 timeouts,
                 operator.as_deref(),
                 file.as_deref(),
@@ -3358,6 +3378,7 @@ fn run() -> Result<()> {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
@@ -3370,6 +3391,7 @@ fn run() -> Result<()> {
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
@@ -3560,6 +3582,7 @@ fn run() -> Result<()> {
                 &ExecutionSettings {
                     test_dir: test_dir.as_deref(),
                     test_command: &test_command,
+                    compile_command: compile_command.as_deref(),
                     timeouts,
                     target_dir: target_dir.as_deref(),
                     scratch_root: &scratch_root,
@@ -6536,6 +6559,7 @@ fn clean_generated_state(
 struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
     test_command: &'a str,
+    compile_command: Option<&'a str>,
     timeouts: Timeouts,
     /// The user's `--target-dir`, if any; Soro Mutants derives its caches from it.
     target_dir: Option<&'a Path>,
@@ -6586,6 +6610,7 @@ fn execute_mutants(
                 mutant,
                 settings.test_dir,
                 settings.test_command,
+                settings.compile_command,
                 settings.timeouts,
                 &scratch,
                 settings.scratch_root,
@@ -6634,6 +6659,7 @@ fn execute_mutants(
                         mutant,
                         settings.test_dir,
                         settings.test_command,
+                        settings.compile_command,
                         settings.timeouts,
                         scratch,
                         settings.scratch_root,
@@ -6713,6 +6739,7 @@ fn execute_mutant(
     mutant: &Mutant,
     test_dir: Option<&Path>,
     test_command: &str,
+    compile_command: Option<&str>,
     timeouts: Timeouts,
     scratch: &Path,
     scratch_root: &Path,
@@ -6737,10 +6764,10 @@ fn execute_mutant(
             .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut compile_ms = None;
-        if let Some(compile_command) = compile_command_for(test_command) {
+        if let Some(compile_command) = compile_command {
             let compile_started = Instant::now();
             let compile_result =
-                run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
+                run_process(&scratch_cwd, compile_command, timeouts.compile, target_dir)?;
             if timing {
                 compile_ms = Some(duration_ms(compile_started.elapsed()));
             }
@@ -6912,6 +6939,29 @@ fn ensure_nextest_available() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Resolve the mutant compile-viability gate.
+///
+/// An explicit `--compile-command` always wins, including over a gate that
+/// could be inferred from `--test-command`, so shell and wrapper test
+/// commands (for example `./scripts/test.sh` or a nextest wrapper) are
+/// checked the way their owner specifies instead of by a guessed
+/// `cargo test --no-run`. Without an explicit command the inferred gate is
+/// used exactly as before. The baseline always runs `--test-command` only,
+/// keeping baseline/test parity: the gate classifies mutants, it does not
+/// change what a passing baseline means.
+fn resolve_compile_command(explicit: Option<&str>, test_command: &str) -> Result<Option<String>> {
+    match explicit {
+        Some(command) => {
+            if command.trim().is_empty() {
+                bail!("empty --compile-command; pass a non-empty value");
+            }
+            command::validate_shell_command(command, "--compile-command")?;
+            Ok(Some(command.to_owned()))
+        }
+        None => Ok(compile_command_for(test_command)),
+    }
 }
 
 fn compile_command_for(test_command: &str) -> Option<String> {
@@ -8031,6 +8081,7 @@ mod tests {
             &mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -8060,6 +8111,7 @@ mod tests {
             &mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -8077,6 +8129,46 @@ mod tests {
             .unwrap()
             .contains("pub fn value() -> i32 { 1 }"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_compile_command_wins_over_inference() {
+        // Wrapper test command: nothing to infer, explicit gate is used.
+        assert_eq!(
+            resolve_compile_command(Some("./scripts/compile.sh"), "./scripts/test.sh")
+                .unwrap()
+                .as_deref(),
+            Some("./scripts/compile.sh")
+        );
+        // Explicit gate also overrides an inferable Cargo gate.
+        assert_eq!(
+            resolve_compile_command(Some("cargo check -q"), "cargo test -q")
+                .unwrap()
+                .as_deref(),
+            Some("cargo check -q")
+        );
+        // No explicit command: inference is unchanged.
+        assert_eq!(
+            resolve_compile_command(None, "cargo test -q -p pool")
+                .unwrap()
+                .as_deref(),
+            Some("cargo test --no-run -q -p pool")
+        );
+        assert_eq!(
+            resolve_compile_command(None, "./scripts/test.sh").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_compile_command_is_validated() {
+        for command in ["", "   "] {
+            let error = resolve_compile_command(Some(command), "cargo test -q")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("empty --compile-command"), "{error}");
+        }
+        assert!(resolve_compile_command(Some("cargo check\0"), "cargo test -q").is_err());
     }
 
     #[test]
@@ -9592,6 +9684,7 @@ mod tests {
             mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
@@ -9767,6 +9860,7 @@ mod tests {
                 &ExecutionSettings {
                     test_dir: None,
                     test_command: "cargo test -q",
+                    compile_command: None,
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
