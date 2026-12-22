@@ -66,3 +66,26 @@ fn junit_empty_run_and_format_conflicts() {
         );
     }
 }
+
+#[test]
+fn sampled_junit_qualifies_the_score() {
+    let output = run(&[
+        "test",
+        "fixtures/weak-auth",
+        "--test-command",
+        "true",
+        "--sample",
+        "1",
+        "--sample-seed",
+        "42",
+        "--junit",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let xml = String::from_utf8(output.stdout).unwrap();
+    assert!(xml.contains("<property name=\"sampling\""));
+    assert!(xml.contains("sample"));
+}

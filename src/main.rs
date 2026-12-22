@@ -1,23 +1,43 @@
 mod command;
 mod diagnostics;
+mod output;
 mod pathguard;
 mod redaction;
+mod result_cache;
 mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
-use cargo_soro_mutants::report;
+use cargo_soro_mutants::{
+    filters::{
+        normalize_selectors, parse_exclude_glob, parse_file_filter, parse_function_filter,
+        parse_include_glob, parse_operator, Shard,
+    },
+    operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
+    parser::{self, MAX_RUST_SOURCE_BYTES, MAX_RUST_SYNTAX_NESTING},
+    report::{
+        self, escape_html, summary_by_file, summary_by_function, summary_by_operator,
+        OutcomeCounts, ReportOutcome as Outcome, ReportRecord, ReportRunTiming as RunTiming,
+        ReportTiming as MutantTiming, REPORT_SCHEMA_VERSION,
+    },
+    sampling::{self, SampleSpec, SamplingMetadata},
+    span::{replace_source_range, source_for_span, span_to_offsets, SourceSpan},
+    workspace::PackageSelection,
+};
+use clap::builder::{PossibleValue, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
+use result_cache::{CompletedMutant, ResultCache, ResultCacheIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
     io::{self, Read, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -30,8 +50,42 @@ use syn::{
 use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
-mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
+/// Clap parser that accepts registry operator IDs and reports nearest matches.
+#[derive(Clone)]
+struct OperatorValueParser;
+
+impl TypedValueParser for OperatorValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let value = value.to_str().ok_or_else(|| {
+            clap::Error::raw(ErrorKind::InvalidUtf8, "operator ID must be valid UTF-8")
+        })?;
+        if value.is_empty() {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "a value is required for --operator <OPERATOR>",
+            ));
+        }
+        parse_operator(value).map_err(|message| {
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value {value:?} for --operator <OPERATOR>: {message}"),
+            )
+        })
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(
+            BUILTIN_OPERATOR_IDS.iter().copied().map(PossibleValue::new),
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -40,100 +94,25 @@ use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shar
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Read project defaults from this JSON config file (see docs/project-config.md).
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Ignore any project config file, including soro-mutants.json in the project root.
+    #[arg(long, global = true, conflicts_with = "config")]
+    no_config: bool,
 }
-
-/// All built-in mutation operators, sorted by ID.
-///
-/// Each entry is `(id, one-line description)`. The slice is kept in ascending
-/// lexicographic order so that `cargo soro-mutants operators` always emits a
-/// deterministic list without any runtime sorting.
-const BUILTIN_OPERATORS: &[(&str, &str)] = &[
-    ("AUTH-001", "remove a require_auth() call"),
-    (
-        "AUTH-002",
-        "replace require_auth() receiver with a different Address parameter",
-    ),
-    (
-        "AUTH-003",
-        "replace require_auth_for_args(...) argument set with an empty Soroban Vec",
-    ),
-    (
-        "AUTH-004",
-        "skip or redirect authorization through a simple local require_auth() helper",
-    ),
-    (
-        "AUTH-005",
-        "replace a stored admin/owner authority Address with another Address parameter",
-    ),
-    (
-        "AUTH-006",
-        "remove or redirect authorization in a recognized Soroban initialization entrypoint",
-    ),
-    (
-        "AUTH-007",
-        "remove or redirect authorization in a recognized Soroban contract upgrade entrypoint",
-    ),
-    ("CALL-001", "replace direct Env::invoke_contract dependency address with another typed Address parameter"),
-    ("CALL-002", "replace a generated contract-client call argument with another compatible typed parameter"),
-    ("CALL-003", "remove a supported generated contract-client return mismatch check"),
-    (
-        "EVENT-001",
-        "remove a Soroban event publication (env.events().publish(...))",
-    ),
-    (
-        "EVENT-002",
-        "remove a standalone #[contractevent] typed event publication",
-    ),
-    (
-        "EVENT-003",
-        "replace an Address field in a typed Soroban event with another Address parameter",
-    ),
-    (
-        "EVENT-004",
-        "replace a numeric field in a typed Soroban event with zero",
-    ),
-    (
-        "EVENT-005",
-        "replace a typed Soroban event topic Address with another Address parameter",
-    ),
-    (
-        "STORAGE-001",
-        "replace a direct Soroban storage class accessor with another storage class",
-    ),
-    (
-        "TOKEN-001",
-        "swap the sender and recipient arguments of a token transfer",
-    ),
-    (
-        "TOKEN-002",
-        "swap the owner and spender Address arguments of a token allowance call",
-    ),
-    (
-        "TOKEN-003",
-        "replace a typed token transfer amount with zero or one",
-    ),
-    (
-        "TOKEN-004",
-        "replace a recognized token client receiver with another in-scope token client",
-    ),
-    (
-        "TTL-001",
-        "remove an extend_ttl() call on a Soroban storage accessor",
-    ),
-    (
-        "TTL-002",
-        "renew storage TTL even when remaining lifetime exceeds threshold",
-    ),
-    (
-        "TTL-003",
-        "shorten storage TTL extension target to its threshold",
-    ),
-];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Runner {
     CargoTest,
     Nextest,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum DiagnosticsFormat {
+    #[default]
+    Human,
+    Json,
 }
 
 #[derive(Subcommand, Debug)]
@@ -147,24 +126,35 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include!("file") items inside the project root.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only list mutants in source files ending with this path.
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Only list mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only list mutants inside this function.
+        file: Vec<String>,
+        /// Only list mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -180,7 +170,90 @@ enum Commands {
         /// Print only the number of matching semantic mutants.
         #[arg(long, conflicts_with = "json")]
         count_only: bool,
+        /// Also report calls that look like a supported Soroban sink but were
+        /// skipped, with a reason (unsupported receiver, missing type
+        /// evidence, unsupported shape). Locations only, never source text.
+        #[arg(long, conflicts_with = "count_only")]
+        explain_skipped: bool,
         /// Write the selected text, count, or JSON report to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Discovery diagnostic format. `json` writes a machine-readable document to stderr.
+        #[arg(long, value_enum, default_value = "human")]
+        diagnostics: DiagnosticsFormat,
+    },
+    /// Discover mutants in Rust source read from stdin, without Cargo or file access.
+    PreviewStdin {
+        /// Virtual project-relative .rs path used to label results; it is never opened.
+        #[arg(long, value_name = "PATH", default_value = "stdin.rs", value_parser = parser::parse_virtual_filename)]
+        filename: PathBuf,
+        /// Only list mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Option<String>,
+        /// Only list mutants inside this function.
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Option<String>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Print only the number of matching semantic mutants.
+        #[arg(long, conflicts_with = "json")]
+        count_only: bool,
+    },
+    /// Print one discovered mutant as a unified diff without running any tests.
+    ///
+    /// Mutant IDs depend on the selection, so pass the same selection flags
+    /// that were given to `list`. The project is never modified.
+    Diff {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Mutant ID from `list` with the same selection flags, such as M0003.
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Only consider mutants in the specified Cargo workspace package (repeatable).
+        #[arg(short = 'p', long = "package", value_name = "SPEC")]
+        package: Vec<String>,
+        /// Only consider mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Option<String>,
+        /// Exclude a project-relative file or directory glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
+        exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include! items.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Limit discovery to contract entrypoints.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Select project-relative source paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
+        /// Select a reproducible sample before sharding.
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Seed used for reproducible sampling.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Select shard INDEX/TOTAL (one-based), after discovery filters.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<Shard>,
+        /// Only consider mutants in source files ending with this path (repeatable: any of them).
+        #[arg(long, value_parser = parse_file_filter)]
+        file: Vec<String>,
+        /// Only consider mutants inside this function (repeatable: any of them).
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Vec<String>,
+        /// Restrict selection to these project-relative paths (repeatable).
+        #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
+        changed_file: Vec<PathBuf>,
+        /// Restrict selection to files changed against this Git revision.
+        #[arg(long, value_name = "REV", conflicts_with = "changed_file")]
+        diff_base: Option<String>,
+        /// With --diff-base, select only functions intersecting changed lines.
+        #[arg(long, requires = "diff_base")]
+        changed_functions: bool,
+        /// Write the diff to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -193,24 +266,35 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include!("file") items inside the project root.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only execute mutants in source files ending with this path.
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Only execute mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only execute mutants inside this function.
+        file: Vec<String>,
+        /// Only execute mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -356,9 +440,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Print the package names discovered under PATH, one per line (used by shell completion).
+    #[command(hide = true)]
+    CompletePackages {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Generate shell completion scripts on stdout.
     Completions {
-        /// Target shell (bash, zsh, or fish).
+        /// Target shell (bash, zsh, fish, or powershell).
         #[arg(value_enum)]
         shell: CompletionShell,
     },
@@ -369,6 +460,8 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 impl From<CompletionShell> for Shell {
@@ -377,6 +470,7 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Bash => Shell::Bash,
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
+            CompletionShell::PowerShell => Shell::PowerShell,
         }
     }
 }
@@ -393,7 +487,7 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
 
     if matches!(shell, CompletionShell::Bash) {
         let script = String::from_utf8_lossy(&output);
-        return script
+        let mut script = script
             .replace(
                 r#"COMPREPLY=($(compgen -f "${cur}"))"#,
                 r#"COMPREPLY=()
@@ -402,9 +496,89 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
                     done < <(compgen -f -- "${cur}")"#,
             )
             .into_bytes();
+        script.extend_from_slice(BASH_PACKAGE_COMPLETION.as_bytes());
+        return script;
+    }
+
+    if matches!(shell, CompletionShell::Fish) {
+        output.extend_from_slice(FISH_PACKAGE_COMPLETION.as_bytes());
     }
 
     output
+}
+
+/// Bash wrapper completing `-p`/`--package` with packages discovered by
+/// `complete-packages`, which reads `cargo metadata --no-deps` (no build
+/// scripts run) or falls back to parsing manifests. Other words use the
+/// generated completion unchanged.
+const BASH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+_cargo_soro_mutants_dynamic() {
+    local cur prev root word i completion names
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    case "$prev" in
+        -p|--package)
+            root="."
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                word="${COMP_WORDS[i]}"
+                case "$word" in
+                    -*) continue ;;
+                esac
+                if [[ -d "$word" ]]; then
+                    root="$word"
+                    break
+                fi
+            done
+            names=$(cargo-soro-mutants complete-packages "$root" 2>/dev/null)
+            COMPREPLY=()
+            while IFS= read -r completion; do
+                COMPREPLY+=("$completion")
+            done < <(compgen -W "$names" -- "$cur")
+            return 0
+            ;;
+    esac
+    _cargo-soro-mutants "$@"
+}
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _cargo_soro_mutants_dynamic -o nosort -o bashdefault -o default cargo-soro-mutants
+else
+    complete -F _cargo_soro_mutants_dynamic -o bashdefault -o default cargo-soro-mutants
+fi
+"#;
+
+/// Fish completion of discovered packages for `-p`/`--package` of the current directory.
+const FISH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+complete -c cargo-soro-mutants -n "__fish_seen_subcommand_from list test" -s p -l package -x -a "(cargo-soro-mutants complete-packages . 2>/dev/null)"
+"#;
+
+/// Package names safe to hand to a shell word list: no whitespace, quotes or
+/// leading dash.
+fn completion_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Sorted, de-duplicated discovered package names for shell completion.
+///
+/// Never executes build scripts and never writes to the project. A path that
+/// does not exist or has no Cargo manifest yields no names.
+fn completion_package_names(root: &Path) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = cargo_soro_mutants::workspace::discover_packages(&root)
+        .into_iter()
+        .map(|package| package.name)
+        .filter(|name| completion_safe_package_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
@@ -417,6 +591,27 @@ fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
         .collect()
 }
 
+/// Applies `--sample` to the filtered selection, before sharding, so that the
+/// shards of one sampled run partition a single sample. Mutant IDs and report
+/// order are preserved.
+fn select_sample(
+    mutants: Vec<Mutant>,
+    spec: Option<SampleSpec>,
+) -> (Vec<Mutant>, Option<SamplingMetadata>) {
+    let Some(spec) = spec else {
+        return (mutants, None);
+    };
+    let (selected, metadata) = sampling::select(mutants, spec, |mutant, rank| {
+        rank.field(mutant.operator.as_bytes());
+        rank.field(normalized_report_path(&mutant.file).as_bytes());
+        rank.field(&(mutant.start_byte as u64).to_le_bytes());
+        rank.field(&(mutant.end_byte as u64).to_le_bytes());
+        rank.field(mutant.replacement.as_bytes());
+    });
+    diagnostics::note(&metadata.summary());
+    (selected, Some(metadata))
+}
+
 fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -425,12 +620,32 @@ fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     builder.build().context("cannot build exclude-path matcher")
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct SourceSpan {
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
+/// Builds the `--include-path` matcher; `None` means no include filter is active.
+fn inclusion_set(patterns: &[globset::Glob]) -> Result<Option<GlobSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(pattern.clone());
+    }
+    builder
+        .build()
+        .map(Some)
+        .context("cannot build include-path matcher")
+}
+
+/// Keeps only mutants whose project-relative path matches an include glob.
+/// Separators are normalized to `/`, and exclusions have already been applied
+/// during discovery, so an excluded path stays excluded.
+fn retain_included(mutants: Vec<Mutant>, include: Option<&GlobSet>) -> Vec<Mutant> {
+    let Some(include) = include else {
+        return mutants;
+    };
+    mutants
+        .into_iter()
+        .filter(|mutant| include.is_match(normalized_report_path(&mutant.file)))
+        .collect()
 }
 
 fn normalized_report_path(path: &Path) -> String {
@@ -461,33 +676,6 @@ struct Mutant {
     end_byte: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum Outcome {
-    Killed,
-    Survived,
-    Unviable,
-    Timeout,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct MutantTiming {
-    total_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compile_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    test_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct RunTiming {
-    discovery_ms: u64,
-    baseline_ms: u64,
-    mutant_wall_ms: u64,
-    compile_ms: u64,
-    test_ms: u64,
-}
-
 #[derive(Clone, Debug, Serialize)]
 struct MutantResult {
     mutant: Mutant,
@@ -496,63 +684,23 @@ struct MutantResult {
     timing: Option<MutantTiming>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct OutcomeCounts {
-    generated: usize,
-    killed: usize,
-    survived: usize,
-    unviable: usize,
-    timeout: usize,
-}
+impl ReportRecord for MutantResult {
+    fn operator(&self) -> &str {
+        &self.mutant.operator
+    }
 
-impl OutcomeCounts {
-    fn record(&mut self, outcome: Outcome) {
-        self.generated += 1;
-        match outcome {
-            Outcome::Killed => self.killed += 1,
-            Outcome::Survived => self.survived += 1,
-            Outcome::Unviable => self.unviable += 1,
-            Outcome::Timeout => self.timeout += 1,
-        }
+    fn file(&self) -> String {
+        normalized_report_path(&self.mutant.file)
+    }
+
+    fn function(&self) -> Option<&str> {
+        self.mutant.function.as_deref()
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
     }
 }
-
-fn summary_by_operator(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.operator.clone())
-            .or_default()
-            .record(result.outcome.clone());
-    }
-    summary
-}
-
-fn summary_by_file(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.file.to_string_lossy().replace('\\', "/"))
-            .or_default()
-            .record(result.outcome.clone());
-    }
-    summary
-}
-
-fn summary_by_function(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        if let Some(function) = result.mutant.function.as_ref() {
-            summary
-                .entry(function.clone())
-                .or_default()
-                .record(result.outcome.clone());
-        }
-    }
-    summary
-}
-
-const JSON_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize)]
 struct ListReport<'a> {
@@ -562,56 +710,69 @@ struct ListReport<'a> {
     metadata: Option<SelectionMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suppression: Option<SuppressionSummary<'a>>,
+    /// Present only with `--explain-skipped` (#371).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<SkippedReport<'a>>,
 }
 
-#[derive(Serialize)]
-struct SuppressionSummary<'a> {
-    count: usize,
-    details: &'a [SuppressedMutant],
-}
-
-#[derive(Serialize)]
-struct TestReport<'a> {
-    schema_version: u32,
-    results: &'a [MutantResult],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<&'a RunMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suppression: Option<SuppressionSummary<'a>>,
-    by_operator: BTreeMap<String, OutcomeCounts>,
-    by_file: BTreeMap<String, OutcomeCounts>,
-    by_function: BTreeMap<String, OutcomeCounts>,
-}
+type TestReport<'a> = report::JsonTestReport<'a, MutantResult, RunMetadata, SuppressedMutant>;
+type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 
 #[derive(Clone, Debug, Serialize)]
 struct SelectionMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
+}
+
+/// Single-selector reports keep their original shape: the `*_filters` arrays
+/// are only emitted when a selector was repeated.
+fn fewer_than_two(values: &[String]) -> bool {
+    values.len() < 2
+}
+
+/// The legacy single-valued `*_filter` field: the selector when exactly one
+/// was given, otherwise `null` (see the `*_filters` array for repeats).
+fn single_selector(values: &[String]) -> Option<String> {
+    match values {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
 }
 
 impl SelectionMetadata {
     fn capture(
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
+        sampling: Option<SamplingMetadata>,
     ) -> Option<Self> {
         if operator_filter.is_none()
-            && file_filter.is_none()
-            && function_filter.is_none()
+            && file_filters.is_empty()
+            && function_filters.is_empty()
             && shard.is_none()
+            && sampling.is_none()
         {
             return None;
         }
         Some(Self {
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling,
         })
     }
 }
@@ -626,8 +787,14 @@ struct RunMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scratch_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,8 +806,8 @@ impl RunMetadata {
         test_command: &str,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
     ) -> Self {
         Self {
@@ -650,10 +817,13 @@ impl RunMetadata {
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling: None,
             scratch_dir: None,
             timing: None,
         }
@@ -681,125 +851,11 @@ struct CacheIdentity {
     operator: Option<String>,
 }
 
-const RESULT_CACHE_VERSION: u32 = 1;
-
-/// Every input that may change a mutation outcome is part of this identity.
-/// `docs/result-cache.md` documents each field and the reason it is included.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct ResultCacheIdentity {
-    workspace_root: String,
-    source_hash: String,
-    workspace_source_hash: String,
-    lockfile_hash: String,
-    toolchain_file_hash: String,
-    test_command: String,
-    rustc_version: Option<String>,
-    cargo_version: Option<String>,
-    packages: Vec<String>,
-    operator: Option<String>,
-    file: Option<String>,
-    function: Option<String>,
-    test_dir: Option<String>,
-    exclude_globs: Vec<String>,
-    shard: Option<String>,
-    changed_file: Vec<String>,
-    diff_base: Option<String>,
-    changed_functions: bool,
-    jobs: usize,
-    #[serde(default)]
-    scratch_dir: Option<String>,
-    execution_env_hash: String,
-    compile_timeout_seconds: u64,
-    test_timeout_seconds: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct PersistentResultCache {
-    version: u32,
-    identity: ResultCacheIdentity,
-    /// Digest of `entries`; any out-of-band edit invalidates the whole cache.
-    entries_hash: String,
-    entries: Vec<CompletedMutant>,
-}
-
-impl PersistentResultCache {
-    fn empty(identity: ResultCacheIdentity) -> Self {
-        Self {
-            version: RESULT_CACHE_VERSION,
-            identity,
-            entries_hash: Self::hash_entries(&[]),
-            entries: Vec::new(),
-        }
-    }
-
-    fn hash_entries(entries: &[CompletedMutant]) -> String {
-        let Ok(json) = serde_json::to_string(entries) else {
-            return "unserializable".to_owned();
-        };
-        let mut hasher = DeterministicHasher::new();
-        hasher.write_str(&json);
-        hasher.hex()
-    }
-
-    fn refresh_hash(&mut self) {
-        self.entries_hash = Self::hash_entries(&self.entries);
-    }
-
-    fn find(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.entries.iter().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        })
-    }
-
-    fn record(&mut self, mutant: &Mutant, outcome: Outcome) {
-        // Timeouts depend on host load and are never reused as cached evidence.
-        if matches!(outcome, Outcome::Timeout) {
-            return;
-        }
-        if let Some(existing) = self.entries.iter_mut().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        }) {
-            existing.outcome = outcome;
-            existing.id = mutant.id.clone();
-        } else {
-            self.entries.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
-        }
-        self.refresh_hash();
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct RunProgress {
     version: u32,
     run_identity: CacheIdentity,
     completed: Vec<CompletedMutant>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct CompletedMutant {
-    id: String,
-    operator: String,
-    file: PathBuf,
-    line: usize,
-    original: String,
-    replacement: String,
-    outcome: Outcome,
 }
 
 impl RunProgress {
@@ -812,34 +868,18 @@ impl RunProgress {
     }
 
     fn find_completed(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.completed.iter().find(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        })
+        self.completed.iter().find(|entry| entry.matches(mutant))
     }
 
     fn record_completed(&mut self, mutant: &Mutant, outcome: Outcome) {
-        if let Some(pos) = self.completed.iter().position(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        }) {
-            self.completed[pos].outcome = outcome;
+        if let Some(entry) = self
+            .completed
+            .iter_mut()
+            .find(|entry| entry.matches(mutant))
+        {
+            entry.outcome = outcome;
         } else {
-            self.completed.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
+            self.completed.push(CompletedMutant::new(mutant, outcome));
         }
     }
 }
@@ -1013,55 +1053,18 @@ fn toolchain_file_hash(root: &Path) -> String {
     hash_optional_file(root, &["rust-toolchain.toml", "rust-toolchain"])
 }
 
-fn result_cache_path(cache_base: &Path) -> PathBuf {
-    cache_base.join("result-cache.json")
-}
-
-fn load_result_cache(path: &Path, expected: &ResultCacheIdentity) -> Result<PersistentResultCache> {
-    if !path.exists() {
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("cannot read result cache at {}", path.display()))?;
-    let cache: PersistentResultCache = match serde_json::from_str(&content) {
-        Ok(cache) => cache,
-        Err(_) => {
-            diagnostics::warning(&format!(
-                "result cache miss: ignoring malformed cache at {}",
-                path.display()
-            ));
-            return Ok(PersistentResultCache::empty(expected.clone()));
-        }
-    };
-    if cache.version != RESULT_CACHE_VERSION {
-        diagnostics::warning(&format!(
-            "result cache miss: unsupported cache version {} at {}",
-            cache.version,
-            path.display()
-        ));
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.identity != *expected {
-        diagnostics::warning("result cache miss: cache identity does not match the current run");
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.entries_hash != PersistentResultCache::hash_entries(&cache.entries) {
-        diagnostics::warning("result cache miss: stored outcomes failed their integrity check");
-        return Ok(PersistentResultCache::empty(expected.clone()));
+/// Opens the persistent cache, explaining on stderr why stored results are unusable.
+fn open_result_cache(path: &Path, identity: ResultCacheIdentity) -> Result<ResultCache> {
+    let (cache, rejected) = ResultCache::open(path, identity)?;
+    if let Some(reason) = rejected {
+        diagnostics::warning(&format!("result cache miss: {reason}"));
     }
     Ok(cache)
 }
 
-fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    cache.refresh_hash();
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let json = serde_json::to_string_pretty(&*cache)?;
-    fs::write(&tmp_path, json)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+/// Timeouts depend on host load and are never reused as cached evidence.
+fn is_cacheable(outcome: &Outcome) -> bool {
+    !matches!(outcome, Outcome::Timeout)
 }
 
 /// Environment variables that can change how a test command behaves even when
@@ -1165,190 +1168,25 @@ fn validate_and_isolate_cache(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct WorkspacePackage {
-    name: String,
-    package_dir: PathBuf,
-}
-
-fn discover_workspace_packages(root: &Path) -> Result<Vec<WorkspacePackage>> {
-    let manifest_path = root.join("Cargo.toml");
-    if !manifest_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let output = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest_path)
-        .current_dir(root)
-        .output();
-
-    if let Ok(output) = output {
-        if output.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                if let Some(packages) = val.get("packages").and_then(|p| p.as_array()) {
-                    let mut result = Vec::new();
-                    for pkg in packages {
-                        if let (Some(name), Some(manifest)) = (
-                            pkg.get("name").and_then(|n| n.as_str()),
-                            pkg.get("manifest_path").and_then(|m| m.as_str()),
-                        ) {
-                            let manifest_buf = PathBuf::from(manifest);
-                            let pkg_dir = manifest_buf.parent().unwrap_or(root).to_path_buf();
-                            result.push(WorkspacePackage {
-                                name: name.to_string(),
-                                package_dir: pkg_dir,
-                            });
-                        }
-                    }
-                    if !result.is_empty() {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: parse manifest directly
-    let mut packages = Vec::new();
-    let content = fs::read_to_string(&manifest_path).unwrap_or_default();
-    if let Some(name) = parse_package_name_from_toml(&content) {
-        packages.push(WorkspacePackage {
-            name,
-            package_dir: root.to_path_buf(),
-        });
-    }
-
-    // Also look for workspace members if [workspace]
-    if let Some(members) = parse_workspace_members_from_toml(&content) {
-        for member in members {
-            let member_dir = root.join(&member);
-            let member_manifest = member_dir.join("Cargo.toml");
-            if member_manifest.exists() {
-                if let Ok(member_content) = fs::read_to_string(&member_manifest) {
-                    if let Some(name) = parse_package_name_from_toml(&member_content) {
-                        packages.push(WorkspacePackage {
-                            name,
-                            package_dir: member_dir,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(packages)
-}
-
-fn parse_package_name_from_toml(content: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package && trimmed.starts_with("name") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                return Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
-            }
-        }
-    }
-    None
-}
-
-fn parse_workspace_members_from_toml(content: &str) -> Option<Vec<String>> {
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_workspace = trimmed == "[workspace]";
-            in_members = false;
-            continue;
-        }
-        if in_workspace && trimmed.starts_with("members") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                let val = val.trim();
-                if val.starts_with('[') {
-                    in_members = true;
-                }
-            }
-        }
-        if in_members {
-            for part in trimmed.split(',') {
-                let clean = part
-                    .trim()
-                    .trim_matches('[')
-                    .trim_matches(']')
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if !clean.is_empty() {
-                    members.push(clean.to_string());
-                }
-            }
-            if trimmed.ends_with(']') {
-                in_members = false;
-            }
-        }
-    }
-
-    if members.is_empty() {
-        None
-    } else {
-        Some(members)
-    }
-}
-
-fn resolve_package_filter(root: &Path, selected: &[String]) -> Result<Option<Vec<PathBuf>>> {
-    if selected.is_empty() {
-        return Ok(None);
-    }
-
-    let all_packages = discover_workspace_packages(root)?;
-    let mut selected_dirs = Vec::new();
-    for name in selected {
-        if let Some(pkg) = all_packages.iter().find(|p| &p.name == name) {
-            let canonical = pkg
-                .package_dir
-                .canonicalize()
-                .unwrap_or_else(|_| pkg.package_dir.clone());
-            selected_dirs.push(canonical);
-        } else {
-            bail!("package `{}` not found in workspace", name);
-        }
-    }
-
-    Ok(Some(selected_dirs))
-}
-
 fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListReport<'_> {
     ListReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        schema_version: REPORT_SCHEMA_VERSION,
         mutants,
         metadata,
         suppression: None,
+        skipped: None,
     }
 }
 
 fn test_report(results: &[MutantResult]) -> TestReport<'_> {
     TestReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        schema_version: REPORT_SCHEMA_VERSION,
         results,
         metadata: None,
         suppression: None,
-        by_operator: summary_by_operator(results),
-        by_file: summary_by_file(results),
-        by_function: summary_by_function(results),
+        by_operator: Some(summary_by_operator(results)),
+        by_file: Some(summary_by_file(results)),
+        by_function: Some(summary_by_function(results)),
     }
 }
 
@@ -1461,6 +1299,31 @@ struct LexicalScope {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+}
+
+/// Splits an `if`/`while` condition into its top-level `&&` operands, left to
+/// right, when at least one operand is a `let` (a let chain). Returns `None`
+/// for a plain `if let`/`while let` and for conditions without `let`, which
+/// keep their existing handling.
+fn let_chain_operands(cond: &Expr) -> Option<Vec<&Expr>> {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                flatten(&binary.left, out);
+                flatten(&binary.right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+    if !matches!(cond, Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_))) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    flatten(cond, &mut operands);
+    operands
+        .iter()
+        .any(|operand| matches!(operand, Expr::Let(_)))
+        .then_some(operands)
 }
 
 fn pattern_names(pat: &Pat) -> Vec<String> {
@@ -1679,7 +1542,17 @@ struct SemanticVisitor<'a> {
     impl_type: Option<String>,
     impl_method_collisions: std::collections::HashSet<String>,
     local_bindings: std::collections::HashSet<String>,
+    /// Restrict discovery to `#[contractimpl]` entrypoints (`--entrypoints-only`).
+    entrypoints_only: bool,
+    in_entrypoint: bool,
+    in_contract_impl: bool,
+    impl_is_trait: bool,
+    /// Client types generated by `#[contractclient]` traits in this file.
+    generated_clients: std::collections::HashSet<String>,
     mutants: Vec<Mutant>,
+    /// Calls that look like a supported Soroban sink but produced no mutant
+    /// (#371). Always collected; only reported with `list --explain-skipped`.
+    skipped: Vec<SkippedCandidate>,
 }
 
 impl<'a> SemanticVisitor<'a> {
@@ -1706,8 +1579,63 @@ impl<'a> SemanticVisitor<'a> {
             impl_type: None,
             impl_method_collisions: std::collections::HashSet::new(),
             local_bindings: std::collections::HashSet::new(),
+            entrypoints_only: false,
+            in_entrypoint: false,
+            in_contract_impl: false,
+            impl_is_trait: false,
+            generated_clients: std::collections::HashSet::new(),
             mutants: Vec::new(),
+            skipped: Vec::new(),
         }
+    }
+
+    /// #371: records why a call whose method name matches a supported
+    /// Soroban sink produced no mutant. Only the location, enclosing function
+    /// and method name are kept, never source text. A call is treated as
+    /// recognized when any mutant (including ones pushed earlier, such as
+    /// AUTH-005 or typed EVENT-002) lies inside its span.
+    fn record_skipped_candidate(&mut self, node: &ExprMethodCall, method: &str) {
+        let Some(expected_args) = supported_sink_arities(method) else {
+            return;
+        };
+        let Some((start, end, span)) = span_to_offsets(self.source, node.span()) else {
+            return;
+        };
+        if self
+            .mutants
+            .iter()
+            .any(|mutant| mutant.start_byte >= start && mutant.end_byte <= end)
+        {
+            return;
+        }
+        let reason = if !expected_args.contains(&node.args.len()) {
+            SkipReason::UnsupportedShape
+        } else if matches!(node.receiver.as_ref(), Expr::Struct(_)) {
+            // A struct literal `.publish(..)` without `#[contractevent]`.
+            SkipReason::MissingTypeEvidence
+        } else if receiver_ident(&node.receiver).is_some() {
+            SkipReason::MissingTypeEvidence
+        } else {
+            SkipReason::UnsupportedReceiver
+        };
+        self.skipped.push(SkippedCandidate {
+            file: self.file.clone(),
+            function: self.current_function.clone(),
+            line: span.line,
+            column: span.column,
+            method: method.to_owned(),
+            reason,
+        });
+    }
+
+    fn with_entrypoints_only(mut self, enabled: bool) -> Self {
+        self.entrypoints_only = enabled;
+        self
+    }
+
+    /// True while `--entrypoints-only` is active outside a contract entrypoint.
+    fn outside_selected_entrypoint(&self) -> bool {
+        self.entrypoints_only && !self.in_entrypoint
     }
 
     fn snapshot_scope(&self) -> LexicalScope {
@@ -1743,6 +1671,33 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
+    }
+
+    /// Visits the operands of a `let` chain left to right. A `let` operand's
+    /// scrutinee is visited before its pattern binds, so `let Some(x) = x`
+    /// still reads the outer `x`; its bindings then shadow earlier names and,
+    /// for a simple `Some(binding)` over an `Option<Address>` parameter,
+    /// become Address candidates for the remaining operands and the body.
+    /// Boolean operands (guards) are visited in the scope built so far.
+    fn visit_let_chain_operands(&mut self, operands: &[&Expr]) {
+        for operand in operands {
+            let Expr::Let(let_expr) = operand else {
+                visit::visit_expr(self, operand);
+                continue;
+            };
+            visit::visit_expr(self, &let_expr.expr);
+            let option_address = receiver_ident(&let_expr.expr)
+                .is_some_and(|name| contains_ident(&self.address_option_params, &name));
+            for name in pattern_names(&let_expr.pat) {
+                self.shadow_name(&name);
+            }
+            if option_address {
+                if let Some(binding) = option_address_binding(&let_expr.pat) {
+                    self.address_params.push(binding);
+                }
+            }
+            visit::visit_pat(self, &let_expr.pat);
+        }
     }
 
     fn normalized_type(&self, ty: &Type) -> Type {
@@ -1933,6 +1888,9 @@ impl<'a> SemanticVisitor<'a> {
         replacement: String,
         description: String,
     ) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
         let Some((start, end, source_span)) = span_to_offsets(self.source, span) else {
             return;
         };
@@ -1961,6 +1919,9 @@ impl<'a> SemanticVisitor<'a> {
     /// `Address` parameters of the enclosing function. The edit covers the span
     /// from the first role argument to the second, preserving the separator text.
     fn push_allowance_role_swap(&mut self, node: &ExprMethodCall, role_a: &str, role_b: &str) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
         let mut args = node.args.iter();
         let (Some(first), Some(second)) = (args.next(), args.next()) else {
             return;
@@ -2166,6 +2127,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         self.sdk_aliases = soroban_aliases(&node.items);
         self.impl_method_collisions = impl_method_collisions(node);
+        self.generated_clients = generated_client_names(&node.items);
         self.typed_event_structs = node
             .items
             .iter()
@@ -2359,23 +2321,63 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        // A free function is never a contract entrypoint.
+        let previous_entrypoint = std::mem::replace(&mut self.in_entrypoint, false);
         let previous = self.enter_signature(&node.sig, &node.block);
         self.push_stored_authority_mutants(&node.block);
         visit::visit_item_fn(self, node);
         self.leave_signature(previous);
+        self.in_entrypoint = previous_entrypoint;
+    }
+
+    /// `#[contractclient]` traits are SDK-generated client declarations, not
+    /// user contract logic.
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if node
+            .attrs
+            .iter()
+            .any(|attribute| is_sdk_attribute(attribute, "contractclient"))
+        {
+            return;
+        }
+        visit::visit_item_trait(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // Impls of a type generated by `#[contractclient]` are not user logic.
+        if let Type::Path(type_path) = node.self_ty.as_ref() {
+            if type_path.path.segments.last().is_some_and(|segment| {
+                self.generated_clients
+                    .contains(&ident_unraw(&segment.ident))
+            }) {
+                return;
+            }
+        }
         let previous = self.impl_type.replace(type_display_name(&node.self_ty));
+        let previous_contract_impl = std::mem::replace(
+            &mut self.in_contract_impl,
+            node.attrs
+                .iter()
+                .any(|attribute| is_sdk_attribute(attribute, "contractimpl")),
+        );
+        let previous_is_trait = std::mem::replace(&mut self.impl_is_trait, node.trait_.is_some());
         visit::visit_item_impl(self, node);
+        self.impl_is_trait = previous_is_trait;
+        self.in_contract_impl = previous_contract_impl;
         self.impl_type = previous;
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        // Inside `#[contractimpl]`, `pub` methods (and every method of a trait
+        // impl) are exported entrypoints; private methods are helpers.
+        let is_entrypoint = self.in_contract_impl
+            && (self.impl_is_trait || matches!(node.vis, syn::Visibility::Public(_)));
+        let previous_entrypoint = std::mem::replace(&mut self.in_entrypoint, is_entrypoint);
         let previous = self.enter_signature(&node.sig, &node.block);
         self.push_stored_authority_mutants(&node.block);
         visit::visit_impl_item_fn(self, node);
         self.leave_signature(previous);
+        self.in_entrypoint = previous_entrypoint;
     }
 
     fn visit_local(&mut self, node: &'ast Local) {
@@ -2415,6 +2417,10 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 let ty = self.normalized_type(&typed.ty);
                 if type_is_address(&ty) {
                     self.address_params.push(name);
+                } else if type_is_option_of_address(&ty) {
+                    // Explicit `Option<Address>` evidence lets a later
+                    // `match`/`if let` bind its `Some(..)` payload as an Address.
+                    self.address_option_params.push(name);
                 } else if type_is_env(&ty) {
                     self.env_params.push(name);
                 } else if type_is_token_client(&ty) {
@@ -2468,6 +2474,13 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.body);
+            self.restore_scope(previous);
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let yields_address = receiver_ident(&let_expr.expr)
@@ -2548,6 +2561,19 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            // #360: each `&&` operand sees only the bindings introduced by the
+            // `let` operands before it. The then-branch sees all of them; the
+            // else-branch runs in the scope from before the `if`.
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.then_branch);
+            self.restore_scope(previous);
+            if let Some((_, else_expr)) = &node.else_branch {
+                visit::visit_expr(self, else_expr);
+            }
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let option_address = receiver_ident(&let_expr.expr)
@@ -2887,6 +2913,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        self.record_skipped_candidate(node, &method_name);
         visit::visit_expr_method_call(self, node);
     }
 }
@@ -2962,20 +2989,7 @@ fn parse_duration(value: &str) -> std::result::Result<u64, String> {
 
 fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()> {
     if let Some(minimum) = minimum {
-        let killed = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Killed))
-            .count();
-        let survived = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Survived))
-            .count();
-        let viable = killed + survived;
-        let actual = if viable == 0 {
-            0.0
-        } else {
-            killed as f64 * 100.0 / viable as f64
-        };
+        let actual = OutcomeCounts::tally(results).score();
         if actual < minimum {
             return Err(ScoreThresholdFailure { actual, minimum }.into());
         }
@@ -2988,9 +3002,12 @@ struct SelectionFilters<'a> {
     package: &'a [String],
     operator: Option<&'a str>,
     exclude_globs: Vec<String>,
+    entrypoints_only: bool,
+    include_globs: Vec<String>,
     shard: Option<Shard>,
-    file: Option<&'a str>,
-    function: Option<&'a str>,
+    sample: Option<SampleSpec>,
+    file: &'a [String],
+    function: &'a [String],
     changed_file: &'a [PathBuf],
     diff_base: Option<&'a str>,
     changed_functions: bool,
@@ -3003,16 +3020,24 @@ impl SelectionFilters<'_> {
         if let Some(operator) = self.operator {
             filters.push(format!("--operator {operator}"));
         }
-        if let Some(file) = self.file {
-            filters.push(format!("--file {file}"));
-        }
-        if let Some(function) = self.function {
-            filters.push(format!("--function {function}"));
-        }
+        filters.extend(self.file.iter().map(|file| format!("--file {file}")));
+        filters.extend(
+            self.function
+                .iter()
+                .map(|function| format!("--function {function}")),
+        );
         filters.extend(
             self.exclude_globs
                 .iter()
                 .map(|glob| format!("--exclude-path {glob}")),
+        );
+        if self.entrypoints_only {
+            filters.push("--entrypoints-only".to_owned());
+        }
+        filters.extend(
+            self.include_globs
+                .iter()
+                .map(|glob| format!("--include-path {glob}")),
         );
         filters
     }
@@ -3038,7 +3063,7 @@ impl SelectionFilters<'_> {
         root: &Path,
         stats: DiscoveryStats,
         after_discovery: usize,
-        after_changed: usize,
+        before_sharding: usize,
     ) -> diagnostics::EmptySelection {
         let discovery_filters = self.discovery_filters();
         let changed_filters = self.changed_filters();
@@ -3047,6 +3072,10 @@ impl SelectionFilters<'_> {
             .map(|value| format!("--shard {}/{}", value.index, value.total));
         let mut filters = discovery_filters.clone();
         filters.extend(changed_filters.iter().cloned());
+        filters.extend(
+            self.sample
+                .map(|value| format!("--sample {} --sample-seed {}", value.count, value.seed)),
+        );
         filters.extend(shard.iter().cloned());
         diagnostics::EmptySelection {
             root: root.to_path_buf(),
@@ -3058,7 +3087,9 @@ impl SelectionFilters<'_> {
             unparsable_files: stats.unparsable_files,
             candidates: stats.candidates,
             after_discovery,
-            after_changed,
+            // A sample is empty only when its population is, so this count
+            // still identifies an empty changed-code selection.
+            after_changed: before_sharding,
         }
     }
 }
@@ -3067,7 +3098,12 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::fatal(&error);
+            if error
+                .downcast_ref::<diagnostics::JsonDiagnosticsEmitted>()
+                .is_none()
+            {
+                diagnostics::fatal(&error);
+            }
             if error.downcast_ref::<BaselineFailure>().is_some() {
                 std::process::ExitCode::from(3)
             } else if error.downcast_ref::<ScoreThresholdFailure>().is_some() {
@@ -3079,22 +3115,38 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn parse_cli(args: Vec<OsString>) -> Cli {
     let mut command = Cli::command();
     if env::var_os("NO_COLOR").is_some() {
         // Apply before parsing so help and argument errors also honor NO_COLOR.
         command = command.color(ColorChoice::Never);
     }
-    let matches = command.get_matches_from(normalized_args());
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let matches = command.get_matches_from(args);
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
 
+fn run() -> Result<()> {
+    let args = normalized_args();
+    let mut cli = parse_cli(args.clone());
+    if let Some(configured) = project_config_args(&args, &cli)? {
+        // Config values are injected as ordinary options, so CLI flags that
+        // were given explicitly still win.
+        cli = parse_cli(configured);
+    }
+
+    let mut stdout = output::stdout();
     match cli.command {
         Commands::List {
             path,
             package,
             operator,
             exclude_path,
+            follow_includes,
+            entrypoints_only,
+            include_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3102,90 +3154,193 @@ fn run() -> Result<()> {
             changed_functions,
             json,
             count_only,
+            explain_skipped,
             output,
+            diagnostics: diagnostic_format,
         } => {
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let package_dirs = resolve_package_filter(&root, &package)?;
-            let selection_filters = SelectionFilters {
-                package: &package,
-                operator: operator.as_deref(),
-                exclude_globs: exclude_path
-                    .iter()
-                    .map(|glob| glob.glob().to_string())
-                    .collect(),
-                shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
-                changed_file: &changed_file,
-                diff_base: diff_base.as_deref(),
-                changed_functions,
-            };
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let sample = SampleSpec::from_options(sample, sample_seed);
+            let json_diagnostics = diagnostic_format == DiagnosticsFormat::Json;
+            let requested_path = path.clone();
+            let outcome = (|| -> Result<()> {
+                let root = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot resolve {}", path.display()))?;
+                let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+                let selection_filters = SelectionFilters {
+                    entrypoints_only,
+                    package: &package,
+                    operator: operator.as_deref(),
+                    exclude_globs: exclude_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    include_globs: include_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    shard,
+                    sample,
+                    file: &file,
+                    function: &function,
+                    changed_file: &changed_file,
+                    diff_base: diff_base.as_deref(),
+                    changed_functions,
+                };
+                let Discovery {
+                    mutants,
+                    suppressed,
+                    mut stats,
+                } = discover_mutants_with_options(
+                    &root,
+                    package_dirs.as_deref(),
+                    operator.as_deref(),
+                    &file,
+                    &function,
+                    &exclusion_set(exclude_path)?,
+                    DiscoveryOptions {
+                        follow_includes,
+                        entrypoints_only,
+                    },
+                )?;
+                let included = inclusion_set(&include_path)?;
+                if let Some(included) = &included {
+                    stats.skipped.retain(|candidate| {
+                        included.is_match(normalized_report_path(&candidate.file))
+                    });
+                }
+                let skipped = std::mem::take(&mut stats.skipped);
+                let mutants = retain_included(mutants, included.as_ref());
+                let after_discovery = mutants.len();
+                let mutants = filter_changed_mutants(
+                    &root,
+                    mutants,
+                    &changed_file,
+                    diff_base.as_deref(),
+                    changed_functions,
+                )?;
+                let (mutants, sampling) = select_sample(mutants, sample);
+                let after_changed = mutants.len();
+                let mutants = select_shard(mutants, shard);
+                let selection =
+                    selection_filters.empty_selection(&root, stats, after_discovery, after_changed);
+                if json_diagnostics {
+                    diagnostics::emit_json_report(&diagnostics::discovery_diagnostics(
+                        &selection,
+                        mutants.is_empty(),
+                    ))?;
+                } else if mutants.is_empty() {
+                    diagnostics::report_empty_selection(&selection);
+                }
+                let mut report = report_writer(output.as_deref())?;
+                if count_only {
+                    writeln!(report, "{}", mutants.len())?;
+                } else if json {
+                    writeln!(
+                        report,
+                        "{}",
+                        serde_json::to_string_pretty(&ListReport {
+                            suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                                count: suppressed.len(),
+                                details: &suppressed,
+                            }),
+                            skipped: explain_skipped.then(|| SkippedReport::new(&skipped)),
+                            ..list_report(
+                                &mutants,
+                                SelectionMetadata::capture(
+                                    operator.as_deref(),
+                                    &file,
+                                    &function,
+                                    shard,
+                                    sampling,
+                                ),
+                            )
+                        })?
+                    )?;
+                } else {
+                    print_mutants(&mut report, &mutants)?;
+                    if let Some(sampling) = &sampling {
+                        writeln!(report, "Sample: {}", sampling.summary())?;
+                    }
+                    print_suppression_summary(&mut report, &suppressed)?;
+                    if explain_skipped {
+                        print_skipped(&mut report, &skipped)?;
+                    }
+                }
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => {}
+                Err(error) if json_diagnostics => {
+                    diagnostics::emit_json_report(&diagnostics::fatal_discovery_diagnostics(
+                        &error,
+                        &requested_path,
+                    ))?;
+                    return Err(diagnostics::JsonDiagnosticsEmitted.into());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Commands::PreviewStdin {
+            filename,
+            operator,
+            function,
+            json,
+            count_only,
+        } => {
             let Discovery {
                 mutants,
                 suppressed,
                 stats,
-            } = discover_mutants_detailed(
-                &root,
-                package_dirs.as_deref(),
+            } = discover_stdin_source(
+                io::stdin().lock(),
+                &filename,
                 operator.as_deref(),
-                file.as_deref(),
                 function.as_deref(),
-                &exclusion_set(exclude_path)?,
             )?;
-            let after_discovery = mutants.len();
-            let mutants = filter_changed_mutants(
-                &root,
-                mutants,
-                &changed_file,
-                diff_base.as_deref(),
-                changed_functions,
-            )?;
-            let after_changed = mutants.len();
-            let mutants = select_shard(mutants, shard);
             if mutants.is_empty() {
-                diagnostics::report_empty_selection(&selection_filters.empty_selection(
-                    &root,
-                    stats,
-                    after_discovery,
-                    after_changed,
-                ));
+                let filters: Vec<String> = [("--operator", &operator), ("--function", &function)]
+                    .into_iter()
+                    .filter_map(|(flag, value)| {
+                        value.as_ref().map(|value| format!("{flag} {value}"))
+                    })
+                    .collect();
+                diagnostics::report_empty_selection(&diagnostics::EmptySelection {
+                    root: filename,
+                    discovery_filters: filters.clone(),
+                    filters,
+                    files_scanned: stats.files_scanned,
+                    candidates: stats.candidates,
+                    ..diagnostics::EmptySelection::default()
+                });
             }
-            let mut report = report_writer(output.as_deref())?;
-            if count_only {
-                writeln!(report, "{}", mutants.len())?;
-            } else if json {
-                writeln!(
-                    report,
-                    "{}",
-                    serde_json::to_string_pretty(&ListReport {
-                        suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
-                            count: suppressed.len(),
-                            details: &suppressed,
-                        }),
-                        ..list_report(
-                            &mutants,
-                            SelectionMetadata::capture(
-                                operator.as_deref(),
-                                file.as_deref(),
-                                function.as_deref(),
-                                shard,
-                            ),
-                        )
-                    })?
-                )?;
-            } else {
-                print_mutants(&mut report, &mutants)?;
-                print_suppression_summary(&mut report, &suppressed)?;
-            }
+            write_list_report(
+                &mut stdout,
+                &mutants,
+                &suppressed,
+                SelectionMetadata::capture(
+                    operator.as_deref(),
+                    &[],
+                    &function.into_iter().collect::<Vec<_>>(),
+                    None,
+                    None,
+                ),
+                json,
+                count_only,
+            )?;
         }
         Commands::Test {
             path,
             package,
             operator,
             exclude_path,
+            follow_includes,
+            entrypoints_only,
+            include_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3218,6 +3373,9 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let sample = SampleSpec::from_options(sample, sample_seed);
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
             } else {
@@ -3238,8 +3396,8 @@ fn run() -> Result<()> {
                 &test_command,
                 timeouts,
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 shard,
             );
             let root = path
@@ -3251,7 +3409,7 @@ fn run() -> Result<()> {
             }
 
             let discovery_started = Instant::now();
-            let package_dirs = resolve_package_filter(&root, &package)?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
             let exclude_globs = exclude_path
                 .iter()
                 .map(|glob| glob.glob().to_string())
@@ -3260,9 +3418,15 @@ fn run() -> Result<()> {
                 package: &package,
                 operator: operator.as_deref(),
                 exclude_globs: exclude_globs.clone(),
+                entrypoints_only,
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
+                sample,
+                file: &file,
+                function: &function,
                 changed_file: &changed_file,
                 diff_base: diff_base.as_deref(),
                 changed_functions,
@@ -3271,14 +3435,19 @@ fn run() -> Result<()> {
                 mutants,
                 suppressed,
                 stats,
-            } = discover_mutants_detailed(
+            } = discover_mutants_with_options(
                 &root,
                 package_dirs.as_deref(),
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 &exclusion_set(exclude_path)?,
+                DiscoveryOptions {
+                    follow_includes,
+                    entrypoints_only,
+                },
             )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
             let after_discovery = mutants.len();
             let mutants = filter_changed_mutants(
                 &root,
@@ -3287,8 +3456,10 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
-            let after_changed = mutants.len();
+            let (mutants, sampling) = select_sample(mutants, sample);
+            let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
+            metadata.sampling = sampling;
             let discovery_ms = duration_ms(discovery_started.elapsed());
             if timing {
                 metadata.timing = Some(RunTiming {
@@ -3301,7 +3472,7 @@ fn run() -> Result<()> {
                     &root,
                     stats,
                     after_discovery,
-                    after_changed,
+                    before_sharding,
                 ));
             }
             if !mutants.is_empty() && runner == Runner::Nextest {
@@ -3322,15 +3493,15 @@ fn run() -> Result<()> {
                         })?
                     )?;
                 } else if markdown {
-                    print_markdown_report(&mut report, &[])?;
+                    print_markdown_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if html {
-                    print_html_report(&mut report, &[])?;
+                    print_html_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if sarif {
-                    print_sarif_report(&mut report, &[])?;
+                    print_sarif_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if csv {
                     print_csv_report(&mut report, &[])?;
                 } else if junit {
-                    print_junit_report(&mut report, &[])?;
+                    print_junit_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else {
                     if let Some(run_timing) = metadata.timing {
                         writeln!(
@@ -3348,7 +3519,7 @@ fn run() -> Result<()> {
                     print_github_annotations(&mut std::io::stderr(), &[])?;
                 }
                 if github_summary {
-                    append_github_summary(&[])?;
+                    append_github_summary(&[], metadata.sampling.as_ref())?;
                 }
                 ensure_min_score(&[], min_score)?;
                 return Ok(());
@@ -3390,7 +3561,14 @@ fn run() -> Result<()> {
                 function: function.clone(),
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
                 exclude_globs,
+                follow_includes,
+                entrypoints_only,
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard: shard.map(|value| format!("{}/{}", value.index, value.total)),
+                sample: sample.map(|value| format!("{}@{}", value.count, value.seed)),
                 changed_file: changed_file
                     .iter()
                     .map(|path| path.display().to_string())
@@ -3423,7 +3601,7 @@ fn run() -> Result<()> {
                 prog
             };
 
-            let cache_file = result_cache_path(&cache_base);
+            let cache_file = ResultCache::path_in(&cache_base);
             if clear_cache && cache_file.exists() {
                 pathguard::require_owned_cache_path(&cache_file, &cache_base)?;
                 fs::remove_file(&cache_file).with_context(|| {
@@ -3440,12 +3618,12 @@ fn run() -> Result<()> {
                     "persistent result cache enabled at {}",
                     cache_file.display()
                 ));
-                load_result_cache(&cache_file, &result_identity)?
+                Some(open_result_cache(&cache_file, result_identity)?)
             } else {
                 if no_cache {
                     diagnostics::note("persistent result cache disabled");
                 }
-                PersistentResultCache::empty(result_identity.clone())
+                None
             };
             let mut cache_hits = 0usize;
             let mut cache_misses = 0usize;
@@ -3530,8 +3708,8 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    outcome_slots[index] = Some(completed.outcome.clone());
-                } else if cache_enabled {
+                    outcome_slots[index] = Some(completed.outcome);
+                } else if let Some(result_cache) = &result_cache {
                     if let Some(completed) = result_cache.find(mutant) {
                         cache_hits += 1;
                         if text_progress {
@@ -3545,7 +3723,7 @@ fn run() -> Result<()> {
                                 mutant.description
                             )?;
                         }
-                        outcome_slots[index] = Some(completed.outcome.clone());
+                        outcome_slots[index] = Some(completed.outcome);
                     } else {
                         cache_misses += 1;
                         if text_progress {
@@ -3591,11 +3769,13 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    progress.record_completed(mutant, outcome.clone());
+                    progress.record_completed(mutant, *outcome);
                     save_progress_atomic(&progress_path, &progress)?;
-                    if cache_enabled {
-                        result_cache.record(mutant, outcome.clone());
-                        save_result_cache(&cache_file, &mut result_cache)?;
+                    if let Some(result_cache) = &mut result_cache {
+                        if is_cacheable(outcome) {
+                            result_cache.record(mutant, *outcome);
+                        }
+                        result_cache.save()?;
                     }
                     Ok(())
                 },
@@ -3642,12 +3822,11 @@ fn run() -> Result<()> {
                 });
             }
 
-            if cache_enabled {
-                result_cache.identity = result_identity;
-                save_result_cache(&cache_file, &mut result_cache)?;
+            if let Some(result_cache) = &mut result_cache {
+                result_cache.save()?;
                 diagnostics::note(&format!(
                     "result cache: {cache_hits} hit(s), {cache_misses} miss(es), {} stored",
-                    result_cache.entries.len()
+                    result_cache.len()
                 ));
             }
 
@@ -3664,15 +3843,15 @@ fn run() -> Result<()> {
                     })?
                 )?;
             } else if markdown {
-                print_markdown_report(&mut report, &results)?;
+                print_markdown_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if html {
-                print_html_report(&mut report, &results)?;
+                print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if sarif {
-                print_sarif_report(&mut report, &results)?;
+                print_sarif_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if csv {
                 print_csv_report(&mut report, &results)?;
             } else if junit {
-                print_junit_report(&mut report, &results)?;
+                print_junit_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else {
                 if let Some(run_timing) = metadata.timing {
                     writeln!(
@@ -3685,7 +3864,7 @@ fn run() -> Result<()> {
                         run_timing.test_ms
                     )?;
                 }
-                print_summary(&mut report, &results)?;
+                print_summary(&mut report, &results, metadata.sampling.as_ref())?;
                 print_suppression_summary(&mut report, &suppressed)?;
             }
             if !suppressed.is_empty() && (markdown || html || sarif || csv || junit) {
@@ -3695,7 +3874,7 @@ fn run() -> Result<()> {
                 print_github_annotations(&mut std::io::stderr(), &results)?;
             }
             if github_summary {
-                append_github_summary(&results)?;
+                append_github_summary(&results, metadata.sampling.as_ref())?;
             }
             ensure_min_score(&results, min_score)?;
         }
@@ -3709,20 +3888,24 @@ fn run() -> Result<()> {
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
             let paths = clean_generated_state(&root, target_dir.as_deref(), dry_run)?;
             if paths.is_empty() {
-                println!("No Soro Mutants generated state found.");
+                writeln!(stdout, "No Soro Mutants generated state found.")?;
             } else {
                 for path in paths {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{} {}",
                         if dry_run { "Would remove" } else { "Removed" },
                         path.display()
-                    );
+                    )?;
                 }
             }
         }
         Commands::ValidateCorpus { path } => {
             let count = validate_corpus(&path)?;
-            println!("Validated {count} corpus entries (schema version 1).");
+            writeln!(
+                stdout,
+                "Validated {count} corpus entries (schema version 1)."
+            )?;
         }
         Commands::BenchmarkMatrix {
             manifest,
@@ -3759,9 +3942,9 @@ fn run() -> Result<()> {
         Commands::CheckPlatform { json } => {
             let report = check_platform_policy()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                print_platform_report(&mut io::stdout(), &report)?;
+                print_platform_report(&mut stdout, &report)?;
             }
             if report.status == "unsupported" {
                 bail!(
@@ -3769,21 +3952,89 @@ fn run() -> Result<()> {
                 );
             }
         }
+        Commands::Diff {
+            path,
+            id,
+            package,
+            operator,
+            exclude_path,
+            follow_includes,
+            entrypoints_only,
+            include_path,
+            sample,
+            sample_seed,
+            shard,
+            file,
+            function,
+            changed_file,
+            diff_base,
+            changed_functions,
+            output,
+        } => {
+            let sample = SampleSpec::from_options(sample, sample_seed);
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+            let Discovery { mutants, .. } = discover_mutants_with_options(
+                &root,
+                package_dirs.as_deref(),
+                operator.as_deref(),
+                &file,
+                &function,
+                &exclusion_set(exclude_path)?,
+                DiscoveryOptions {
+                    follow_includes,
+                    entrypoints_only,
+                },
+            )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
+            let mutants = filter_changed_mutants(
+                &root,
+                mutants,
+                &changed_file,
+                diff_base.as_deref(),
+                changed_functions,
+            )?;
+            let (mutants, _) = select_sample(mutants, sample);
+            let mutants = select_shard(mutants, shard);
+            let Some(mutant) = mutants.iter().find(|mutant| mutant.id == id) else {
+                bail!(
+                    "mutant {id:?} is not in the current selection ({} mutant(s)); IDs depend on the selection flags, so pass the same flags that were given to `list`",
+                    mutants.len()
+                );
+            };
+            // Read-only: the diff is built in memory and the source is never written.
+            let source = read_rust_source(&root.join(&mutant.file))?;
+            let diff = mutant_unified_diff(&source, mutant)?;
+            let mut report = report_writer(output.as_deref())?;
+            report.write_all(diff.as_bytes())?;
+        }
         Commands::Operators { json } => {
             if json {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&OperatorsReport::current())?
-                );
+                )?;
             } else {
-                print_operators(&mut io::stdout())?;
+                print_operators(&mut stdout)?;
+            }
+        }
+        Commands::CompletePackages { path } => {
+            for name in completion_package_names(&path) {
+                writeln!(stdout, "{name}")?;
             }
         }
         Commands::Completions { shell } => {
-            io::stdout().write_all(&completion_script(shell))?;
+            stdout.write_all(&completion_script(shell))?;
         }
     }
 
+    // Surface failures that only appear when buffered output is written out.
+    stdout.flush().context("cannot write to stdout")?;
     Ok(())
 }
 
@@ -4118,7 +4369,7 @@ fn load_benchmark_manifest(path: &Path) -> Result<BenchmarkManifest> {
             bail!("{location}.test_command must not be empty");
         }
         if let Some(operator) = target.operator.as_deref() {
-            if !BUILTIN_OPERATORS.iter().any(|(id, _)| *id == operator) {
+            if !operators::is_builtin(operator) {
                 bail!("{location}.operator is not a built-in operator: {operator}");
             }
         }
@@ -4510,8 +4761,8 @@ fn run_benchmark_matrix(
             &root,
             None,
             target.operator.as_deref(),
-            target.file.as_deref(),
-            target.function.as_deref(),
+            target.file.as_slice(),
+            target.function.as_slice(),
             &exclusion_set(Vec::new())?,
         )?;
 
@@ -4579,7 +4830,7 @@ fn run_benchmark_matrix(
                 target.id
             )
         })?;
-        if report.schema_version != JSON_SCHEMA_VERSION {
+        if report.schema_version != REPORT_SCHEMA_VERSION {
             bail!(
                 "benchmark target {} emitted unsupported JSON schema_version {}",
                 target.id,
@@ -5013,7 +5264,10 @@ fn print_platform_report(report: &mut dyn Write, policy: &PlatformReport) -> Res
     Ok(())
 }
 
-fn append_github_summary(results: &[MutantResult]) -> Result<()> {
+fn append_github_summary(
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) else {
         // An explicit opt-in remains safe for local runs and non-GitHub CI.
         return Ok(());
@@ -5024,7 +5278,7 @@ fn append_github_summary(results: &[MutantResult]) -> Result<()> {
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot append GitHub job summary at {}", path.display()))?;
-    print_markdown_report(&mut summary, results)?;
+    print_markdown_report(&mut summary, results, sampling)?;
     Ok(())
 }
 
@@ -5044,8 +5298,197 @@ fn report_writer(output: Option<&Path>) -> Result<Box<dyn Write>> {
                 .with_context(|| format!("cannot create report at {}", path.display()))?;
             Ok(Box::new(file))
         }
-        None => Ok(Box::new(io::stdout())),
+        None => Ok(Box::new(output::stdout())),
     }
+}
+
+/// File name looked up in the project root when `--config` is not given.
+const PROJECT_CONFIG_FILE: &str = "soro-mutants.json";
+const PROJECT_CONFIG_VERSION: u32 = 1;
+
+/// Versioned project defaults (`docs/project-config.md`). Unknown keys are
+/// rejected, and no key can carry a command to execute.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectConfig {
+    version: u32,
+    #[serde(default)]
+    package: Vec<String>,
+    operator: Option<String>,
+    #[serde(default)]
+    exclude_path: Vec<String>,
+    #[serde(default)]
+    include_path: Vec<String>,
+    file: Option<String>,
+    function: Option<String>,
+    runner: Option<String>,
+    timeout: Option<String>,
+    jobs: Option<u16>,
+}
+
+fn load_project_config(path: &Path) -> Result<ProjectConfig> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("cannot read project config {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if value.get("test_command").is_some() {
+        bail!(
+            "invalid project config {}: test_command is not allowed in a config file; pass --test-command explicitly",
+            path.display()
+        );
+    }
+    let config: ProjectConfig = serde_json::from_value(value)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if config.version != PROJECT_CONFIG_VERSION {
+        bail!(
+            "unsupported project config version {} in {} (supported: {})",
+            config.version,
+            path.display(),
+            PROJECT_CONFIG_VERSION
+        );
+    }
+    if let Some(operator) = &config.operator {
+        parse_operator(operator).map_err(|message| {
+            anyhow::anyhow!("invalid project config {}: {message}", path.display())
+        })?;
+    }
+    if let Some(runner) = &config.runner {
+        if !matches!(runner.as_str(), "cargo-test" | "nextest") {
+            bail!(
+                "invalid project config {}: runner must be cargo-test or nextest, got {runner:?}",
+                path.display()
+            );
+        }
+    }
+    Ok(config)
+}
+
+/// True when the command line already sets one of these flags (long form,
+/// `--flag=value`, or a short flag with an attached value). Stops at `--`.
+fn cli_sets_flag(args: &[OsString], long: &str, short: Option<char>) -> bool {
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        if arg == "--" {
+            break;
+        }
+        if arg == long || arg.starts_with(&format!("{long}=")) {
+            return true;
+        }
+        if let Some(short) = short {
+            if !arg.starts_with("--") && arg.starts_with(&format!("-{short}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl ProjectConfig {
+    /// Options this config contributes for a `list` or `test` run, as
+    /// `--flag=value` words in a fixed order. A flag the command line already
+    /// sets is skipped, so CLI values always take precedence.
+    fn as_args(&self, is_test: bool, cli_args: &[OsString]) -> Vec<OsString> {
+        let mut out: Vec<OsString> = Vec::new();
+        let mut add = |flag: &str, short: Option<char>, values: Vec<&str>| {
+            if values.is_empty() || cli_sets_flag(cli_args, flag, short) {
+                return;
+            }
+            for value in values {
+                out.push(OsString::from(format!("{flag}={value}")));
+            }
+        };
+        add(
+            "--package",
+            Some('p'),
+            self.package.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--operator",
+            None,
+            self.operator.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--exclude-path",
+            None,
+            self.exclude_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--include-path",
+            None,
+            self.include_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--file",
+            None,
+            self.file.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--function",
+            None,
+            self.function.iter().map(String::as_str).collect(),
+        );
+        if is_test {
+            add(
+                "--runner",
+                None,
+                self.runner.iter().map(String::as_str).collect(),
+            );
+            add(
+                "--timeout",
+                None,
+                self.timeout.iter().map(String::as_str).collect(),
+            );
+            let jobs = self.jobs.map(|jobs| jobs.to_string());
+            add(
+                "--jobs",
+                Some('j'),
+                jobs.iter().map(String::as_str).collect(),
+            );
+        }
+        out
+    }
+}
+
+/// Returns the argument list with project-config defaults spliced in right
+/// after the `list`/`test`/`diff` subcommand, or `None` when no config applies.
+///
+/// `--no-config` skips the lookup entirely; `--config PATH` must exist; without
+/// either, `soro-mutants.json` in the project root is used when present.
+fn project_config_args(args: &[OsString], cli: &Cli) -> Result<Option<Vec<OsString>>> {
+    let (path, is_test) = match &cli.command {
+        Commands::List { path, .. } | Commands::Diff { path, .. } => (path, false),
+        Commands::Test { path, .. } => (path, true),
+        _ => return Ok(None),
+    };
+    if cli.no_config {
+        return Ok(None);
+    }
+    let config_path = match &cli.config {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let candidate = path.join(PROJECT_CONFIG_FILE);
+            if !candidate.is_file() {
+                return Ok(None);
+            }
+            candidate
+        }
+    };
+    let config = load_project_config(&config_path)?;
+    let Some(subcommand) = args
+        .iter()
+        .skip(1)
+        .position(|arg| arg == "list" || arg == "test" || arg == "diff")
+        .map(|index| index + 1)
+    else {
+        return Ok(None);
+    };
+    let injected = config.as_args(is_test, &args[subcommand + 1..]);
+    if injected.is_empty() {
+        return Ok(None);
+    }
+    let mut configured = args.to_vec();
+    configured.splice(subcommand + 1..subcommand + 1, injected);
+    Ok(Some(configured))
 }
 
 fn normalized_args() -> Vec<OsString> {
@@ -5421,98 +5864,21 @@ fn discover_mutants(
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<Vec<Mutant>> {
-    Ok(discover_mutants_with_suppressions(
-        root,
-        None,
-        operator,
-        file_filter,
-        function_filter,
-        exclusions,
-    )?
-    .0)
+    let files: Vec<String> = file_filter.map(str::to_owned).into_iter().collect();
+    let functions: Vec<String> = function_filter.map(str::to_owned).into_iter().collect();
+    Ok(discover_mutants_with_suppressions(root, None, operator, &files, &functions, exclusions)?.0)
 }
 
-const MAX_RUST_SYNTAX_NESTING: usize = 256;
-
 fn validate_source_nesting(source: &str, path: &Path) -> Result<()> {
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut line_comment = false;
-    let mut block_comment = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment += 1;
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment -= 1;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        match bytes[i] {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_RUST_SYNTAX_NESTING {
-                    bail!(
-                        "Rust source nesting in {} exceeds supported depth {}",
-                        path.display(),
-                        MAX_RUST_SYNTAX_NESTING
-                    );
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
+    if parser::validate_nesting(source).is_err() {
+        bail!(
+            "Rust source nesting in {} exceeds supported depth {}",
+            path.display(),
+            MAX_RUST_SYNTAX_NESTING
+        );
     }
     Ok(())
 }
-
-const MAX_RUST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_rust_source(path: &Path) -> Result<String> {
     let metadata =
@@ -5528,12 +5894,241 @@ fn read_rust_source(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
+/// Whether `attribute` is the SDK attribute `name`: bare (`#[contractimpl]`)
+/// or `#[soroban_sdk::contractimpl]`. Similarly named attributes such as
+/// `#[my_contractimpl]` or `#[other::contractimpl]` do not match.
+fn is_sdk_attribute(attribute: &syn::Attribute, name: &str) -> bool {
+    let segments: Vec<String> = attribute
+        .path()
+        .segments
+        .iter()
+        .map(|segment| ident_unraw(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [only] => only == name,
+        [krate, last] => krate == "soroban_sdk" && last == name,
+        _ => false,
+    }
+}
+
+/// The client type named by `#[contractclient(name = "...")]`, if given.
+fn contractclient_name(attribute: &syn::Attribute) -> Option<String> {
+    let mut name = None;
+    let _ = attribute.parse_nested_meta(|meta| {
+        if meta.path.is_ident("name") {
+            let value: syn::LitStr = meta.value()?.parse()?;
+            name = Some(value.value());
+        } else if meta.input.peek(syn::Token![=]) {
+            let _: Expr = meta.value()?.parse()?;
+        }
+        Ok(())
+    });
+    name
+}
+
+/// Client type names generated by `#[contractclient]` traits (inline modules
+/// included): the explicit `name = "..."`, else `<Trait>Client`.
+fn generated_client_names(items: &[Item]) -> std::collections::HashSet<String> {
+    fn walk(items: &[Item], out: &mut std::collections::HashSet<String>) {
+        for item in items {
+            match item {
+                Item::Trait(item_trait) => {
+                    if let Some(attribute) = item_trait
+                        .attrs
+                        .iter()
+                        .find(|attribute| is_sdk_attribute(attribute, "contractclient"))
+                    {
+                        out.insert(contractclient_name(attribute).unwrap_or_else(|| {
+                            format!("{}Client", ident_unraw(&item_trait.ident))
+                        }));
+                    }
+                }
+                Item::Mod(item_mod) => {
+                    if let Some((_, inner)) = &item_mod.content {
+                        walk(inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    walk(items, &mut out);
+    out
+}
+
+/// Optional discovery behaviors (all off by default).
+#[derive(Clone, Copy, Debug, Default)]
+struct DiscoveryOptions {
+    /// Follow literal `include!("path")` items to files inside the project root.
+    follow_includes: bool,
+    /// Only mutate `#[contractimpl]` entrypoints.
+    entrypoints_only: bool,
+}
+
+/// One `include!(...)` item found in a parsed file.
+enum IncludeRef {
+    Literal(String),
+    NonLiteral,
+}
+
+#[derive(Default)]
+struct IncludeCollector(Vec<IncludeRef>);
+
+impl<'ast> Visit<'ast> for IncludeCollector {
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        let path = &node.mac.path;
+        let is_include = path.is_ident("include")
+            || (path.segments.len() == 2
+                && path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "std" || segment.ident == "core")
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "include"));
+        if is_include {
+            match syn::parse2::<syn::LitStr>(node.mac.tokens.clone()) {
+                Ok(literal) => self.0.push(IncludeRef::Literal(literal.value())),
+                Err(_) => self.0.push(IncludeRef::NonLiteral),
+            }
+        }
+        visit::visit_item_macro(self, node);
+    }
+}
+
+fn collect_includes(file: &syn::File) -> Vec<IncludeRef> {
+    let mut collector = IncludeCollector::default();
+    collector.visit_file(file);
+    collector.0
+}
+
+struct IncludeContext<'a> {
+    root: &'a Path,
+    package_dirs: Option<&'a [PathBuf]>,
+    exclusions: &'a GlobSet,
+    entrypoints_only: bool,
+    /// Canonical paths already discovered, from the directory walk or an include.
+    visited: std::collections::HashSet<PathBuf>,
+}
+
+/// Discovers files reached by literal `include!` items, conservatively.
+///
+/// Only string-literal paths that resolve (relative to the including file) to a
+/// file inside the project root are followed. Expressions, absolute paths,
+/// missing or external files, and cycles are skipped with a warning; files
+/// already discovered (including the ones the directory walk found) are never
+/// discovered twice. Exclusions and `--package` still apply.
+fn follow_includes(
+    includer: &Path,
+    references: Vec<IncludeRef>,
+    ctx: &mut IncludeContext<'_>,
+    stack: &mut Vec<PathBuf>,
+    mutants: &mut Vec<Mutant>,
+    stats: &mut DiscoveryStats,
+) -> Result<()> {
+    let shown = normalized_report_path(includer.strip_prefix(ctx.root).unwrap_or(includer));
+    for reference in references {
+        let literal = match reference {
+            IncludeRef::Literal(value) => value,
+            IncludeRef::NonLiteral => {
+                diagnostics::warning(&format!(
+                    "include! in {shown} is not followed: only string literal paths are supported"
+                ));
+                continue;
+            }
+        };
+        if Path::new(&literal).is_absolute() {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: absolute paths are not supported"
+            ));
+            continue;
+        }
+        let Some(parent) = includer.parent() else {
+            continue;
+        };
+        let Ok(target) = parent.join(&literal).canonicalize() else {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: file not found"
+            ));
+            continue;
+        };
+        if !target.starts_with(ctx.root) {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: path is outside the project root"
+            ));
+            continue;
+        }
+        if !target.is_file() {
+            continue;
+        }
+        let relative = target
+            .strip_prefix(ctx.root)
+            .unwrap_or(&target)
+            .to_path_buf();
+        let in_ignored_dir = relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(
+                    ".git"
+                        | "target"
+                        | ".soro-mutants-target"
+                        | ".soro-mutants-worktree"
+                        | "mutants.out"
+                        | "node_modules"
+                )
+            )
+        });
+        if in_ignored_dir || ctx.exclusions.is_match(&relative) {
+            continue;
+        }
+        if let Some(allowed) = ctx.package_dirs {
+            if !allowed.iter().any(|dir| target.starts_with(dir)) {
+                continue;
+            }
+        }
+        if stack.contains(&target) {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: include cycle"
+            ));
+            continue;
+        }
+        if !ctx.visited.insert(target.clone()) {
+            continue;
+        }
+
+        let source = read_rust_source(&target)?;
+        validate_source_nesting(&source, &target)?;
+        let mut syntax = match syn::parse_file(&source) {
+            Ok(file) => file,
+            Err(_) => {
+                stats.unparsable_files.push(relative);
+                continue;
+            }
+        };
+        stats.files_scanned += 1;
+        sdk_reexports::normalize(&mut syntax);
+        let nested = collect_includes(&syntax);
+        let mut visitor =
+            SemanticVisitor::new(&source, relative).with_entrypoints_only(ctx.entrypoints_only);
+        visitor.visit_file(&syntax);
+        mutants.extend(visitor.mutants);
+        stats.skipped.extend(visitor.skipped);
+
+        stack.push(target.clone());
+        follow_includes(&target, nested, ctx, stack, mutants, stats)?;
+        stack.pop();
+    }
+    Ok(())
+}
+
 fn discover_mutants_with_suppressions(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<(Vec<Mutant>, Vec<SuppressedMutant>)> {
     let discovery = discover_mutants_detailed(
@@ -5562,17 +6157,159 @@ struct DiscoveryStats {
     unparsable_files: Vec<PathBuf>,
     /// Mutants found before operator/file/function filters and suppression.
     candidates: usize,
+    /// Sink-like calls that produced no mutant, after `--file`/`--function`
+    /// selection, in deterministic order (#371).
+    skipped: Vec<SkippedCandidate>,
+}
+
+/// Why a call that looks like a supported Soroban sink produced no mutant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkipReason {
+    /// The receiver is not a simple binding or a recognized `env`/client
+    /// chain, e.g. `self.admin.require_auth()` or `get_admin(&e).require_auth()`.
+    UnsupportedReceiver,
+    /// The receiver is a simple binding, but nothing in the function proves
+    /// its Soroban type (an untyped or lookalike `Address`, token client,
+    /// `Env`, or event struct).
+    MissingTypeEvidence,
+    /// The method name matches, but the argument count is not a supported
+    /// shape for it (e.g. `transfer` with two arguments).
+    UnsupportedShape,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnsupportedReceiver => "unsupported receiver",
+            Self::MissingTypeEvidence => "missing type evidence",
+            Self::UnsupportedShape => "unsupported shape",
+        }
+    }
+}
+
+/// One skipped sink-like call. Carries no source text by design.
+#[derive(Clone, Debug, Serialize)]
+struct SkippedCandidate {
+    #[serde(serialize_with = "serialize_portable_path")]
+    file: PathBuf,
+    function: Option<String>,
+    line: usize,
+    column: usize,
+    method: String,
+    reason: SkipReason,
+}
+
+/// Method names that some operator recognizes, with the argument counts it
+/// supports. Calls with any other name are never reported as skipped.
+fn supported_sink_arities(method: &str) -> Option<&'static [usize]> {
+    match method {
+        "require_auth" => Some(&[0]),
+        "require_auth_for_args" => Some(&[1]),
+        "transfer" | "invoke_contract" => Some(&[3]),
+        "approve" | "transfer_from" => Some(&[4]),
+        "allowance" => Some(&[2]),
+        "burn_from" => Some(&[3]),
+        // Typed events take `&env`; `env.events().publish(topics, data)` two.
+        "publish" => Some(&[1, 2]),
+        // Instance storage takes two arguments, keyed storage three.
+        "extend_ttl" => Some(&[2, 3]),
+        _ => None,
+    }
+}
+
+/// `SkipReason` counts in a fixed order, every reason always present.
+#[derive(Serialize)]
+struct SkippedCounts {
+    unsupported_receiver: usize,
+    missing_type_evidence: usize,
+    unsupported_shape: usize,
+}
+
+impl SkippedCounts {
+    fn of(skipped: &[SkippedCandidate]) -> Self {
+        let count = |reason| skipped.iter().filter(|c| c.reason == reason).count();
+        Self {
+            unsupported_receiver: count(SkipReason::UnsupportedReceiver),
+            missing_type_evidence: count(SkipReason::MissingTypeEvidence),
+            unsupported_shape: count(SkipReason::UnsupportedShape),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkippedReport<'a> {
+    total: usize,
+    counts: SkippedCounts,
+    candidates: &'a [SkippedCandidate],
+}
+
+impl<'a> SkippedReport<'a> {
+    fn new(skipped: &'a [SkippedCandidate]) -> Self {
+        Self {
+            total: skipped.len(),
+            counts: SkippedCounts::of(skipped),
+            candidates: skipped,
+        }
+    }
+}
+
+fn print_skipped(report: &mut dyn Write, skipped: &[SkippedCandidate]) -> Result<()> {
+    let counts = SkippedCounts::of(skipped);
+    writeln!(
+        report,
+        "Skipped candidates: {} (unsupported receiver: {}, missing type evidence: {}, unsupported shape: {})",
+        skipped.len(),
+        counts.unsupported_receiver,
+        counts.missing_type_evidence,
+        counts.unsupported_shape
+    )?;
+    for candidate in skipped {
+        writeln!(
+            report,
+            "  {}:{}:{} {} in {}: {}",
+            normalized_report_path(&candidate.file),
+            candidate.line,
+            candidate.column,
+            candidate.method,
+            candidate.function.as_deref().unwrap_or("<no function>"),
+            candidate.reason.label()
+        )?;
+    }
+    Ok(())
 }
 
 fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<Discovery> {
+    discover_mutants_with_options(
+        root,
+        package_dirs,
+        operator,
+        file_filter,
+        function_filter,
+        exclusions,
+        DiscoveryOptions::default(),
+    )
+}
+
+fn discover_mutants_with_options(
+    root: &Path,
+    package_dirs: Option<&[PathBuf]>,
+    operator: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
+    exclusions: &GlobSet,
+    options: DiscoveryOptions,
+) -> Result<Discovery> {
     let mut stats = DiscoveryStats::default();
+    let mut visited_files = std::collections::HashSet::new();
+    let mut pending_includes: Vec<(PathBuf, Vec<IncludeRef>)> = Vec::new();
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -5617,7 +6354,7 @@ fn discover_mutants_detailed(
             .unwrap_or(entry.path())
             .to_path_buf();
         let mut syntax = match syn::parse_file(&source) {
-            Ok(file) => file,
+            Ok(syntax) => syntax,
             Err(_) => {
                 stats.unparsable_files.push(relative);
                 continue;
@@ -5628,31 +6365,117 @@ fn discover_mutants_detailed(
         // Resolve only explicit local pub use soroban_sdk re-exports inside
         // this parsed file. Never consult other modules, crates, or glob imports.
         sdk_reexports::normalize(&mut syntax);
-        let mut visitor = SemanticVisitor::new(&source, relative);
+        let mut visitor =
+            SemanticVisitor::new(&source, relative).with_entrypoints_only(options.entrypoints_only);
         visitor.visit_file(&syntax);
         mutants.extend(visitor.mutants);
+        stats.skipped.extend(visitor.skipped);
+        if options.follow_includes {
+            if let Ok(canonical) = entry.path().canonicalize() {
+                visited_files.insert(canonical.clone());
+                pending_includes.push((canonical, collect_includes(&syntax)));
+            }
+        }
     }
 
+    if options.follow_includes {
+        // Sorted so warnings and traversal never depend on directory order.
+        pending_includes.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut context = IncludeContext {
+            root: &root,
+            package_dirs,
+            exclusions,
+            entrypoints_only: options.entrypoints_only,
+            visited: visited_files,
+        };
+        for (includer, references) in pending_includes {
+            let mut stack = vec![includer.clone()];
+            follow_includes(
+                &includer,
+                references,
+                &mut context,
+                &mut stack,
+                &mut mutants,
+                &mut stats,
+            )?;
+        }
+    }
+
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        file_filter,
+        function_filter,
+    ))
+}
+
+/// Parses one source file and returns its unfiltered candidate mutants.
+fn recognize_source(source: &str, file: &Path) -> syn::Result<Vec<Mutant>> {
+    let mut syntax = syn::parse_file(source)?;
+    // Resolve only explicit local pub use soroban_sdk re-exports inside
+    // this parsed file. Never consult other modules, crates, or glob imports.
+    sdk_reexports::normalize(&mut syntax);
+    let mut visitor = SemanticVisitor::new(source, file.to_path_buf());
+    visitor.visit_file(&syntax);
+    Ok(visitor.mutants)
+}
+
+/// Applies filters, suppression, ordering, and ID assignment.
+fn finish_discovery(
+    mut mutants: Vec<Mutant>,
+    mut stats: DiscoveryStats,
+    operator: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
+) -> Discovery {
     stats.candidates = mutants.len();
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
     }
-    if let Some(file_filter) = file_filter {
-        let normalized = file_filter.replace('\\', "/");
+    // #369: repeated selectors are a union within their group (`--file a
+    // --file b` keeps mutants in either file) and groups intersect (a mutant
+    // must also match one `--function`). A mutant matching several selectors
+    // is kept once, so overlapping or duplicate selectors never duplicate it.
+    if !file_filter.is_empty() {
+        let normalized: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
         mutants.retain(|m| {
-            m.file
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with(&normalized)
+            let file = m.file.to_string_lossy().replace('\\', "/");
+            normalized
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str()))
         });
     }
-    if let Some(function_filter) = function_filter {
+    if !function_filter.is_empty() {
         mutants.retain(|m| {
-            m.function
-                .as_deref()
-                .is_some_and(|name| function_name_matches(name, function_filter))
+            m.function.as_deref().is_some_and(|name| {
+                function_filter
+                    .iter()
+                    .any(|filter| function_name_matches(name, filter))
+            })
         });
     }
+
+    // Skipped candidates honor the same file and function selectors as
+    // mutants; they have no operator, so `--operator` does not apply.
+    let normalized_files: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
+    stats.skipped.retain(|candidate| {
+        let file = candidate.file.to_string_lossy().replace('\\', "/");
+        (normalized_files.is_empty()
+            || normalized_files
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str())))
+            && (function_filter.is_empty()
+                || candidate.function.as_deref().is_some_and(|name| {
+                    function_filter
+                        .iter()
+                        .any(|filter| function_name_matches(name, filter))
+                }))
+    });
+    stats.skipped.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.method, a.reason)
+            .cmp(&(&b.file, b.line, b.column, &b.method, b.reason))
+    });
 
     let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
 
@@ -5665,11 +6488,47 @@ fn discover_mutants_detailed(
     }
 
     stats.unparsable_files.sort();
-    Ok(Discovery {
+    Discovery {
         mutants,
         suppressed,
         stats,
-    })
+    }
+}
+
+/// Discovers mutants in Rust source read from `input`.
+///
+/// `filename` only labels the results. No file is opened and no process is run.
+fn discover_stdin_source(
+    input: impl Read,
+    filename: &Path,
+    operator: Option<&str>,
+    function_filter: Option<&str>,
+) -> Result<Discovery> {
+    let source = parser::read_bounded_source(input, filename).map_err(anyhow::Error::msg)?;
+    validate_source_nesting(&source, filename)?;
+    let mutants = recognize_source(&source, filename).map_err(|error| {
+        let position = error.span().start();
+        anyhow::anyhow!(
+            "cannot parse {}:{}:{}: {error}",
+            filename.display(),
+            position.line,
+            position.column + 1
+        )
+    })?;
+    let stats = DiscoveryStats {
+        files_scanned: 1,
+        ..DiscoveryStats::default()
+    };
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        &[],
+        &function_filter
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Names bound anywhere in a function body (let, closure, match and loop
@@ -6223,11 +7082,6 @@ fn is_soroban_events_receiver(expr: &Expr, env_params: &[String]) -> bool {
     }
 }
 
-fn source_for_span(source: &str, span: Span) -> Option<&str> {
-    let (start, end, _) = span_to_offsets(source, span)?;
-    source.get(start..end)
-}
-
 fn swapped_transfer_replacement(source: &str, node: &ExprMethodCall) -> Option<String> {
     let receiver = source_for_span(source, node.receiver.span())?;
     let mut args = node.args.iter();
@@ -6254,59 +7108,13 @@ fn receiver_ident(expr: &Expr) -> Option<String> {
             .map(|segment| segment.ident.to_string()),
         Expr::Reference(reference) => receiver_ident(&reference.expr),
         Expr::Paren(paren) => receiver_ident(&paren.expr),
-        _ => None,
-    }
-}
-
-fn span_to_offsets(source: &str, span: Span) -> Option<(usize, usize, SourceSpan)> {
-    let start = span.start();
-    let end = span.end();
-    let start_byte = line_column_to_offset(source, start.line, start.column)?;
-    let end_byte = line_column_to_offset(source, end.line, end.column)?;
-
-    // proc-macro2 line/column positions count Unicode scalar values. The
-    // mutation engine uses UTF-8 byte offsets instead; report byte columns
-    // explicitly so all consumers see one stable, documented convention.
-    source.get(start_byte..end_byte)?;
-    let first_on_start_line = line_column_to_offset(source, start.line, 0)?;
-    let first_on_end_line = line_column_to_offset(source, end.line, 0)?;
-    Some((
-        start_byte,
-        end_byte,
-        SourceSpan {
-            line: start.line,
-            column: start_byte - first_on_start_line + 1,
-            end_line: end.line,
-            end_column: end_byte - first_on_end_line + 1,
-        },
-    ))
-}
-
-fn line_column_to_offset(source: &str, target_line: usize, target_column: usize) -> Option<usize> {
-    if target_line == 0 {
-        return None;
-    }
-
-    let mut offset = 0usize;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let line_number = index + 1;
-        if line_number == target_line {
-            // Span columns count Unicode characters. Convert the character
-            // boundary to its byte index before slicing source.
-            return line
-                .char_indices()
-                .map(|(byte, _)| byte)
-                .chain(std::iter::once(line.len()))
-                .nth(target_column)
-                .map(|byte| offset + byte);
+        // `(*client)` reaches the same binding. The receiver is still matched
+        // by name against known typed bindings, so a deref of an unknown smart
+        // pointer (`*boxed`) is never recognized.
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_ident(&unary.expr)
         }
-        offset += line.len();
-    }
-
-    if target_line == source.lines().count() + 1 && target_column == 0 {
-        Some(source.len())
-    } else {
-        None
+        _ => None,
     }
 }
 
@@ -6465,7 +7273,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     let base = target_dir_base(root, target_dir);
     let progress = base.join("progress.json");
     let identity = base.join("cache-identity.json");
-    let result_cache = result_cache_path(&base);
+    let result_cache = ResultCache::path_in(&base);
     let target_root = baseline.parent().unwrap_or(root);
     reject_cleanup_symlink(&scratch)?;
     reject_cleanup_symlink(target_root)?;
@@ -6987,30 +7795,62 @@ fn apply_mutant(root: &Path, mutant: &Mutant) -> Result<()> {
     Ok(())
 }
 
-fn replace_source_range(
-    source: &str,
-    start_byte: usize,
-    end_byte: usize,
-    expected: &str,
-    replacement: &str,
-) -> Result<String> {
-    if start_byte >= end_byte
-        || end_byte > source.len()
-        || !source.is_char_boundary(start_byte)
-        || !source.is_char_boundary(end_byte)
-    {
-        bail!("invalid UTF-8 source span {start_byte}..{end_byte}");
-    }
+/// Renders `mutant` as a unified diff against `source` (#372).
+///
+/// The diff names the project-relative path (forward slashes) on both sides
+/// and holds a single hunk with only the lines the edit touches: no context
+/// lines, so it shows the edit and nothing else. Every line keeps its exact
+/// bytes, including `\r\n` endings and non-ASCII text, and a final line
+/// without a newline is marked `\ No newline at end of file`. The edit is
+/// applied with the same checked replacement as a real run, so a stale or
+/// non-UTF-8-boundary span is an error rather than a wrong diff.
+fn mutant_unified_diff(source: &str, mutant: &Mutant) -> Result<String> {
+    let mutated = replace_source_range(
+        source,
+        mutant.start_byte,
+        mutant.end_byte,
+        &mutant.original,
+        &mutant.replacement,
+    )
+    .with_context(|| format!("cannot render {} at {}", mutant.id, mutant.file.display()))?;
 
-    if &source[start_byte..end_byte] != expected {
-        bail!("source text does not match the selected mutation range");
-    }
+    let block_start = source[..mutant.start_byte]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let block_end = source[mutant.end_byte..]
+        .find('\n')
+        .map_or(source.len(), |index| mutant.end_byte + index + 1);
+    let old_block = &source[block_start..block_end];
+    let new_end = block_end + mutated.len() - source.len();
+    let new_block = &mutated[block_start..new_end];
 
-    let mut mutated = String::with_capacity(source.len() + replacement.len());
-    mutated.push_str(&source[..start_byte]);
-    mutated.push_str(replacement);
-    mutated.push_str(&source[end_byte..]);
-    Ok(mutated)
+    let old_lines: Vec<&str> = old_block.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_block.split_inclusive('\n').collect();
+    let first_line = source[..block_start].matches('\n').count() + 1;
+    let range = |count: usize| {
+        if count == 0 {
+            format!("{},0", first_line - 1)
+        } else {
+            format!("{first_line},{count}")
+        }
+    };
+
+    let path = normalized_report_path(&mutant.file);
+    let mut diff = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{} +{} @@\n",
+        range(old_lines.len()),
+        range(new_lines.len())
+    );
+    for (prefix, lines) in [('-', &old_lines), ('+', &new_lines)] {
+        for line in lines.iter() {
+            diff.push(prefix);
+            diff.push_str(line);
+            if !line.ends_with('\n') {
+                diff.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(diff)
 }
 
 const PROCESS_EXCERPT_LIMIT: usize = 8 * 1024;
@@ -7214,6 +8054,36 @@ fn print_mutants(report: &mut dyn Write, mutants: &[Mutant]) -> Result<()> {
     Ok(())
 }
 
+/// Writes the result of a discovery-only command.
+fn write_list_report(
+    report: &mut dyn Write,
+    mutants: &[Mutant],
+    suppressed: &[SuppressedMutant],
+    metadata: Option<SelectionMetadata>,
+    json: bool,
+    count_only: bool,
+) -> Result<()> {
+    if count_only {
+        writeln!(report, "{}", mutants.len())?;
+    } else if json {
+        writeln!(
+            report,
+            "{}",
+            serde_json::to_string_pretty(&ListReport {
+                suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                    count: suppressed.len(),
+                    details: suppressed,
+                }),
+                ..list_report(mutants, metadata)
+            })?
+        )?;
+    } else {
+        print_mutants(report, mutants)?;
+        print_suppression_summary(report, suppressed)?;
+    }
+    Ok(())
+}
+
 fn print_operators(report: &mut dyn Write) -> Result<()> {
     for (id, description) in BUILTIN_OPERATORS {
         writeln!(report, "{:<10}  {}", id, description)?;
@@ -7262,48 +8132,25 @@ fn print_suppression_summary(
     Ok(())
 }
 
-fn print_summary(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_summary(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     print_report_banner(report)?;
-    let killed = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Killed))
-        .count();
-    let survived = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Survived))
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Unviable))
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Timeout))
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        killed as f64 * 100.0 / viable as f64
-    };
+    let counts = OutcomeCounts::tally(results);
 
     writeln!(report, "\nSummary")?;
-    writeln!(report, "  Generated : {}", results.len())?;
-    writeln!(report, "  Killed    : {}", killed)?;
-    writeln!(report, "  Survived  : {}", survived)?;
-    writeln!(report, "  Unviable  : {}", unviable)?;
-    writeln!(report, "  Timeout   : {}", timeout)?;
-    writeln!(report, "  Score     : {:.1}%", score)?;
+    writeln!(report, "  Generated : {}", counts.generated)?;
+    writeln!(report, "  Killed    : {}", counts.killed)?;
+    writeln!(report, "  Survived  : {}", counts.survived)?;
+    writeln!(report, "  Unviable  : {}", counts.unviable)?;
+    writeln!(report, "  Timeout   : {}", counts.timeout)?;
+    writeln!(report, "  Score     : {:.1}%", counts.score())?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "  Sample    : {}", sampling.summary())?;
+    }
     Ok(())
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn mutant_location(mutant: &Mutant) -> String {
@@ -7453,32 +8300,20 @@ fn escape_csv_field(value: &str) -> String {
     }
 }
 
-fn print_html_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_html_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     use std::collections::BTreeMap;
-
-    let mut counts = [0usize; 4];
-    let mut by_operator: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
-    for result in results {
-        let index = match result.outcome {
-            Outcome::Killed => 0,
-            Outcome::Survived => 1,
-            Outcome::Unviable => 2,
-            Outcome::Timeout => 3,
-        };
-        counts[index] += 1;
-        by_operator.entry(&result.mutant.operator).or_default()[index] += 1;
-    }
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let by_operator = summary_by_operator(results);
     let operator_indices: BTreeMap<&str, usize> = by_operator
         .keys()
         .enumerate()
-        .map(|(idx, &op)| (op, idx))
+        .map(|(idx, op)| (op.as_str(), idx))
         .collect();
-    let viable = counts[0] + counts[1];
-    let score = if viable == 0 {
-        0.0
-    } else {
-        counts[0] as f64 * 100.0 / viable as f64
-    };
     report.write_all(r#"<!doctype html>
 <html lang="en">
 <head>
@@ -7503,10 +8338,9 @@ small { color: #516577; }
 .filter-option input { margin: 0; }
 .filter-option input:focus-visible { outline: 2px solid #0b5cad; outline-offset: 2px; }
 .filter-hint { margin: 0; font-size: .85rem; color: #516577; }
-.mutant-results { display: flex; flex-direction: column; counter-reset: visible-mutants; }
+.mutant-results { display: flex; flex-direction: column; }
 .mutant-results > .filter-status { order: -1; margin: 0 0 .75rem; padding: .5rem .75rem; background: #edf2f5; border-radius: 6px; font-size: .95rem; font-weight: 600; }
-.filtered-count::after { content: counter(visible-mutants); }
-.mutant-list > article.mutant { counter-increment: visible-mutants; }
+.filtered-count { display: none; }
 .report:has(#filter-outcome-killed:checked) .mutant-list > article.mutant:not([data-outcome="KILLED"]),
 .report:has(#filter-outcome-survived:checked) .mutant-list > article.mutant:not([data-outcome="SURVIVED"]),
 .report:has(#filter-outcome-unviable:checked) .mutant-list > article.mutant:not([data-outcome="UNVIABLE"]),
@@ -7517,6 +8351,13 @@ small { color: #516577; }
             report,
             ".report:has(#filter-op-{idx}:checked) .mutant-list > article.mutant:not([data-op-idx=\"{idx}\"]) {{ display: none; }}"
         )?;
+    }
+    for outcome in ["all", "killed", "survived", "unviable", "timeout"] {
+        for op in std::iter::once("all".to_owned())
+            .chain((0..operator_indices.len()).map(|idx| idx.to_string()))
+        {
+            writeln!(report, ".report:has(#filter-outcome-{outcome}:checked):has(#filter-op-{op}:checked) .filtered-count[data-outcome-filter=\"{outcome}\"][data-operator-filter=\"{op}\"] {{ display: inline; }}")?;
+        }
     }
     report.write_all(r#"details.mutant-diff { margin-top: .5rem; border: 1px solid #dce4e9; border-radius: 6px; padding: .5rem .75rem; background: #fafbfc; }
 details.mutant-diff > summary { cursor: pointer; font-weight: 600; }
@@ -7535,28 +8376,35 @@ details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outlin
 "#.as_bytes())?;
     for (name, count) in [
         ("Generated", results.len()),
-        ("Killed", counts[0]),
-        ("Survived", counts[1]),
-        ("Unviable", counts[2]),
-        ("Timeout", counts[3]),
+        ("Killed", counts.killed),
+        ("Survived", counts.survived),
+        ("Unviable", counts.unviable),
+        ("Timeout", counts.timeout),
     ] {
         writeln!(report, "<tr><td>{name}</td><td>{count}</td></tr>")?;
     }
     writeln!(
         report,
         "</tbody></table><p><strong>Semantic score: {score:.1}%</strong> ({}/{viable} viable mutants killed).</p></section>",
-        counts[0]
+        counts.killed
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(
+            report,
+            "<section><h2>Sampled run</h2><p>{}</p></section>",
+            escape_html(&sampling.summary())
+        )?;
+    }
     writeln!(report, "<section><h2>By operator</h2><table><thead><tr><th>Operator</th><th>Killed</th><th>Survived</th><th>Unviable</th><th>Timeout</th></tr></thead><tbody>")?;
     for (operator, values) in &by_operator {
         writeln!(
             report,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(operator),
-            values[0],
-            values[1],
-            values[2],
-            values[3]
+            values.killed,
+            values.survived,
+            values.unviable,
+            values.timeout
         )?;
     }
     writeln!(
@@ -7580,10 +8428,10 @@ details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outlin
             results.len()
         )?;
         for (id_suffix, value, label, count) in [
-            ("killed", "KILLED", "KILLED", counts[0]),
-            ("survived", "SURVIVED", "SURVIVED", counts[1]),
-            ("unviable", "UNVIABLE", "UNVIABLE", counts[2]),
-            ("timeout", "TIMEOUT", "TIMEOUT", counts[3]),
+            ("killed", "KILLED", "KILLED", counts.killed),
+            ("survived", "SURVIVED", "SURVIVED", counts.survived),
+            ("unviable", "UNVIABLE", "UNVIABLE", counts.unviable),
+            ("timeout", "TIMEOUT", "TIMEOUT", counts.timeout),
         ] {
             writeln!(
                 report,
@@ -7601,8 +8449,8 @@ details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outlin
             results.len()
         )?;
         for (operator, values) in &by_operator {
-            let idx = operator_indices[operator];
-            let total = values.iter().sum::<usize>();
+            let idx = operator_indices[operator.as_str()];
+            let total = values.generated;
             let escaped_op = escape_html(operator);
             writeln!(
                 report,
@@ -7660,11 +8508,29 @@ details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outlin
                 escape_html(&mutant.replacement)
             )?;
         }
-        // Placed after .mutant-list so the CSS counter counts only visible mutants;
-        // flex order: -1 renders it visually above the list.
         writeln!(
             report,
-            "</div><p class=\"filter-status\" role=\"status\" aria-live=\"polite\">Showing <span class=\"filtered-count\"></span> of <span class=\"total-count\">{}</span> mutants</p></div>",
+            "</div><p class=\"filter-status\" role=\"status\" aria-live=\"polite\">Showing "
+        )?;
+        for outcome_id in ["all", "killed", "survived", "unviable", "timeout"] {
+            let value = |c: &OutcomeCounts| match outcome_id {
+                "killed" => c.killed,
+                "survived" => c.survived,
+                "unviable" => c.unviable,
+                "timeout" => c.timeout,
+                _ => c.generated,
+            };
+            let count = value(&counts);
+            write!(report, "<span class=\"filtered-count\" data-outcome-filter=\"{outcome_id}\" data-operator-filter=\"all\">{count}</span>")?;
+            for (operator, tally) in &by_operator {
+                let idx = operator_indices[operator.as_str()];
+                let count = value(tally);
+                write!(report, "<span class=\"filtered-count\" data-outcome-filter=\"{outcome_id}\" data-operator-filter=\"{idx}\">{count}</span>")?;
+            }
+        }
+        writeln!(
+            report,
+            " of <span class=\"total-count\">{}</span> mutants</p></div>",
             results.len()
         )?;
     }
@@ -7705,7 +8571,11 @@ fn print_csv_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<
     Ok(())
 }
 
-fn print_junit_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_junit_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     let ordered = sorted_results(results);
     let killed = ordered
         .iter()
@@ -7762,6 +8632,13 @@ fn print_junit_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
         report,
         "      <property name=\"semantic_score\" value=\"{score:.1}\"/>"
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(
+            report,
+            "      <property name=\"sampling\" value=\"{}\"/>",
+            escape_xml_attr(&sampling.summary())
+        )?;
+    }
     writeln!(report, "    </properties>")?;
 
     for result in ordered {
@@ -7868,29 +8745,20 @@ fn print_junit_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
     Ok(())
 }
 
-fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
-    let killed = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Killed))
-        .count();
-    let survived = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Survived))
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Unviable))
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Timeout))
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        100.0 * killed as f64 / viable as f64
-    };
+fn print_markdown_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let OutcomeCounts {
+        killed,
+        survived,
+        unviable,
+        timeout,
+        ..
+    } = counts;
 
     writeln!(report, "# Soro Mutants Report\n")?;
     writeln!(
@@ -7913,6 +8781,9 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
         report,
         "\n**Semantic score: {score:.1}%** ({killed}/{viable} viable mutants killed).\n"
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "> **Sampled run:** {}\n", sampling.summary())?;
+    }
 
     for (heading, label, count) in [
         ("Survived", "SURVIVED", survived),
@@ -8046,7 +8917,11 @@ fn print_github_annotations(report: &mut dyn Write, results: &[MutantResult]) ->
     Ok(())
 }
 
-fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_sarif_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     use std::collections::BTreeMap;
 
     // Surviving mutants expose test gaps, not confirmed security vulnerabilities.
@@ -8057,11 +8932,8 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
     let mut rules = BTreeMap::new();
     for result in &survivors {
         let operator = result.mutant.operator.as_str();
-        let description = BUILTIN_OPERATORS
-            .iter()
-            .find(|(id, _)| *id == operator)
-            .map(|(_, description)| *description)
-            .unwrap_or(result.mutant.description.as_str());
+        let description =
+            operators::description(operator).unwrap_or(result.mutant.description.as_str());
         rules.insert(
             operator,
             serde_json::json!({
@@ -8114,7 +8986,7 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
         })
         .collect();
 
-    let sarif = serde_json::json!({
+    let mut sarif = serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -8128,17 +9000,15 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
             "results": findings
         }]
     });
+    if let Some(sampling) = sampling {
+        sarif["runs"][0]["properties"] = serde_json::json!({ "sampling": sampling });
+    }
     writeln!(report, "{}", serde_json::to_string_pretty(&sarif)?)?;
     Ok(())
 }
 
 fn outcome_label(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Outcome::Killed => "KILLED",
-        Outcome::Survived => "SURVIVED",
-        Outcome::Unviable => "UNVIABLE",
-        Outcome::Timeout => "TIMEOUT",
-    }
+    outcome.as_str()
 }
 
 #[cfg(test)]
@@ -8635,7 +9505,7 @@ mod tests {
             timing: None,
         }];
         let mut output = Vec::new();
-        print_html_report(&mut output, &results).unwrap();
+        print_html_report(&mut output, &results, None).unwrap();
         let html = String::from_utf8(output).unwrap();
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
@@ -8675,7 +9545,7 @@ mod tests {
         ];
 
         let mut output = Vec::new();
-        print_html_report(&mut output, &results).unwrap();
+        print_html_report(&mut output, &results, None).unwrap();
         let html = String::from_utf8(output).unwrap();
 
         // Offline, script-free, accessible filter controls
@@ -8689,8 +9559,10 @@ mod tests {
         assert!(html.contains("type=\"radio\" id=\"filter-op-all\" name=\"operator\""));
         assert!(html.contains("role=\"status\" aria-live=\"polite\""));
         assert!(html.contains("<span class=\"total-count\">2</span>"));
-        assert!(html.contains("counter-reset: visible-mutants;"));
-        assert!(html.contains(".filtered-count::after { content: counter(visible-mutants); }"));
+        assert!(html.contains("data-outcome-filter=\"all\" data-operator-filter=\"all\">2</span>"));
+        assert!(
+            html.contains("data-outcome-filter=\"survived\" data-operator-filter=\"all\">1</span>")
+        );
         // Hostile operator escaped in markup and never interpolated into CSS selectors
         assert!(html.contains("AUTH&lt;script&gt;&quot;]"));
         assert!(!html.contains("#filter-op-AUTH"));
@@ -8816,7 +9688,7 @@ mod tests {
         ];
 
         let mut out = Vec::new();
-        print_junit_report(&mut out, &results).unwrap();
+        print_junit_report(&mut out, &results, None).unwrap();
         let xml = String::from_utf8(out).unwrap();
 
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
@@ -8847,7 +9719,7 @@ mod tests {
             make("M0002", 2, Outcome::Timeout, "b"),
         ];
         let mut infra_out = Vec::new();
-        print_junit_report(&mut infra_out, &infra_only).unwrap();
+        print_junit_report(&mut infra_out, &infra_only, None).unwrap();
         let infra_xml = String::from_utf8(infra_out).unwrap();
         assert!(infra_xml.contains("tests=\"2\" failures=\"0\" errors=\"1\" skipped=\"1\""));
         assert!(infra_xml.contains("<property name=\"killed\" value=\"0\"/>"));
@@ -8947,6 +9819,278 @@ mod tests {
         let mut visitor = SemanticVisitor::new(source, PathBuf::from("src/lib.rs"));
         visitor.visit_file(&syntax);
         visitor.mutants
+    }
+
+    fn mutations_entrypoints_only(source: &str) -> Vec<Mutant> {
+        let syntax = syn::parse_file(source).expect("test source should parse");
+        let mut visitor =
+            SemanticVisitor::new(source, PathBuf::from("src/lib.rs")).with_entrypoints_only(true);
+        visitor.visit_file(&syntax);
+        visitor.mutants
+    }
+
+    fn auth_functions(mutants: &[Mutant]) -> Vec<String> {
+        let mut names: Vec<String> = mutants
+            .iter()
+            .filter(|m| m.operator == "AUTH-001")
+            .filter_map(|m| m.function.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const ENTRYPOINT_SOURCE: &str = r#"
+        use soroban_sdk::{contract, contractimpl, Address, Env};
+        #[contract] pub struct Vault;
+        fn helper(who: Address) { who.require_auth(); }
+        #[contractimpl]
+        impl Vault {
+            pub fn deposit(env: Env, who: Address) { who.require_auth(); }
+            fn private_helper(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[soroban_sdk::contractimpl(crate_path = "soroban_sdk")]
+        impl Vault {
+            pub fn withdraw(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[contractimpl]
+        impl Admin for Vault {
+            fn set_admin(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[my_contractimpl]
+        impl Other { pub fn fake(env: Env, who: Address) { who.require_auth(); } }
+        #[other::contractimpl]
+        impl Other2 { pub fn fake2(env: Env, who: Address) { who.require_auth(); } }
+        impl Plain { pub fn plain(env: Env, who: Address) { who.require_auth(); } }
+    "#;
+
+    #[test]
+    fn entrypoints_only_keeps_exported_contractimpl_methods() {
+        assert_eq!(
+            auth_functions(&mutations_entrypoints_only(ENTRYPOINT_SOURCE)),
+            ["deposit", "set_admin", "withdraw"]
+        );
+    }
+
+    #[test]
+    fn default_discovery_still_covers_helpers_and_lookalike_attributes() {
+        assert_eq!(
+            auth_functions(&mutations_for(ENTRYPOINT_SOURCE)),
+            [
+                "deposit",
+                "fake",
+                "fake2",
+                "helper",
+                "plain",
+                "private_helper",
+                "set_admin",
+                "withdraw"
+            ]
+        );
+    }
+
+    #[test]
+    fn contractclient_generated_declarations_and_impls_are_skipped() {
+        let mutants = mutations_for(
+            r#"
+            use soroban_sdk::{contract, contractclient, contractimpl, Address, Env};
+            #[contractclient(name = "VaultClient")]
+            pub trait VaultInterface { fn bump(env: Env, who: Address) { who.require_auth(); } }
+            impl<'a> VaultClient<'a> { pub fn bump_all(&self, who: Address) { who.require_auth(); } }
+            #[contractclient]
+            pub trait Oracle { fn read(env: Env, who: Address) { who.require_auth(); } }
+            impl OracleClient<'_> { pub fn read_all(&self, who: Address) { who.require_auth(); } }
+            #[contract] pub struct Vault;
+            #[contractimpl]
+            impl Vault { pub fn deposit(env: Env, who: Address) { who.require_auth(); } }
+            "#,
+        );
+        assert_eq!(auth_functions(&mutants), ["deposit"]);
+    }
+
+    #[test]
+    fn user_authored_client_uses_stay_discoverable_next_to_a_generated_client() {
+        let mutants = mutations_for(
+            r#"
+            use soroban_sdk::{contract, contractclient, contractimpl, Address, Env};
+            #[contractclient(name = "OracleClient")]
+            pub trait OracleInterface { fn value(env: Env) -> u32; }
+            #[contract] pub struct Verifier;
+            #[contractimpl]
+            impl Verifier {
+                pub fn verify(env: Env, dependency: Address, expected: u32) -> bool {
+                    let client = OracleClient::new(&env, &dependency);
+                    if client.value() != expected { panic!("unexpected return"); }
+                    true
+                }
+            }
+            "#,
+        );
+        assert!(mutants.iter().any(|m| m.operator == "CALL-003"));
+    }
+
+    fn call_targets(source: &str) -> Vec<String> {
+        mutations_for(source)
+            .into_iter()
+            .filter(|m| m.operator == "CALL-001")
+            .map(|m| m.original)
+            .collect()
+    }
+
+    #[test]
+    fn option_address_binding_is_visible_in_match_guard_and_body() {
+        let guard = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(guard, ["&target"]);
+
+        let body = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) => { env.invoke_contract::<()>(&target, &sym, args.clone()); }
+                    None => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(body, ["&target"]);
+    }
+
+    #[test]
+    fn option_address_binding_does_not_leak_into_other_arms_or_after_the_match() {
+        let targets = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    None => { env.invoke_contract::<()>(&target, &sym, args.clone()); }
+                    _ => {}
+                }
+                env.invoke_contract::<()>(&target, &sym, args.clone());
+            }
+            "#,
+        );
+        assert_eq!(targets, ["&target"]);
+    }
+
+    #[test]
+    fn typed_local_option_address_is_explicit_binding_evidence() {
+        let typed = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, sym: Symbol, args: Vec<Val>) {
+                let maybe: Option<Address> = None;
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(typed, ["&target"]);
+
+        // An unannotated scrutinee is not evidence of an Address payload.
+        let untyped = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, sym: Symbol, args: Vec<Val>) {
+                match lookup(&env) {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert!(untyped.is_empty());
+    }
+
+    #[test]
+    fn project_config_fills_only_options_the_command_line_leaves_unset() {
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{"version":1,"package":["a","b"],"operator":"AUTH-001","include_path":["src/**"],"runner":"nextest","jobs":3}"#,
+        )
+        .unwrap();
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Nothing set on the command line: every config key applies, in fixed order.
+        assert_eq!(
+            config.as_args(true, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**",
+                "--runner=nextest",
+                "--jobs=3",
+            ])
+        );
+        // Explicit CLI flags (long, `=`, and attached short forms) win.
+        assert_eq!(
+            config.as_args(
+                true,
+                &args(&[
+                    ".",
+                    "--operator",
+                    "TTL-001",
+                    "-pvault",
+                    "--runner=cargo-test",
+                    "-j2"
+                ])
+            ),
+            args(&["--include-path=src/**"])
+        );
+        // `list` has no runner options, so those keys are not injected.
+        assert_eq!(
+            config.as_args(false, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**"
+            ])
+        );
+        // Flags after `--` are not options.
+        assert!(cli_sets_flag(
+            &args(&["--operator", "X"]),
+            "--operator",
+            None
+        ));
+        assert!(!cli_sets_flag(
+            &args(&["--", "--operator"]),
+            "--operator",
+            None
+        ));
+    }
+
+    #[test]
+    fn project_config_rejects_unknown_keys_commands_and_bad_versions() {
+        let dir = std::env::temp_dir().join(format!("soro-config-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let error = |text: &str| {
+            load_project_config(&write("case.json", text))
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert!(load_project_config(&write("ok.json", r#"{"version":1,"package":["a"]}"#)).is_ok());
+        assert!(error(r#"{"version":1,"bogus":true}"#).contains("invalid project config"));
+        assert!(error(r#"{"version":2}"#).contains("unsupported project config version 2"));
+        assert!(error(r#"{"version":1,"test_command":"rm -rf /"}"#)
+            .contains("test_command is not allowed"));
+        assert!(error(r#"{"version":1,"operator":"NOPE-1"}"#).contains("unknown operator"));
+        assert!(error(r#"{"version":1,"runner":"make"}"#).contains("runner must be"));
+        assert!(error("{").contains("invalid project config"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9310,6 +10454,60 @@ mod tests {
         );
 
         assert!(mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn parenthesized_and_dereferenced_known_accessor_gets_ttl_mutant() {
+        let parenthesized = mutations_for(
+            r#"
+            fn keep_alive(env: Env, key: DataKey) {
+                let persistent = env.storage().persistent();
+                (persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert_eq!(
+            parenthesized
+                .iter()
+                .filter(|m| m.operator == "TTL-001")
+                .count(),
+            1
+        );
+
+        let dereferenced = mutations_for(
+            r#"
+            fn keep_alive(persistent: &soroban_sdk::storage::Persistent, key: DataKey) {
+                (*persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        let removal = dereferenced
+            .iter()
+            .find(|m| m.operator == "TTL-001")
+            .expect("deref of a known typed accessor should be recognized");
+        assert!(removal.original.contains("(*persistent)"));
+    }
+
+    #[test]
+    fn dereferenced_unknown_smart_pointer_gets_no_ttl_mutant() {
+        let mutants = mutations_for(
+            r#"
+            fn keep_alive(cache: Box<Cache>, boxed: Box<soroban_sdk::storage::Persistent>, key: DataKey) {
+                (*cache).extend_ttl(&key, 100, 1000);
+                (*boxed).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn deref_receiver_ident_unwraps_only_plain_bindings() {
+        let ident = |source: &str| receiver_ident(&syn::parse_str::<Expr>(source).unwrap());
+        assert_eq!(ident("(*client)").as_deref(), Some("client"));
+        assert_eq!(ident("*&client").as_deref(), Some("client"));
+        assert_eq!(ident("*self.client"), None);
+        assert_eq!(ident("-value"), None);
     }
 
     #[test]
@@ -10774,6 +11972,8 @@ mod discovery_quality_regressions {
 
     #[test]
     fn utf8_column_conversion_rejects_mid_character_and_bad_ranges() {
+        use cargo_soro_mutants::span::line_column_to_offset;
+
         assert_eq!(line_column_to_offset("λx\n", 1, 1), Some(2));
         assert_eq!(line_column_to_offset("λx\n", 1, 2), Some(3));
         assert_eq!(line_column_to_offset("🦀\n", 1, 1), Some(4));

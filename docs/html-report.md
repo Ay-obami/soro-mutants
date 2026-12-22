@@ -13,7 +13,7 @@ When at least one mutant is present, the report renders native HTML filter contr
 - **Outcome filter**: `<fieldset>` with `<legend>Filter by outcome</legend>` and radio buttons for `All outcomes`, `KILLED`, `SURVIVED`, `UNVIABLE`, and `TIMEOUT` (with static counts).
 - **Operator filter**: `<fieldset>` with `<legend>Filter by operator</legend>` and radio buttons for `All operators` and each discovered operator (with static counts).
 - **Keyboard and screen-reader support**: native radio groups support `Tab` navigation between groups and arrow keys within each group, with visible `:focus-visible` outlines.
-- **Visible total and filtered counts**: a status line (`role="status" aria-live="polite"`) displays both the visible total mutant count and a CSS counter-driven filtered count that reflects the currently displayed mutants without JavaScript.
+- **Visible total and filtered counts**: a status line (`role="status" aria-live="polite"`) displays both the visible total mutant count and a filtered count rendered as accessible text that reflects the currently displayed mutants without JavaScript.
 - **Selector safety**: CSS filtering matches numeric `data-op-idx` attributes so untrusted operator strings cannot inject CSS selectors or HTML markup.
 
 ## Expandable inline original-vs-mutant diff

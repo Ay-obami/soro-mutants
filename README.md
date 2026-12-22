@@ -88,7 +88,7 @@ The installed binary follows Cargo's subcommand convention, so it can be invoked
 
 ### Shell completions
 
-Generate completions directly from the CLI's Clap command definition (Bash, Zsh, and Fish):
+Generate completions directly from the CLI's Clap command definition (Bash, Zsh, Fish, and PowerShell):
 
 ```bash
 # Bash: load for the current session
@@ -104,6 +104,19 @@ cargo soro-mutants completions fish > ~/.config/fish/completions/cargo-soro-muta
 ```
 
 Create the Fish completions directory first if it does not exist. The generated scripts complete the executable `cargo-soro-mutants` (which Cargo invokes through `cargo soro-mutants`). They are not checked into the repository.
+
+PowerShell (Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Load for the current session
+cargo soro-mutants completions powershell | Out-String | Invoke-Expression
+
+# Persist: append to your profile (create it first if needed)
+New-Item -ItemType File -Force -Path $PROFILE | Out-Null
+cargo soro-mutants completions powershell >> $PROFILE
+```
+
+The PowerShell script is produced by the same `clap_complete` generator as the other shells and registers a native `Register-ArgumentCompleter` for `cargo-soro-mutants`. Limitations: like the other generated scripts it completes the `cargo-soro-mutants` executable name, not the `cargo soro-mutants` subcommand form; values such as operator IDs are offered, but file-path arguments fall back to PowerShell's default path completion. The shell name is case-sensitive on the command line (`powershell`).
 
 Set `NO_COLOR` (for example, `NO_COLOR=1 cargo soro-mutants --help`) to disable
 ANSI color in Soro Mutants output, including help and argument errors. Any value,
@@ -130,6 +143,42 @@ cargo soro-mutants list /path/to/project \
   --file contracts/pool/src/contract.rs \
   --function propose_admin
 ```
+
+`--file` and `--function` are repeatable. Repeats of the same flag are a
+union (a mutant in any of the listed files, or in any of the listed functions);
+the two groups intersect, so a mutant must match one `--file` **and** one
+`--function` when both are given. Duplicate or overlapping selectors select
+each mutant once, and their order on the command line does not change IDs,
+ordering, or reports:
+
+```bash
+cargo soro-mutants list /path/to/project \
+  --file contracts/pool/src/contract.rs --file contracts/pool/src/admin.rs \
+  --function propose_admin --function accept_admin
+```
+
+To see why a call that looks like a Soroban sink was not mutated, add
+`--explain-skipped` to `list`. It counts skipped calls by reason (unsupported
+receiver, missing type evidence, unsupported shape) and lists their locations
+without any source text. See
+[troubleshooting](docs/troubleshooting.md#why-was-this-call-not-mutated).
+
+Preview one mutant as a unified diff, without building or running anything:
+
+```bash
+cargo soro-mutants diff /path/to/project --id M0003
+```
+
+IDs come from `list` and depend on its selection flags, so pass the same
+`--package`, `--operator`, `--file`, `--function`, `--exclude-path`,
+changed-selection, and `--shard` flags to `diff` as to `list`. An ID that is not
+in that selection fails with exit 1 and prints nothing on stdout. The output
+names the project-relative path on both sides (`--- a/src/lib.rs`,
+`+++ b/src/lib.rs`) and holds one hunk with only the lines the edit touches, no
+context lines. Lines keep their exact bytes, including UTF-8 text and CRLF
+endings, and a missing final newline is marked the standard way. It can be
+applied with `git apply --unidiff-zero` (or `patch`). The source is only read,
+never written. Use `--output FILE` to write the diff to a file.
 
 Execute matching mutants:
 
@@ -403,6 +452,34 @@ Pass `--no-progress` to `test` to omit the `Baseline` lines and the per-mutant p
 
 Diagnostics go to stderr with a lowercase `error: `, `warning: `, or `note: ` prefix, and reports go to stdout or `--output`. When a selection is empty, stderr lists the active filters and says whether the result is a valid empty selection or a possible discovery problem (no Rust sources, or files that failed to parse). Releases before this one printed fatal errors as `Error: ...`. See [troubleshooting](docs/troubleshooting.md#message-format).
 
+### Preview source from stdin
+
+`preview-stdin` shows what the parser and recognizers find in one piece of Rust source:
+
+```bash
+cargo soro-mutants preview-stdin --filename src/lib.rs < src/lib.rs
+git show HEAD~1:src/lib.rs | cargo soro-mutants preview-stdin --operator AUTH-001 --json
+```
+
+It is for debugging discovery only: it never runs Cargo, opens a project file, or
+writes anything except its report on stdout. `--filename` is a label and is never
+opened; it must be a relative `.rs` path without `.` or `..`, and defaults to
+`stdin.rs`. `--operator`, `--function`, `--json`, and `--count-only` work as in `list`,
+and the JSON has the same shape.
+
+Input must be UTF-8 and is subject to the same 16 MiB and 256-level nesting limits as
+project files. Unlike `list`, which skips files that do not parse, `preview-stdin`
+exits 1 and prints the error location. IDs are numbered within the previewed source,
+so they can differ from the IDs of a project-wide `list`.
+
+### Piping output
+
+Closing the pipe early, as in `cargo soro-mutants list . | head`, is not an error. The
+command discards the remaining output and runs to completion, so its exit code still
+reflects the result, including `--min-score`. A long `test` run therefore continues
+after the reader exits; press Ctrl-C to stop it. Other write failures, such as a full
+disk, still exit 1.
+
 ### Exit codes for CI
 
 | Code | Meaning |
@@ -419,7 +496,15 @@ Treat these as command-level statuses, not codes for individual mutant outcomes.
 
 Both `list` and `test` validate `--operator` before accessing the project. IDs are
 case-sensitive: `AUTH-001`, `AUTH-002`, `EVENT-001`, `TOKEN-001`, and `TTL-001`.
-Unknown IDs exit with code 2 and list valid IDs; a valid ID with no matches succeeds.
+Unknown IDs exit with code 2. Close typos such as `AUTH-009` include nearest
+registry IDs; otherwise the error lists the stable valid ID set. Run
+`cargo soro-mutants operators` to discover the current IDs. A valid ID with no
+matches succeeds.
+
+`list --diagnostics json` writes a versioned diagnostic document to stderr while
+keeping the default human-readable notes and warnings unchanged. Each diagnostic
+has a stable `code`, a `message`, and a `path` when a project-relative file is
+relevant. See [JSON output compatibility](docs/json-output.md#discovery-diagnostics).
 
 Exclude generated or vendored sources from discovery with repeatable globs:
 
@@ -520,6 +605,29 @@ Results are classified as:
 - `TIMEOUT`: compile or test execution exceeded the configured timeout.
 
 A surviving mutant is **not automatically a vulnerability**. It means the configured tests did not distinguish the mutant from the original program and needs human review.
+
+### Sample mutants for exploratory runs
+
+Use `--sample COUNT` with `--sample-seed SEED` to try a fixed number of mutants
+from a large project:
+
+```bash
+cargo soro-mutants list /path/to/project --sample 20 --sample-seed 42
+cargo soro-mutants test /path/to/project --sample 20 --sample-seed 42 --json
+```
+
+Sampling is off by default and the two options must be used together; `COUNT` must
+be at least 1 and `SEED` is an unsigned 64-bit integer. Identical source, filters,
+count, and seed always select the same mutants. They keep their original IDs and
+order. If fewer than `COUNT` mutants match, all of them are selected.
+
+Sampling runs after every filter and before `--shard`, so the shards of a sampled
+run together cover exactly one sample. Use the same count and seed in every shard.
+
+**A sampled score is not full coverage.** It describes only the sampled mutants, and
+`--min-score` checks only that score. Every run prints the sample size on stderr, and
+text, Markdown, HTML, SARIF, and JSON reports record it. Changing the source or
+filters can change the sample. Do not use sampling as a release gate.
 
 ## Proof-of-concept result
 

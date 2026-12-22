@@ -20,7 +20,7 @@ array.
 
 | Report | Fields |
 | --- | --- |
-| List | `schema_version`, `mutants`; additive `metadata` is present when `--operator`, `--file`, `--function`, or `--shard` is selected |
+| List | `schema_version`, `mutants`; additive `metadata` is present when `--operator`, `--file`, `--function`, `--shard`, or `--sample` is selected |
 | Test | `schema_version`, `results`; each result has `mutant` and `outcome` |
 | Test run metadata | `metadata` contains nullable `rustc_version` and `cargo_version`, the configured `test_command`, effective `compile_timeout_seconds` and `test_timeout_seconds`, plus nullable `operator_filter`, `file_filter`, `function_filter`, `shard_index`, and `shard_total` selections |
 | Suppression summary | Optional `suppression` with `count` and `details` when suppressions were recorded |
@@ -45,6 +45,10 @@ Count `KILLED` and `SURVIVED` as viable. Exclude `UNVIABLE` and `TIMEOUT` from
 the denominator. The score is `100 × killed / viable`, with 0% when there are
 no viable results. For shards, combine counts from all successful reports
 before dividing.
+
+If `metadata.sampling` is present and its `complete` field is `false`, the score
+describes a sample only. Do not publish it as full coverage or compare it with
+scores from unsampled runs.
 
 Human-readable Markdown and HTML reports display the percentage to exactly one decimal place using Rust standard floating-point formatting (for example, 33.3% and 66.7%). Threshold evaluation uses the unrounded percentage, so display rounding never changes pass/fail behavior. Machine-readable JSON reports expose the underlying outcome counts; consumers should reproduce the score from those counts rather than parsing the displayed text.
 

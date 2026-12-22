@@ -24,6 +24,7 @@ Surviving mutants represent a **test-quality signal**, not a confirmed security 
 - `unviable`
 - `timeout`
 - `semantic_score`
+- `sampling` (only for sampled runs; qualifies the score as sample-specific)
 
 Each `<testcase>` sets `classname` to the operator ID, `name` to `<id> <location> (<function>)`, `file` to the portable forward-slash path, and `line` to the 1-based start line. When `--timing` is passed, `time` is emitted in seconds.
 
