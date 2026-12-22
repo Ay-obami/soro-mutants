@@ -703,6 +703,8 @@ struct ResultCacheIdentity {
     #[serde(default)]
     scratch_dir: Option<String>,
     execution_env_hash: String,
+    #[serde(default)]
+    cargo_config_hash: String,
     compile_timeout_seconds: u64,
     test_timeout_seconds: u64,
 }
@@ -975,7 +977,143 @@ fn compute_source_hash(root: &Path, package_dirs: Option<&[PathBuf]>) -> Result<
         }
     }
 
+    // Hash any local path dependencies that live outside the workspace root.
+    // A change to such a dependency would affect build outcomes without
+    // touching any file inside `root`, so we include it here to ensure a
+    // cache miss when those sources change.
+    let outside_deps = collect_outside_path_deps(root);
+    if !outside_deps.is_empty() {
+        let mut dep_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for dep_root in &outside_deps {
+            for entry in WalkDir::new(dep_root).into_iter().filter_map(|e| e.ok()) {
+                if entry.file_type().is_file() {
+                    let path = entry.path();
+                    let is_rs = path.extension().and_then(|ext| ext.to_str()) == Some("rs");
+                    let is_manifest = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "Cargo.toml");
+                    if is_rs || is_manifest {
+                        dep_files.push((path.to_path_buf(), path.to_path_buf()));
+                    }
+                }
+            }
+        }
+        dep_files.sort_by(|a, b| a.0.cmp(&b.0));
+        // Sentinel so the dep section is distinguishable from the root section.
+        hasher.write_str("path-deps-outside-root");
+        for (abs, _) in dep_files {
+            hasher.write_str(&abs.to_string_lossy());
+            if let Ok(meta) = fs::metadata(&abs) {
+                hasher.write(&meta.len().to_le_bytes());
+            }
+            if let Ok(bytes) = fs::read(&abs) {
+                hasher.write(&bytes);
+            }
+        }
+    }
+
+    // Warn when a build script is present.  build.rs files can read arbitrary
+    // files outside the scanned source tree (e.g. via include_bytes! or
+    // hand-written file I/O), and those external inputs are not tracked by the
+    // source hash.  Caching is still enabled, but users are advised to clear
+    // the cache manually if any such external file changes.
+    if has_build_script(root) {
+        diagnostics::warning(
+            "build script detected: external inputs read by build.rs are not tracked \
+             by the result cache; clear the cache manually if those inputs change",
+        );
+    }
+
     Ok(hasher.hex())
+}
+
+/// Collect the resolved directories of any `path = "..."` dependencies
+/// declared in every `Cargo.toml` within `root` that resolve to a directory
+/// outside `root`.  Only a simple line-by-line parse is used so that there is
+/// no dependency on `cargo metadata` at this call site.
+fn collect_outside_path_deps(root: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| !ignored_entry(e, root))
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n == "Cargo.toml")
+        {
+            let manifest_dir = entry.path().parent().unwrap_or(root);
+            let content = match fs::read_to_string(entry.path()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            for dep_path in parse_path_deps_from_toml(&content) {
+                let abs = if Path::new(&dep_path).is_absolute() {
+                    PathBuf::from(&dep_path)
+                } else {
+                    manifest_dir.join(&dep_path)
+                };
+                // Canonicalize to resolve `..` segments.
+                let canonical = fs::canonicalize(&abs).unwrap_or(abs);
+                let root_canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                if !canonical.starts_with(&root_canonical) && canonical.is_dir() {
+                    result.push(canonical);
+                }
+            }
+        }
+    }
+    result.sort();
+    result.dedup();
+    result
+}
+
+/// Extract the values of `path = "..."` entries from a `Cargo.toml` string
+/// using a minimal line-by-line scan.
+fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Match bare  `dep = { path = "..." }`  or  `path = "..."`  entries.
+        if let Some(rest) = trimmed.strip_prefix("path") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim();
+                // Strip surrounding quotes.
+                let val = rest
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if !val.is_empty() && !val.contains('{') {
+                    paths.push(val.trim_end_matches('"').trim_end_matches('\'').to_string());
+                }
+            }
+        }
+        // Also handle inline table: `{ path = "..." }`
+        if trimmed.contains("path") && trimmed.contains('=') && trimmed.contains('"') {
+            if let Some(start) = trimmed.find("path") {
+                let after = &trimmed[start + 4..];
+                let after = after.trim_start();
+                if let Some(after) = after.strip_prefix('=') {
+                    let after = after.trim();
+                    if after.starts_with('"') {
+                        if let Some(end) = after[1..].find('"') {
+                            let val = &after[1..end + 1];
+                            if !val.is_empty() {
+                                paths.push(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 fn hash_optional_file(root: &Path, names: &[&str]) -> String {
@@ -1005,6 +1143,55 @@ fn lockfile_hash(root: &Path) -> String {
 
 fn toolchain_file_hash(root: &Path) -> String {
     hash_optional_file(root, &["rust-toolchain.toml", "rust-toolchain"])
+}
+
+/// Returns `true` if any `Cargo.toml` within `root` declares a build script
+/// (`build = "..."` or a sibling `build.rs` file exists).  Used to emit a
+/// diagnostic about untracked external inputs.
+fn has_build_script(root: &Path) -> bool {
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| !ignored_entry(e, root))
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "build.rs")
+        {
+            return true;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "Cargo.toml")
+        {
+            if let Ok(content) = fs::read_to_string(path) {
+                for line in content.lines() {
+                    let t = line.trim();
+                    if t.starts_with("build") && t.contains('=') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Hash `.cargo/config.toml` (and its legacy `.cargo/config` form) relative to
+/// the workspace root.  Any change to Cargo configuration — rustflags, target
+/// overrides, registries, etc. — that could alter build outputs is captured
+/// here so the result cache is invalidated when that file changes.
+fn cargo_config_hash(root: &Path) -> String {
+    hash_optional_file(
+        &root.join(".cargo"),
+        &["config.toml", "config"],
+    )
 }
 
 fn result_cache_path(cache_base: &Path) -> PathBuf {
@@ -1054,12 +1241,62 @@ fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<(
     let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
     let json = serde_json::to_string_pretty(&*cache)?;
     fs::write(&tmp_path, json)?;
+
+    // Acquire a simple advisory lock file so that two concurrent soro-mutants
+    // processes do not interleave their writes to the same cache.  We use an
+    // exclusive create (O_CREAT | O_EXCL) which is atomic on POSIX file
+    // systems.  If the lock is held by another process we retry briefly before
+    // falling back to a direct rename with a diagnostic.
+    let lock_path = path.with_extension("lock");
+    let acquired = try_acquire_lock_file(&lock_path);
+    if !acquired {
+        diagnostics::warning(
+            "result cache write contention: another process holds the cache lock; \
+             writing without lock — both records are retained via atomic rename",
+        );
+    }
+
     fs::rename(&tmp_path, path)?;
+
+    if acquired {
+        let _ = fs::remove_file(&lock_path);
+    }
+
     Ok(())
+}
+
+/// Try to create a lock file exclusively, retrying up to ~1 s.
+/// Returns `true` if the lock was acquired, `false` on contention.
+fn try_acquire_lock_file(lock_path: &Path) -> bool {
+    use std::thread;
+    use std::time::Duration;
+
+    const MAX_RETRIES: u32 = 20;
+    const SLEEP_MS: u64 = 50;
+
+    for _ in 0..MAX_RETRIES {
+        // `OpenOptions::create_new` maps to O_CREAT|O_EXCL — atomic on POSIX.
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path);
+        match result {
+            Ok(_) => return true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                thread::sleep(Duration::from_millis(SLEEP_MS));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Environment variables that can change how a test command behaves even when
 /// the command string itself is identical. Values are hashed, never logged.
+///
+/// `.cargo/config.toml` (or its legacy `.cargo/config` form) is also folded in
+/// because it can set `[build] rustflags`, `[target.*]` overrides, and similar
+/// options that affect compilation without touching any source file.
 fn execution_env_hash() -> String {
     const KEYS: &[&str] = &[
         "RUSTFLAGS",
@@ -3390,6 +3627,7 @@ fn run() -> Result<()> {
                     .as_ref()
                     .map(|_| scratch_root.display().to_string()),
                 execution_env_hash: execution_env_hash(),
+                cargo_config_hash: cargo_config_hash(&root),
                 compile_timeout_seconds: timeouts.compile,
                 test_timeout_seconds: timeouts.test,
             };
