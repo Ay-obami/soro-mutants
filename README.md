@@ -175,7 +175,7 @@ cargo soro-mutants test /path/to/project \
   --test-timeout 60
 ```
 
-The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`.
+The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). Pass `--failure-log-dir <dir>` to opt in to bounded, redacted stdout/stderr log files for failed or timed-out baseline, compile, and test phases, one file per mutant and phase (for example `M0001-compile.log`); it is off by default and no directory is created without it. A timeout during either mutant phase still produces `TIMEOUT`.
 
 ### Parallel mutant execution
 
