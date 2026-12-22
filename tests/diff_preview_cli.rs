@@ -224,3 +224,40 @@ fn diff_is_deterministic() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn diff_uses_the_same_sample_and_include_path_as_list() {
+    let root = project(SOURCE.as_bytes());
+    let selection = [
+        "--include-path",
+        "src/**",
+        "--sample",
+        "1",
+        "--sample-seed",
+        "42",
+    ];
+    let mutants = list(&root, &selection);
+    assert_eq!(mutants.len(), 1);
+    let id = mutants[0]["id"].as_str().unwrap();
+    let mut args = vec!["--id", id];
+    args.extend_from_slice(&selection);
+    let output = String::from_utf8(diff_ok(&root, &args)).unwrap();
+    assert!(output.contains(mutants[0]["replacement"].as_str().unwrap()));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn diff_uses_the_same_project_config_as_list() {
+    let root = project(SOURCE.as_bytes());
+    fs::write(
+        root.join("soro-mutants.json"),
+        r#"{"version":1,"operator":"AUTH-002"}"#,
+    )
+    .unwrap();
+    let mutants = list(&root, &[]);
+    assert!(!mutants.is_empty());
+    let id = mutants[0]["id"].as_str().unwrap();
+    let output = String::from_utf8(diff_ok(&root, &["--id", id])).unwrap();
+    assert!(output.contains(mutants[0]["replacement"].as_str().unwrap()));
+    let _ = fs::remove_dir_all(root);
+}

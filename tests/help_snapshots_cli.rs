@@ -5,6 +5,7 @@ fn every_subcommand_exposes_help() {
     for command in [
         "list",
         "diff",
+        "preview-stdin",
         "test",
         "clean",
         "validate-corpus",

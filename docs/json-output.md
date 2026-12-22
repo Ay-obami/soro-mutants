@@ -4,7 +4,7 @@ Both `list --json` and `test --json` emit an object with the integer
 `schema_version`, currently `1`. This version describes the JSON contract and is
 independent of the package version. Text output is unchanged.
 
-`list` returns `{"schema_version": 1, "mutants": [...]}` and, when any of `--operator`, `--file`, `--function`, or `--shard` is active, an additive `metadata` object containing the selected filters. Each mutant retains
+`list` returns `{"schema_version": 1, "mutants": [...]}` and, when any of `--operator`, `--file`, `--function`, `--shard`, or `--sample` is active, an additive `metadata` object containing the selected filters. Each mutant retains
 `id`, `operator`, `file`, `function` (a string or null), `span` (`line`, `column`,
 `end_line`, `end_column`), `original`, `replacement`, and `description`.
 Internal byte offsets are not serialized.
@@ -70,6 +70,7 @@ To enable robust client-side deserialization, the following field guarantees app
 | `metadata.function_filters` | `metadata` | Optional | Array of strings | Present only when `--function` was given two or more distinct values; sorted. `function_filter` is then `null`. |
 | `metadata.shard_index` | `metadata` | Required for test; conditional for list | Integer or `null` | One-based active shard index, or `null` when `--shard` is unset. |
 | `metadata.shard_total` | `metadata` | Required for test; conditional for list | Integer or `null` | Active shard total, or `null` when `--shard` is unset. |
+| `metadata.sampling` | `metadata` | Optional | Object | Present only with `--sample`. See [Sampling fields](#sampling-fields). |
 | `suppression` | `test --json` root | Optional | Object | Omitted / absent when no mutants are suppressed. Contains `count` (integer) and `details` (array) when present. |
 | `skipped` | `list --json` root | Optional | Object | Present only with `--explain-skipped`. `total` (integer), `counts` (`unsupported_receiver`, `missing_type_evidence`, `unsupported_shape`, all always present), and `candidates`: objects with `file`, `function` (string or `null`), `line`, `column`, `method`, and `reason` (one of the three keys above). No source text. See [troubleshooting](troubleshooting.md#why-was-this-call-not-mutated). |
 | `mutant.id` | Mutant object | Required | String | Non-empty deterministic identifier (e.g. `"M0001"`). Never `null`. |
@@ -106,6 +107,56 @@ When a test run matches no mutants, an empty results array is emitted with compl
   }
 }
 ```
+
+## Discovery diagnostics
+
+`list --diagnostics json` is opt-in. Stdout keeps the usual text, count, or
+`--json` mutant report. Stderr then contains only this document:
+
+```json
+{
+  "schema_version": 1,
+  "diagnostics": [
+    {
+      "code": "malformed_source",
+      "message": "Rust source file could not be parsed and was skipped: src/lib.rs",
+      "path": "src/lib.rs"
+    },
+    {
+      "code": "empty_selection",
+      "message": "no supported Soroban mutation sites were found in 1 scanned Rust source file(s); this is a valid empty result, not a discovery failure",
+      "path": null
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer diagnostic schema, currently `1`. |
+| `diagnostics` | Deterministically ordered array. Empty when discovery succeeds with matches and no skipped files. |
+| `code` | Stable identifier: `malformed_source`, `empty_selection`, `no_source_files`, or `invalid_discovery_input`. |
+| `message` | Human-readable explanation. |
+| `path` | Project-relative file path when the diagnostic is about one source file, the user-supplied project path for invalid discovery input, otherwise `null`. |
+
+The default `--diagnostics human` mode is unchanged. JSON diagnostics never mix
+`error:` / `warning:` / `note:` prose into the JSON stream. Discovery failures
+still exit nonzero; empty selections remain successful unless another command
+rule fails the run. `list` remains discovery-only and does not modify sources.
+
+## Sampling fields
+
+With `--sample COUNT --sample-seed SEED`, `list` and `test` add `metadata.sampling`. It is absent otherwise.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `seed` | String | Decimal seed. A string, because some JSON consumers round integers above 2^53. |
+| `requested` | Integer | The `--sample` value. |
+| `population` | Integer | Mutants left after all filters, before sampling and sharding. |
+| `selected` | Integer | Mutants kept by the sample, before sharding. |
+| `complete` | Boolean | `true` only when the sample kept the whole population. |
+
+When `complete` is `false`, outcome counts and any score computed from them describe the sample, not full coverage. SARIF output carries the same object at `runs[0].properties.sampling`.
 
 ## Timing fields
 

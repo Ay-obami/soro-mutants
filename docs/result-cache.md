@@ -43,6 +43,7 @@ match the current run. These are the complete inputs to the key:
 | `test_dir` | Working directory for the test command |
 | `exclude_globs` | `--exclude-path` patterns |
 | `shard` | `--shard INDEX/TOTAL` selection |
+| `sample` | `--sample` and `--sample-seed` selection |
 | `changed_file`, `diff_base`, `changed_functions` | Changed-selection configuration |
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
@@ -122,8 +123,16 @@ cargo soro-mutants test fixtures/weak-auth \
 # Editing a source file or changing --test-command forces fresh execution.
 ```
 
+## Implementation boundary
+
+`src/result_cache.rs` owns storage: the file format, identity comparison, integrity
+digest, and atomic writes. The runner in `src/main.rs` owns policy: whether the cache
+is enabled, that `TIMEOUT` is never stored, when to save, and what to print.
+
 ## Regression coverage
 
+- Unit tests in `src/result_cache.rs` cover the file format and every reason for
+  rejecting a stored cache. Run them with `cargo test --bin cargo-soro-mutants result_cache`.
 - [`tests/result_cache_cli.rs`](../tests/result_cache_cli.rs) covers repeated
   hits, invalidation on test-command and source changes, `--no-cache`,
   `--clear-cache`, and tampered-entry (contamination) detection.
