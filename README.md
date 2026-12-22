@@ -175,7 +175,25 @@ cargo soro-mutants test /path/to/project \
   --test-timeout 60
 ```
 
-The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline uses the test timeout; a mutant's separate Cargo `--no-run` compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`.
+The existing `--timeout` option defaults to 120 seconds and remains the fallback for both phases. A phase-specific option overrides it only for that phase. The baseline test command uses the test timeout; a mutant's separate compile gate uses the compile timeout; mutant test execution uses the test timeout. Custom commands without a recognizable Cargo compile gate and without an explicit `--compile-command` (below) run entirely within the test timeout (including any compilation they perform). A timeout during either mutant phase still produces `TIMEOUT`.
+
+### Custom test wrappers and `--compile-command`
+
+Before running tests on a mutant, Soro Mutants runs a separate compile gate so a mutant that does not compile is reported `UNVIABLE` instead of being falsely counted as killed. By default that gate is inferred from `--test-command`: `cargo test ...` becomes `cargo test --no-run ...`, and `--runner nextest` uses `cargo test --no-run`. A shell or wrapper test command such as `./scripts/test.sh` or `make test` has no recognizable Cargo invocation, so no gate can be inferred and a non-compiling mutant would be classified by the wrapper's exit status alone.
+
+Pass `--compile-command` to supply the gate explicitly:
+
+```bash
+cargo soro-mutants test /path/to/project \
+  --test-command './scripts/test.sh' \
+  --compile-command 'cargo test --no-run -q -p my-contract'
+```
+
+- **Precedence:** an explicit `--compile-command` always wins, including over a gate that could have been inferred from `cargo test` or `--runner nextest`. Without it, inference and existing default behavior are unchanged.
+- **Baseline parity:** the explicit gate runs first on the clean baseline, in the same working directory as the baseline test command (`--test-dir` when set), with the baseline Cargo cache and the compile timeout. If it fails or times out there, the run aborts as a baseline failure (exit code 3) and no mutation results are created, so a broken gate cannot mark every mutant `UNVIABLE`. Each mutant then runs the same gate in its scratch worktree with its own mutant cache before its test command; a gate failure is `UNVIABLE` and the test command is not run for that mutant.
+- **Validation:** like `--test-command`, the value is evaluated by a shell, so pipes, `&&`, environment assignments, and wrapper scripts are supported. It must be non-empty (whitespace-only is rejected) and free of NUL/control bytes; invalid values are rejected before any baseline or mutant command runs.
+- **Scope:** the command is used exactly as given. `--package` flags are not appended to it, so include any `-p <package>` selection the gate needs.
+- **Reproducibility:** the explicit command is recorded as `metadata.compile_command` in `--json` reports (omitted when unset) and is part of the result-cache and `--resume` identity, so outcomes are never reused across different compile gates.
 
 ### Parallel mutant execution
 

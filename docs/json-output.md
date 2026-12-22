@@ -13,7 +13,7 @@ Internal byte offsets are not serialized.
 `mutant` with those same fields and `outcome`, one of `KILLED`, `SURVIVED`,
 `UNVIABLE`, or `TIMEOUT`. See the [illustrative legacy report](json-report-example.json).
 The additional `metadata` object records `rustc_version` and `cargo_version` (strings,
-or null when unavailable), `test_command` (the configured command after environment-secret redaction),
+or null when unavailable), `test_command` (the configured command after environment-secret redaction), `compile_command` (the explicit `--compile-command` gate after the same redaction, omitted when the gate is inferred),
 `compile_timeout_seconds`, and `test_timeout_seconds` (the effective budgets after
 legacy `--timeout` fallback), plus `operator_filter`, `file_filter`, `function_filter`,
 `shard_index`, and `shard_total` (null when the corresponding selector is unset). This makes
@@ -57,6 +57,7 @@ To enable robust client-side deserialization, the following field guarantees app
 | `metadata.rustc_version` | `metadata` | Present | String or `null` | Non-empty string when `rustc --version` succeeds; `null` if the binary is missing or query fails. Never omitted. |
 | `metadata.cargo_version` | `metadata` | Present | String or `null` | Non-empty string when `cargo --version` succeeds; `null` if the binary is missing or query fails. Never omitted. |
 | `metadata.test_command` | `metadata` | Required | String | Configured test command after environment-secret redaction. Never `null`. |
+| `metadata.compile_command` | `metadata` | Optional | String | Explicit `--compile-command` gate after environment-secret redaction. Omitted when no explicit gate was given and inference was used. |
 | `metadata.compile_timeout_seconds` | `metadata` | Required | Integer | Non-negative effective compilation timeout in seconds. Never `null`. |
 | `metadata.test_timeout_seconds` | `metadata` | Required | Integer | Non-negative effective test execution timeout in seconds. Never `null`. |
 | `metadata.operator_filter` | `metadata` | Required for test; conditional for list | String or `null` | Active `--operator` filter, or `null` when unset. |

@@ -136,6 +136,10 @@ enum Runner {
     Nextest,
 }
 
+// Parsed once at startup, so the size difference between the `test`
+// variant (many flags) and the others has no runtime cost worth boxing
+// individual flag types for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Discover semantic mutants without executing them.
@@ -232,6 +236,12 @@ enum Commands {
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
+        /// Explicit compile gate run on the clean baseline and before each
+        /// mutant's test command. Overrides the compile command inferred
+        /// from --test-command; use it for shell or wrapper test commands
+        /// whose compile step cannot be inferred.
+        #[arg(long, value_name = "COMMAND")]
+        compile_command: Option<String>,
         /// Run tests using cargo test (default) or an installed cargo-nextest.
         #[arg(long, value_enum, default_value_t = Runner::CargoTest)]
         runner: Runner,
@@ -615,6 +625,8 @@ struct RunMetadata {
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     compile_timeout_seconds: u64,
     test_timeout_seconds: u64,
     operator_filter: Option<String>,
@@ -631,6 +643,7 @@ struct RunMetadata {
 impl RunMetadata {
     fn capture(
         test_command: &str,
+        compile_command: Option<&str>,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
         file_filter: Option<&str>,
@@ -641,6 +654,7 @@ impl RunMetadata {
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
+            compile_command: compile_command.map(redact_environment_secrets),
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
@@ -669,6 +683,12 @@ struct CacheIdentity {
     workspace_root: PathBuf,
     source_hash: String,
     test_command: String,
+    /// Explicit `--compile-command`, if any. It decides UNVIABLE versus
+    /// KILLED, so a resumed run must not mix outcomes across gates.
+    /// `default` keeps progress/cache files written before #320 readable;
+    /// they only match a current run that also has no explicit gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     packages: Vec<String>,
@@ -687,6 +707,8 @@ struct ResultCacheIdentity {
     lockfile_hash: String,
     toolchain_file_hash: String,
     test_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     packages: Vec<String>,
@@ -879,6 +901,20 @@ fn load_and_validate_progress(path: &Path, expected: &CacheIdentity) -> Result<R
             "cannot resume: test command changed from '{}' to '{}'",
             prev.test_command,
             expected.test_command
+        );
+    }
+    if prev.compile_command != expected.compile_command {
+        bail!(
+            "cannot resume: compile command changed from '{}' to '{}'",
+            prev.compile_command
+                .as_deref()
+                .map(redact_environment_secrets)
+                .unwrap_or_else(|| "<inferred>".to_owned()),
+            expected
+                .compile_command
+                .as_deref()
+                .map(redact_environment_secrets)
+                .unwrap_or_else(|| "<inferred>".to_owned())
         );
     }
     if prev.rustc_version != expected.rustc_version || prev.cargo_version != expected.cargo_version
@@ -3189,6 +3225,7 @@ fn run() -> Result<()> {
             target_dir,
             scratch_dir,
             test_command,
+            compile_command,
             runner,
             timeout,
             compile_timeout,
@@ -3215,7 +3252,16 @@ fn run() -> Result<()> {
             } else {
                 "--timeout"
             };
+            let compile_timeout_source = if compile_timeout.is_some() {
+                "--compile-timeout"
+            } else {
+                "--timeout"
+            };
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
+            // #320: validate the explicit compile gate up front, with the
+            // same shell-command rules as --test-command, so a bad value
+            // fails before discovery, cache, or scratch state is touched.
+            let compile_command = validate_compile_command(compile_command.as_deref())?;
             let mut test_command = resolve_runner_command(runner, &test_command)?;
             if !package.is_empty() {
                 // #183: validate package names before they become shell words.
@@ -3228,6 +3274,7 @@ fn run() -> Result<()> {
             }
             let mut metadata = RunMetadata::capture(
                 &test_command,
+                compile_command.as_deref(),
                 timeouts,
                 operator.as_deref(),
                 file.as_deref(),
@@ -3358,6 +3405,7 @@ fn run() -> Result<()> {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
@@ -3370,6 +3418,7 @@ fn run() -> Result<()> {
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
@@ -3443,6 +3492,51 @@ fn run() -> Result<()> {
                 .map(|dir| root.join(dir))
                 .unwrap_or_else(|| root.clone());
             let text_progress = !json && !markdown && !html && !sarif && !no_progress;
+            let baseline_started = Instant::now();
+            // #320 baseline/test parity: an explicit compile gate must pass
+            // on the clean checkout, in the same working directory and with
+            // the baseline cache, before it can classify any mutant. A gate
+            // that is broken for unrelated reasons therefore aborts as a
+            // baseline failure instead of marking every mutant UNVIABLE.
+            // The inferred gate keeps its historical behavior and is not
+            // re-run here; the baseline test command already compiles.
+            if let Some(compile_command) = compile_command.as_deref() {
+                if text_progress {
+                    writeln!(
+                        report,
+                        "Baseline compile: {}",
+                        redact_environment_secrets(compile_command)
+                    )?;
+                }
+                let compile_execution = run_process_detailed(
+                    &test_cwd,
+                    compile_command,
+                    timeouts.compile,
+                    &baseline_target_dir,
+                )?;
+                match compile_execution.result {
+                    ProcessResult::Passed => {}
+                    ProcessResult::Failed => {
+                        return Err(baseline_execution_failure(
+                            "baseline compile",
+                            &test_cwd,
+                            compile_command,
+                            &compile_execution,
+                        )
+                        .into());
+                    }
+                    ProcessResult::Timeout => {
+                        return Err(BaselineFailure::new(format!(
+                            "baseline compile timed out after {}s (effective timeout from {}) in {} using `{}`; mutation results were not created",
+                            timeouts.compile,
+                            compile_timeout_source,
+                            test_cwd.display(),
+                            redact_environment_secrets(compile_command)
+                        ))
+                        .into());
+                    }
+                }
+            }
             if text_progress {
                 writeln!(
                     report,
@@ -3450,7 +3544,6 @@ fn run() -> Result<()> {
                     redact_environment_secrets(&test_command)
                 )?;
             }
-            let baseline_started = Instant::now();
             let baseline_execution = run_process_detailed(
                 &test_cwd,
                 &test_command,
@@ -3465,27 +3558,13 @@ fn run() -> Result<()> {
                     }
                 }
                 ProcessResult::Failed => {
-                    let kind = baseline_execution
-                        .failure_kind
-                        .unwrap_or(ProcessFailureKind::Test);
-                    let mut message = format!(
-                        "baseline tests failed ({}) in {} using `{}`; mutation results were not created",
-                        kind.label(),
-                        test_cwd.display(),
-                        redact_environment_secrets(&test_command)
-                    );
-                    let stdout = one_line_excerpt(&baseline_execution.stdout);
-                    let stderr = one_line_excerpt(&baseline_execution.stderr);
-                    if !stdout.is_empty() {
-                        message.push_str(&format!("; stdout: {stdout}"));
-                    }
-                    if !stderr.is_empty() {
-                        message.push_str(&format!("; stderr: {stderr}"));
-                    }
-                    if let Some(code) = baseline_execution.exit_code {
-                        message.push_str(&format!("; exit code: {code}"));
-                    }
-                    return Err(BaselineFailure::new(message).into());
+                    return Err(baseline_execution_failure(
+                        "baseline tests",
+                        &test_cwd,
+                        &test_command,
+                        &baseline_execution,
+                    )
+                    .into());
                 }
                 ProcessResult::Timeout => {
                     return Err(BaselineFailure::new(format!(
@@ -3560,6 +3639,7 @@ fn run() -> Result<()> {
                 &ExecutionSettings {
                     test_dir: test_dir.as_deref(),
                     test_command: &test_command,
+                    compile_command: compile_command.as_deref(),
                     timeouts,
                     target_dir: target_dir.as_deref(),
                     scratch_root: &scratch_root,
@@ -6536,6 +6616,9 @@ fn clean_generated_state(
 struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
     test_command: &'a str,
+    /// Explicit `--compile-command` override, if any (#320). When `None`,
+    /// each mutant's compile gate is inferred from `test_command` as before.
+    compile_command: Option<&'a str>,
     timeouts: Timeouts,
     /// The user's `--target-dir`, if any; Soro Mutants derives its caches from it.
     target_dir: Option<&'a Path>,
@@ -6586,6 +6669,7 @@ fn execute_mutants(
                 mutant,
                 settings.test_dir,
                 settings.test_command,
+                settings.compile_command,
                 settings.timeouts,
                 &scratch,
                 settings.scratch_root,
@@ -6634,6 +6718,7 @@ fn execute_mutants(
                         mutant,
                         settings.test_dir,
                         settings.test_command,
+                        settings.compile_command,
                         settings.timeouts,
                         scratch,
                         settings.scratch_root,
@@ -6713,6 +6798,7 @@ fn execute_mutant(
     mutant: &Mutant,
     test_dir: Option<&Path>,
     test_command: &str,
+    compile_command: Option<&str>,
     timeouts: Timeouts,
     scratch: &Path,
     scratch_root: &Path,
@@ -6737,7 +6823,7 @@ fn execute_mutant(
             .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut compile_ms = None;
-        if let Some(compile_command) = compile_command_for(test_command) {
+        if let Some(compile_command) = effective_compile_command(compile_command, test_command) {
             let compile_started = Instant::now();
             let compile_result =
                 run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
@@ -6912,6 +6998,73 @@ fn ensure_nextest_available() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Validate an explicit `--compile-command` override (#320).
+///
+/// The value is evaluated by a shell exactly like `--test-command`, so shell
+/// syntax (pipes, `&&`, environment assignments, wrapper scripts) is a
+/// documented feature. Validation therefore mirrors `--test-command`: the
+/// command must be non-empty, within the shell-command length limit, and
+/// free of NUL/control bytes that could truncate or reinterpret it. A
+/// whitespace-only value is rejected too: it would pass the shell as a
+/// no-op gate and silently classify every mutant by its test result alone.
+fn validate_compile_command(compile_command: Option<&str>) -> Result<Option<String>> {
+    let Some(compile_command) = compile_command else {
+        return Ok(None);
+    };
+    if compile_command.trim().is_empty() {
+        bail!("empty --compile-command; pass a non-empty value");
+    }
+    command::validate_shell_command(compile_command, "--compile-command")?;
+    Ok(Some(compile_command.to_owned()))
+}
+
+/// Resolve the compile gate for one mutant (#320 precedence).
+///
+/// An explicit `--compile-command` always wins, including over a gate that
+/// could have been inferred from a recognizable Cargo test command and
+/// including for shell/wrapper test commands where inference is impossible.
+/// Without an override, the historical inference is used unchanged, which
+/// may still yield no separate gate for a custom wrapper.
+fn effective_compile_command(
+    explicit_compile_command: Option<&str>,
+    test_command: &str,
+) -> Option<String> {
+    explicit_compile_command
+        .map(str::to_owned)
+        .or_else(|| compile_command_for(test_command))
+}
+
+/// Build the baseline-gating error for a failed baseline phase, shared by
+/// the baseline test command and the explicit baseline compile gate (#320)
+/// so both report kind, directory, command, bounded output, and exit code
+/// in the same shape and abort with the baseline exit code.
+fn baseline_execution_failure(
+    phase: &str,
+    cwd: &Path,
+    command: &str,
+    execution: &ProcessExecution,
+) -> BaselineFailure {
+    let kind = execution.failure_kind.unwrap_or(ProcessFailureKind::Test);
+    let mut message = format!(
+        "{phase} failed ({}) in {} using `{}`; mutation results were not created",
+        kind.label(),
+        cwd.display(),
+        redact_environment_secrets(command)
+    );
+    let stdout = one_line_excerpt(&execution.stdout);
+    let stderr = one_line_excerpt(&execution.stderr);
+    if !stdout.is_empty() {
+        message.push_str(&format!("; stdout: {stdout}"));
+    }
+    if !stderr.is_empty() {
+        message.push_str(&format!("; stderr: {stderr}"));
+    }
+    if let Some(code) = execution.exit_code {
+        message.push_str(&format!("; exit code: {code}"));
+    }
+    BaselineFailure::new(message)
 }
 
 fn compile_command_for(test_command: &str) -> Option<String> {
@@ -8031,6 +8184,7 @@ mod tests {
             &mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -8060,6 +8214,7 @@ mod tests {
             &mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -9592,6 +9747,7 @@ mod tests {
             mutant,
             None,
             "cargo test -q",
+            None,
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
@@ -9767,6 +9923,7 @@ mod tests {
                 &ExecutionSettings {
                     test_dir: None,
                     test_command: "cargo test -q",
+                    compile_command: None,
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
@@ -9933,6 +10090,54 @@ mod tests {
             compile_command_for("cargo nextest run").as_deref(),
             Some("cargo test --no-run")
         );
+        // A wrapper test command has no inferable gate on its own (#320).
+        assert_eq!(compile_command_for("./scripts/test.sh"), None);
+    }
+
+    #[test]
+    fn explicit_compile_command_takes_precedence_over_inference() {
+        // Wrapper: inference is impossible, the override supplies the gate.
+        assert_eq!(
+            effective_compile_command(Some("cargo test --no-run -q"), "./scripts/test.sh")
+                .as_deref(),
+            Some("cargo test --no-run -q")
+        );
+        // Recognizable Cargo command: the override still wins over the
+        // inferred `cargo test --no-run -q` gate.
+        assert_eq!(
+            effective_compile_command(Some("./scripts/build.sh"), "cargo test -q").as_deref(),
+            Some("./scripts/build.sh")
+        );
+        // Nextest: the override wins over the inferred gate as well.
+        assert_eq!(
+            effective_compile_command(Some("cargo check -q"), "cargo nextest run").as_deref(),
+            Some("cargo check -q")
+        );
+        // No override: historical inference is unchanged.
+        assert_eq!(
+            effective_compile_command(None, "cargo test -q").as_deref(),
+            Some("cargo test --no-run -q")
+        );
+        assert_eq!(effective_compile_command(None, "./scripts/test.sh"), None);
+    }
+
+    #[test]
+    fn explicit_compile_command_is_validated_like_the_test_command() {
+        assert_eq!(validate_compile_command(None).unwrap(), None);
+        assert_eq!(
+            validate_compile_command(Some("cd contracts && cargo test --no-run -q"))
+                .unwrap()
+                .as_deref(),
+            Some("cd contracts && cargo test --no-run -q")
+        );
+        for invalid in ["", "   ", "cargo\r test", "cargo\u{0} test"] {
+            let error = validate_compile_command(Some(invalid))
+                .expect_err("invalid compile command must be rejected");
+            assert!(
+                error.to_string().contains("--compile-command"),
+                "{invalid:?}: {error}"
+            );
+        }
     }
 }
 
