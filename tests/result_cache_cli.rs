@@ -180,3 +180,71 @@ fn tampered_cache_entries_are_not_reused() {
     assert!(!stdout(&second).contains("(cache hit)"));
     assert!(stderr(&second).contains("integrity check"));
 }
+
+#[test]
+fn truncated_cache_is_reported_and_reexecuted() {
+    let temp = TempDir::new("truncated");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+
+    let first = run_test(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let cache_path = target.join("result-cache.json");
+    let full = fs::read_to_string(&cache_path).unwrap();
+    let mut cut = full.len() / 2;
+    while cut > 0 && !full.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    assert!(cut > 0, "cache file should have content to truncate");
+    fs::write(&cache_path, &full[..cut]).unwrap();
+
+    let second = run_test(&root, &target, &["--cache"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("result cache miss: ignoring truncated cache file at"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(
+        !stdout(&second).contains("(cache hit)"),
+        "truncated outcomes must never be counted as hits"
+    );
+    assert!(stdout(&second).contains("cache miss"));
+}
+
+#[test]
+fn invalid_outcome_values_are_reported_and_reexecuted() {
+    let temp = TempDir::new("bad-outcome");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+
+    let first = run_test(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let cache_path = target.join("result-cache.json");
+    let cache = fs::read_to_string(&cache_path).unwrap();
+    let corrupt = cache.replacen("\"outcome\": \"SURVIVED\"", "\"outcome\": \"MAYBE\"", 1);
+    assert_ne!(cache, corrupt, "expected a stored SURVIVED outcome");
+    fs::write(&cache_path, corrupt).unwrap();
+
+    let second = run_test(&root, &target, &["--cache"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second)
+            .contains("result cache miss: ignoring cache entry with an invalid outcome value at"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(
+        !stdout(&second).contains("(cache hit)"),
+        "corrupt outcomes must never be counted as hits"
+    );
+
+    let third = run_test(&root, &target, &["--cache"]);
+    assert!(third.status.success(), "{}", stderr(&third));
+    assert!(
+        stdout(&third).contains("(cache hit)"),
+        "the corrupt cache file should be repaired by the previous run"
+    );
+}

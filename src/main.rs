@@ -1106,9 +1106,10 @@ fn load_result_cache(path: &Path, expected: &ResultCacheIdentity) -> Result<Pers
         .with_context(|| format!("cannot read result cache at {}", path.display()))?;
     let cache: PersistentResultCache = match serde_json::from_str(&content) {
         Ok(cache) => cache,
-        Err(_) => {
+        Err(error) => {
             diagnostics::warning(&format!(
-                "result cache miss: ignoring malformed cache at {}",
+                "result cache miss: ignoring {} at {}",
+                cache_parse_failure(&content, &error),
                 path.display()
             ));
             return Ok(PersistentResultCache::empty(expected.clone()));
@@ -1131,6 +1132,36 @@ fn load_result_cache(path: &Path, expected: &ResultCacheIdentity) -> Result<Pers
         return Ok(PersistentResultCache::empty(expected.clone()));
     }
     Ok(cache)
+}
+
+/// Why a stored result cache failed to parse.
+///
+/// Distinguishes the corruption modes a run must recover from: a truncated
+/// write and hand-edited entries carrying an unknown `outcome`. Both are
+/// reported as a cache miss and no corrupt entry is ever returned, so the run
+/// safely re-executes every mutant instead of counting a corrupt outcome.
+fn cache_parse_failure(content: &str, error: &serde_json::Error) -> String {
+    if error.classify() == serde_json::error::Category::Eof {
+        return "truncated cache file".to_owned();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
+        const KNOWN_OUTCOMES: [&str; 4] = ["KILLED", "SURVIVED", "UNVIABLE", "TIMEOUT"];
+        let invalid_outcome = value
+            .get("entries")
+            .and_then(|entries| entries.as_array())
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    !matches!(
+                        entry.get("outcome").and_then(|outcome| outcome.as_str()),
+                        Some(name) if KNOWN_OUTCOMES.contains(&name)
+                    )
+                })
+            });
+        if invalid_outcome {
+            return "cache entry with an invalid outcome value".to_owned();
+        }
+    }
+    "malformed cache".to_owned()
 }
 
 fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<()> {

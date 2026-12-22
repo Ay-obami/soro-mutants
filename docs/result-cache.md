@@ -68,6 +68,12 @@ cacheable; `TIMEOUT` is never cached because it depends on host load.
 - When the identity, version, or integrity digest does not match, the whole
   cache is discarded: stderr reports a specific `result cache miss: ...`
   reason, and a fresh cache is written at the end of the run.
+- A corrupt file is discarded the same way with a reason that names the
+  corruption: `ignoring truncated cache file ...` for a truncated write,
+  `ignoring cache entry with an invalid outcome value ...` for an unknown
+  `outcome`, and `ignoring malformed cache ...` otherwise. Corrupt outcomes are
+  never counted as hits; the run re-executes every mutant and the next save
+  repairs the file.
 - `--clear-cache` removes the stored file before the run starts.
 
 ## Invalidation rules
@@ -80,8 +86,8 @@ Any change to an identity input above invalidates the cache. In particular:
   exclusion, shard, changed-selection setting, or `test_dir` changes;
 - the rustc/cargo version or relevant execution environment variables change;
 - compile/test timeouts or concurrency change;
-- the cache format version changes, the JSON is malformed, or the entries
-  digest does not match.
+- the cache format version changes, the JSON is malformed or truncated, an
+  entry carries an invalid outcome value, or the entries digest does not match.
 
 Because invalidation is conservative, a change to an unrelated field causes
 extra executions rather than a stale reuse. This is intentional.
@@ -126,7 +132,8 @@ cargo soro-mutants test fixtures/weak-auth \
 
 - [`tests/result_cache_cli.rs`](../tests/result_cache_cli.rs) covers repeated
   hits, invalidation on test-command and source changes, `--no-cache`,
-  `--clear-cache`, and tampered-entry (contamination) detection.
+  `--clear-cache`, tampered-entry (contamination) detection, and recovery from
+  truncated or invalid-outcome cache files.
 - [`tests/cache_isolation_cli.rs`](../tests/cache_isolation_cli.rs) covers the
   separate baseline/mutant build-cache isolation rules.
 
