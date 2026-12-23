@@ -181,7 +181,10 @@ enum Commands {
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
         #[arg(long, value_parser = OperatorValueParser)]
-        operator: Option<String>,
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
@@ -191,6 +194,9 @@ enum Commands {
         /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
         #[arg(long)]
         entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
         /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
         #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
         include_path: Vec<globset::Glob>,
@@ -273,7 +279,10 @@ enum Commands {
         package: Vec<String>,
         /// Only consider mutants produced by this operator ID, such as AUTH-001.
         #[arg(long, value_parser = OperatorValueParser)]
-        operator: Option<String>,
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
@@ -283,6 +292,9 @@ enum Commands {
         /// Limit discovery to contract entrypoints.
         #[arg(long)]
         entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
         /// Select project-relative source paths matching this glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
         include_path: Vec<globset::Glob>,
@@ -324,7 +336,10 @@ enum Commands {
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
         #[arg(long, value_parser = OperatorValueParser)]
-        operator: Option<String>,
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
@@ -334,6 +349,9 @@ enum Commands {
         /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
         #[arg(long)]
         entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
         /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
         #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
         include_path: Vec<globset::Glob>,
@@ -807,6 +825,12 @@ type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 #[derive(Clone, Debug, Serialize)]
 struct SelectionMetadata {
     operator_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    operator_filters: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_operators: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    production_only: bool,
     file_filter: Option<String>,
     function_filter: Option<String>,
     #[serde(skip_serializing_if = "fewer_than_two")]
@@ -821,6 +845,10 @@ struct SelectionMetadata {
 
 /// Single-selector reports keep their original shape: the `*_filters` arrays
 /// are only emitted when a selector was repeated.
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn fewer_than_two(values: &[String]) -> bool {
     values.len() < 2
 }
@@ -852,6 +880,9 @@ impl SelectionMetadata {
         }
         Some(Self {
             operator_filter: operator_filter.map(str::to_owned),
+            operator_filters: Vec::new(),
+            excluded_operators: Vec::new(),
+            production_only: false,
             file_filter: single_selector(file_filters),
             function_filter: single_selector(function_filters),
             file_filters: file_filters.to_vec(),
@@ -865,6 +896,12 @@ impl SelectionMetadata {
 
 #[derive(Debug, Serialize)]
 struct RunMetadata {
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    operator_filters: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_operators: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    production_only: bool,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
@@ -903,6 +940,9 @@ impl RunMetadata {
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
+            operator_filters: Vec::new(),
+            excluded_operators: Vec::new(),
+            production_only: false,
             file_filter: single_selector(file_filters),
             function_filter: single_selector(function_filters),
             file_filters: file_filters.to_vec(),
@@ -3102,7 +3142,9 @@ fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()
 /// The active selection options, rendered for empty-selection diagnostics.
 struct SelectionFilters<'a> {
     package: &'a [String],
-    operator: Option<&'a str>,
+    operators: &'a [String],
+    excluded_operators: &'a [String],
+    production_only: bool,
     exclude_globs: Vec<String>,
     entrypoints_only: bool,
     include_globs: Vec<String>,
@@ -3119,8 +3161,18 @@ impl SelectionFilters<'_> {
     fn discovery_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
         filters.extend(self.package.iter().map(|name| format!("--package {name}")));
-        if let Some(operator) = self.operator {
-            filters.push(format!("--operator {operator}"));
+        filters.extend(
+            self.operators
+                .iter()
+                .map(|operator| format!("--operator {operator}")),
+        );
+        filters.extend(
+            self.excluded_operators
+                .iter()
+                .map(|operator| format!("--exclude-operator {operator}")),
+        );
+        if self.production_only {
+            filters.push("--production-only".to_owned());
         }
         filters.extend(self.file.iter().map(|file| format!("--file {file}")));
         filters.extend(
@@ -3242,9 +3294,11 @@ fn run() -> Result<()> {
             path,
             package,
             operator,
+            exclude_operator,
             exclude_path,
             follow_includes,
             entrypoints_only,
+            production_only,
             include_path,
             shard,
             sample,
@@ -3261,6 +3315,9 @@ fn run() -> Result<()> {
             output,
             diagnostics: diagnostic_format,
         } => {
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
             let file = normalize_selectors(file);
             let function = normalize_selectors(function);
             let sample = SampleSpec::from_options(sample, sample_seed);
@@ -3274,7 +3331,9 @@ fn run() -> Result<()> {
                 let selection_filters = SelectionFilters {
                     entrypoints_only,
                     package: &package,
-                    operator: operator.as_deref(),
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
+                    production_only,
                     exclude_globs: exclude_path
                         .iter()
                         .map(|glob| glob.glob().to_string())
@@ -3298,13 +3357,16 @@ fn run() -> Result<()> {
                 } = discover_mutants_with_options(
                     &root,
                     package_dirs.as_deref(),
-                    operator.as_deref(),
+                    None,
                     &file,
                     &function,
                     &exclusion_set(exclude_path)?,
                     DiscoveryOptions {
                         follow_includes,
                         entrypoints_only,
+                        production_only,
+                        operators: &operator,
+                        excluded_operators: &exclude_operator,
                     },
                 )?;
                 let included = inclusion_set(&include_path)?;
@@ -3337,6 +3399,22 @@ fn run() -> Result<()> {
                 } else if mutants.is_empty() {
                     diagnostics::report_empty_selection(&selection);
                 }
+                let mut selection_metadata = SelectionMetadata::capture(
+                    single_selector(&operator).as_deref().or_else(|| {
+                        (!exclude_operator.is_empty() || production_only || operator.len() > 1)
+                            .then_some("profile")
+                    }),
+                    &file,
+                    &function,
+                    shard,
+                    sampling.clone(),
+                );
+                if let Some(metadata) = &mut selection_metadata {
+                    metadata.operator_filter = single_selector(&operator);
+                    metadata.operator_filters = operator.clone();
+                    metadata.excluded_operators = exclude_operator.clone();
+                    metadata.production_only = production_only;
+                }
                 let mut report = report_writer(output.as_deref())?;
                 if count_only {
                     writeln!(report, "{}", mutants.len())?;
@@ -3350,16 +3428,7 @@ fn run() -> Result<()> {
                                 details: &suppressed,
                             }),
                             skipped: explain_skipped.then(|| SkippedReport::new(&skipped)),
-                            ..list_report(
-                                &mutants,
-                                SelectionMetadata::capture(
-                                    operator.as_deref(),
-                                    &file,
-                                    &function,
-                                    shard,
-                                    sampling,
-                                ),
-                            )
+                            ..list_report(&mutants, selection_metadata,)
                         })?
                     )?;
                 } else {
@@ -3438,9 +3507,11 @@ fn run() -> Result<()> {
             path,
             package,
             operator,
+            exclude_operator,
             exclude_path,
             follow_includes,
             entrypoints_only,
+            production_only,
             include_path,
             shard,
             sample,
@@ -3484,6 +3555,11 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let operator_identity =
+                selection_identity(&operator, &exclude_operator, production_only);
             if (markdown_survivor_limit.is_some() || source_link_base.is_some())
                 && !(markdown || github_summary)
             {
@@ -3519,14 +3595,12 @@ fn run() -> Result<()> {
                 TestCommand::Shell(test_command)
             };
             let shown_command = test_command.render(redact_environment_secrets);
-            let mut metadata = RunMetadata::capture(
-                &shown_command,
-                timeouts,
-                operator.as_deref(),
-                &file,
-                &function,
-                shard,
-            );
+            let mut metadata =
+                RunMetadata::capture(&shown_command, timeouts, None, &file, &function, shard);
+            metadata.operator_filter = single_selector(&operator);
+            metadata.operator_filters = operator.clone();
+            metadata.excluded_operators = exclude_operator.clone();
+            metadata.production_only = production_only;
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
@@ -3543,7 +3617,9 @@ fn run() -> Result<()> {
                 .collect::<Vec<_>>();
             let selection_filters = SelectionFilters {
                 package: &package,
-                operator: operator.as_deref(),
+                operators: &operator,
+                excluded_operators: &exclude_operator,
+                production_only,
                 exclude_globs: exclude_globs.clone(),
                 entrypoints_only,
                 include_globs: include_path
@@ -3565,13 +3641,16 @@ fn run() -> Result<()> {
             } = discover_mutants_with_options(
                 &root,
                 package_dirs.as_deref(),
-                operator.as_deref(),
+                None,
                 &file,
                 &function,
                 &exclusion_set(exclude_path)?,
                 DiscoveryOptions {
                     follow_includes,
                     entrypoints_only,
+                    production_only,
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
                 },
             )?;
             let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
@@ -3682,7 +3761,7 @@ fn run() -> Result<()> {
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
             };
             let result_identity = ResultCacheIdentity {
                 workspace_root: root.display().to_string(),
@@ -3694,7 +3773,7 @@ fn run() -> Result<()> {
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
                 file: file.clone(),
                 function: function.clone(),
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
@@ -4102,9 +4181,11 @@ fn run() -> Result<()> {
             id,
             package,
             operator,
+            exclude_operator,
             exclude_path,
             follow_includes,
             entrypoints_only,
+            production_only,
             include_path,
             sample,
             sample_seed,
@@ -4116,6 +4197,9 @@ fn run() -> Result<()> {
             changed_functions,
             output,
         } => {
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
             let sample = SampleSpec::from_options(sample, sample_seed);
             let file = normalize_selectors(file);
             let function = normalize_selectors(function);
@@ -4126,13 +4210,16 @@ fn run() -> Result<()> {
             let Discovery { mutants, .. } = discover_mutants_with_options(
                 &root,
                 package_dirs.as_deref(),
-                operator.as_deref(),
+                None,
                 &file,
                 &function,
                 &exclusion_set(exclude_path)?,
                 DiscoveryOptions {
                     follow_includes,
                     entrypoints_only,
+                    production_only,
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
                 },
             )?;
             let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
@@ -6173,7 +6260,10 @@ fn generated_client_names(items: &[Item]) -> std::collections::HashSet<String> {
 
 /// Optional discovery behaviors (all off by default).
 #[derive(Clone, Copy, Debug, Default)]
-struct DiscoveryOptions {
+struct DiscoveryOptions<'a> {
+    operators: &'a [String],
+    excluded_operators: &'a [String],
+    production_only: bool,
     /// Follow literal `include!("path")` items to files inside the project root.
     follow_includes: bool,
     /// Only mutate `#[contractimpl]` entrypoints.
@@ -6187,9 +6277,22 @@ enum IncludeRef {
 }
 
 #[derive(Default)]
-struct IncludeCollector(Vec<IncludeRef>);
+struct IncludeCollector {
+    references: Vec<IncludeRef>,
+    production_only: bool,
+}
 
 impl<'ast> Visit<'ast> for IncludeCollector {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !(self.production_only && node.attrs.iter().any(is_test_only_attr)) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !(self.production_only && node.attrs.iter().any(is_test_only_attr)) {
+            visit::visit_item_fn(self, node);
+        }
+    }
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         let path = &node.mac.path;
         let is_include = path.is_ident("include")
@@ -6204,25 +6307,30 @@ impl<'ast> Visit<'ast> for IncludeCollector {
                     .is_some_and(|segment| segment.ident == "include"));
         if is_include {
             match syn::parse2::<syn::LitStr>(node.mac.tokens.clone()) {
-                Ok(literal) => self.0.push(IncludeRef::Literal(literal.value())),
-                Err(_) => self.0.push(IncludeRef::NonLiteral),
+                Ok(literal) => self.references.push(IncludeRef::Literal(literal.value())),
+                Err(_) => self.references.push(IncludeRef::NonLiteral),
             }
         }
         visit::visit_item_macro(self, node);
     }
 }
 
-fn collect_includes(file: &syn::File) -> Vec<IncludeRef> {
-    let mut collector = IncludeCollector::default();
+fn collect_includes(file: &syn::File, production_only: bool) -> Vec<IncludeRef> {
+    let mut collector = IncludeCollector {
+        production_only,
+        ..IncludeCollector::default()
+    };
     collector.visit_file(file);
-    collector.0
+    collector.references
 }
 
 struct IncludeContext<'a> {
+    production_only: bool,
     root: &'a Path,
     package_dirs: Option<&'a [PathBuf]>,
     exclusions: &'a GlobSet,
     entrypoints_only: bool,
+    directives: &'a mut Vec<(PathBuf, usize, usize, String)>,
     /// Canonical paths already discovered, from the directory walk or an include.
     visited: std::collections::HashSet<PathBuf>,
 }
@@ -6294,7 +6402,10 @@ fn follow_includes(
                 )
             )
         });
-        if in_ignored_dir || ctx.exclusions.is_match(&relative) {
+        if in_ignored_dir
+            || ctx.exclusions.is_match(&relative)
+            || (ctx.production_only && is_test_only_path(&relative))
+        {
             continue;
         }
         if let Some(allowed) = ctx.package_dirs {
@@ -6322,12 +6433,23 @@ fn follow_includes(
             }
         };
         stats.files_scanned += 1;
+        let test_ranges = if ctx.production_only {
+            test_only_ranges(&source, &syntax)
+        } else {
+            Vec::new()
+        };
+        ctx.directives
+            .extend(resolve_directives(&source, &relative, &syntax)?);
         sdk_reexports::normalize(&mut syntax);
-        let nested = collect_includes(&syntax);
+        let nested = collect_includes(&syntax, ctx.production_only);
         let mut visitor =
             SemanticVisitor::new(&source, relative).with_entrypoints_only(ctx.entrypoints_only);
         visitor.visit_file(&syntax);
-        mutants.extend(visitor.mutants);
+        mutants.extend(visitor.mutants.into_iter().filter(|m| {
+            !test_ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&m.start_byte))
+        }));
         stats.skipped.extend(visitor.skipped);
 
         stack.push(target.clone());
@@ -6335,6 +6457,315 @@ fn follow_includes(
         stack.pop();
     }
     Ok(())
+}
+
+const SUPPRESSED_BY_DIRECTIVE: &str = "source suppression directive";
+const DIRECTIVE_PREFIX: &str = "soro-mutants:";
+
+/// Rejects an operator that is both selected and excluded in one run.
+fn validate_operator_selection(operators: &[String], excluded: &[String]) -> Result<()> {
+    if let Some(operator) = operators.iter().find(|op| excluded.contains(*op)) {
+        bail!(
+            "operator {operator} is both selected with --operator and excluded with --exclude-operator; remove one of the two"
+        );
+    }
+    Ok(())
+}
+
+/// Stable label for cache identity and reports: sorted, deduplicated operator
+/// IDs, then any exclusions and the production-only profile. A single
+/// --operator with no other options yields the same label as before.
+fn selection_identity(
+    operators: &[String],
+    excluded: &[String],
+    production_only: bool,
+) -> Option<String> {
+    use std::collections::BTreeSet;
+
+    let selected: BTreeSet<&str> = operators.iter().map(String::as_str).collect();
+    let excluded_ids: BTreeSet<&str> = excluded.iter().map(String::as_str).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !selected.is_empty() {
+        parts.push(selected.into_iter().collect::<Vec<_>>().join(","));
+    }
+    if !excluded_ids.is_empty() {
+        parts.push(format!(
+            "exclude-operator={}",
+            excluded_ids.into_iter().collect::<Vec<_>>().join(",")
+        ));
+    }
+    if production_only {
+        parts.push("production-only".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+/// Test-only files: `tests/` or `test/` directories, `tests.rs`, `test.rs`,
+/// and `*_test.rs` / `*_tests.rs` files.
+fn is_test_only_path(relative: &Path) -> bool {
+    let in_test_dir = relative
+        .components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some("tests" | "test")));
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    in_test_dir
+        || file_name == "tests.rs"
+        || file_name == "test.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+}
+
+fn is_test_only_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if attr.path().is_ident("cfg") {
+        if let syn::Meta::List(list) = &attr.meta {
+            return list.tokens.to_string() == "test";
+        }
+    }
+    false
+}
+
+/// Byte ranges of test-only modules and functions, including nested items.
+fn test_only_ranges(source: &str, file: &syn::File) -> Vec<(usize, usize)> {
+    use syn::spanned::Spanned;
+    struct TestRanges<'a> {
+        source: &'a str,
+        ranges: Vec<(usize, usize)>,
+    }
+    impl<'ast> Visit<'ast> for TestRanges<'_> {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
+            } else {
+                visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
+            } else {
+                visit::visit_item_fn(self, item);
+            }
+        }
+    }
+    let mut visitor = TestRanges {
+        source,
+        ranges: Vec::new(),
+    };
+    visitor.visit_file(file);
+    visitor.ranges
+}
+
+/// Parses `allow(OPERATOR) reason: TEXT` after the directive prefix.
+fn parse_directive_operator(body: &str) -> std::result::Result<String, String> {
+    let rest = body
+        .strip_prefix("allow(")
+        .ok_or("expected allow(OPERATOR) reason: TEXT")?;
+    let (id, rest) = rest
+        .split_once(')')
+        .ok_or("missing ')' after the operator ID")?;
+    let operator = parse_operator(id.trim())?;
+    let reason = rest
+        .trim_start()
+        .strip_prefix("reason:")
+        .ok_or("a 'reason: TEXT' clause is mandatory")?;
+    if reason.trim().is_empty() {
+        return Err("the reason text must not be empty".to_owned());
+    }
+    Ok(operator)
+}
+
+/// Collects `// soro-mutants: allow(OPERATOR) reason: TEXT` line comments.
+/// Each directive targets the next non-blank, non-comment line. Returns
+/// (target line, operator) pairs; malformed directives are errors.
+fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(usize, String)>> {
+    if !source.contains(DIRECTIVE_PREFIX) {
+        return Ok(Vec::new());
+    }
+    // Mask literal spans before scanning comments so strings cannot imitate
+    // either line comments or nested block-comment delimiters.
+    fn mask_literals(
+        source: &str,
+        stream: proc_macro2::TokenStream,
+        masked: &mut [u8],
+    ) -> Result<()> {
+        for token in stream {
+            match token {
+                proc_macro2::TokenTree::Literal(literal) => {
+                    let (start, end, _) = span_to_offsets(source, literal.span())
+                        .ok_or_else(|| anyhow::anyhow!("cannot resolve literal span"))?;
+                    for byte in &mut masked[start..end] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    mask_literals(source, group.stream(), masked)?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let tokens = source
+        .parse::<proc_macro2::TokenStream>()
+        .map_err(|error| anyhow::anyhow!("cannot tokenize {}: {error}", relative.display()))?;
+    let mut masked = source.as_bytes().to_vec();
+    mask_literals(source, tokens, &mut masked)?;
+    let mut code = source.as_bytes().to_vec();
+    let mut comment_lines = std::collections::HashSet::new();
+    let mut depth = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+    while index < masked.len() {
+        if masked[index] == b'\n' {
+            line += 1;
+            line_start = index + 1;
+            index += 1;
+            continue;
+        }
+        let next = masked.get(index + 1).copied();
+        if depth == 0 && masked[index] == b'/' && next == Some(b'/') {
+            if masked[line_start..index]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+            {
+                comment_lines.insert(line);
+            }
+            while index < masked.len() && masked[index] != b'\n' {
+                code[index] = b' ';
+                index += 1;
+            }
+        } else if masked[index] == b'/' && next == Some(b'*') {
+            depth += 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else if depth > 0 && masked[index] == b'*' && next == Some(b'/') {
+            depth -= 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else {
+            if depth > 0 {
+                code[index] = b' ';
+            }
+            index += 1;
+        }
+    }
+    let code = String::from_utf8(code)
+        .map_err(|error| anyhow::anyhow!("invalid comment boundaries: {error}"))?;
+    let code_lines: Vec<&str> = code.lines().collect();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut directives = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !comment_lines.contains(&(index + 1)) {
+            continue;
+        }
+        let Some(comment) = line.trim_start().strip_prefix("//") else {
+            continue;
+        };
+        let Some(body) = comment.trim_start().strip_prefix(DIRECTIVE_PREFIX) else {
+            continue;
+        };
+        let location = format!("{}:{}", relative.display(), index + 1);
+        let operator = match parse_directive_operator(body.trim_start()) {
+            Ok(operator) => operator,
+            Err(reason) => bail!("{location}: malformed soro-mutants directive: {reason}"),
+        };
+        let target = code_lines
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, next)| {
+                let next = next.trim();
+                !next.is_empty()
+            })
+            .map(|(target_index, _)| target_index + 1);
+        match target {
+            Some(target) => directives.push((target, operator)),
+            None => bail!("{location}: soro-mutants directive is not followed by a statement"),
+        }
+    }
+    Ok(directives)
+}
+
+/// Resolves each directive to the entire following statement, including multiline calls.
+fn resolve_directives(
+    source: &str,
+    file: &Path,
+    syntax: &syn::File,
+) -> Result<Vec<(PathBuf, usize, usize, String)>> {
+    use syn::spanned::Spanned;
+    struct Statements<'a> {
+        source: &'a str,
+        ranges: Vec<(usize, usize, usize)>,
+    }
+    impl<'ast> Visit<'ast> for Statements<'_> {
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            if let Some((start, end, span)) = span_to_offsets(self.source, stmt.span()) {
+                self.ranges.push((span.line, start, end));
+            }
+            visit::visit_stmt(self, stmt);
+        }
+    }
+    let mut statements = Statements {
+        source,
+        ranges: Vec::new(),
+    };
+    statements.visit_file(syntax);
+    parse_suppression_directives(source, file)?
+        .into_iter()
+        .map(|(line, operator)| {
+            let (_, start, end) = statements
+                .ranges
+                .iter()
+                .filter(|(start_line, _, _)| *start_line == line)
+                .min_by_key(|(_, start, end)| (*start, std::cmp::Reverse(end - start)))
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}:{line}: directive must precede a Rust statement",
+                        file.display()
+                    )
+                })?;
+            Ok((file.to_path_buf(), start, end, operator))
+        })
+        .collect()
+}
+
+fn apply_suppression_directives(
+    mutants: Vec<Mutant>,
+    directives: &[(PathBuf, usize, usize, String)],
+) -> (Vec<Mutant>, Vec<SuppressedMutant>) {
+    let mut retained = Vec::with_capacity(mutants.len());
+    let mut suppressed = Vec::new();
+    for mutant in mutants {
+        let directed = directives.iter().any(|(file, start, end, operator)| {
+            *file == mutant.file
+                && (*start..*end).contains(&mutant.start_byte)
+                && *operator == mutant.operator
+        });
+        if directed {
+            suppressed.push(SuppressedMutant {
+                operator: mutant.operator,
+                reason: SUPPRESSED_BY_DIRECTIVE,
+            });
+        } else {
+            retained.push(mutant);
+        }
+    }
+    (retained, suppressed)
 }
 
 fn discover_mutants_with_suppressions(
@@ -6519,11 +6950,12 @@ fn discover_mutants_with_options(
     file_filter: &[String],
     function_filter: &[String],
     exclusions: &GlobSet,
-    options: DiscoveryOptions,
+    options: DiscoveryOptions<'_>,
 ) -> Result<Discovery> {
     let mut stats = DiscoveryStats::default();
     let mut visited_files = std::collections::HashSet::new();
     let mut pending_includes: Vec<(PathBuf, Vec<IncludeRef>)> = Vec::new();
+    let mut directives = Vec::new();
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -6560,6 +6992,11 @@ fn discover_mutants_with_options(
             continue;
         }
 
+        if options.production_only
+            && is_test_only_path(entry.path().strip_prefix(&root).unwrap_or(entry.path()))
+        {
+            continue;
+        }
         let source = read_rust_source(entry.path())?;
         validate_source_nesting(&source, entry.path())?;
         let relative = entry
@@ -6576,18 +7013,32 @@ fn discover_mutants_with_options(
         };
         stats.files_scanned += 1;
 
+        let test_ranges = if options.production_only {
+            test_only_ranges(&source, &syntax)
+        } else {
+            Vec::new()
+        };
+        directives.extend(resolve_directives(&source, &relative, &syntax)?);
+
         // Resolve only explicit local pub use soroban_sdk re-exports inside
         // this parsed file. Never consult other modules, crates, or glob imports.
         sdk_reexports::normalize(&mut syntax);
         let mut visitor =
             SemanticVisitor::new(&source, relative).with_entrypoints_only(options.entrypoints_only);
         visitor.visit_file(&syntax);
-        mutants.extend(visitor.mutants);
+        mutants.extend(visitor.mutants.into_iter().filter(|m| {
+            !test_ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&m.start_byte))
+        }));
         stats.skipped.extend(visitor.skipped);
         if options.follow_includes {
             if let Ok(canonical) = entry.path().canonicalize() {
                 visited_files.insert(canonical.clone());
-                pending_includes.push((canonical, collect_includes(&syntax)));
+                pending_includes.push((
+                    canonical,
+                    collect_includes(&syntax, options.production_only),
+                ));
             }
         }
     }
@@ -6600,6 +7051,8 @@ fn discover_mutants_with_options(
             package_dirs,
             exclusions,
             entrypoints_only: options.entrypoints_only,
+            production_only: options.production_only,
+            directives: &mut directives,
             visited: visited_files,
         };
         for (includer, references) in pending_includes {
@@ -6621,6 +7074,8 @@ fn discover_mutants_with_options(
         operator,
         file_filter,
         function_filter,
+        &directives,
+        (options.operators, options.excluded_operators),
     ))
 }
 
@@ -6642,8 +7097,14 @@ fn finish_discovery(
     operator: Option<&str>,
     file_filter: &[String],
     function_filter: &[String],
+    directives: &[(PathBuf, usize, usize, String)],
+    (operators, excluded_operators): (&[String], &[String]),
 ) -> Discovery {
     stats.candidates = mutants.len();
+    if !operators.is_empty() {
+        mutants.retain(|m| operators.contains(&m.operator));
+    }
+    mutants.retain(|m| !excluded_operators.contains(&m.operator));
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
     }
@@ -6691,7 +7152,9 @@ fn finish_discovery(
             .cmp(&(&b.file, b.line, b.column, &b.method, b.reason))
     });
 
-    let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
+    let (mutants, mut suppressed) = apply_suppression_directives(mutants, directives);
+    let (mut mutants, equivalent) = suppress_equivalent_mutants(mutants);
+    suppressed.extend(equivalent);
 
     // Total ordering must never inherit WalkDir's filesystem-dependent traversal order.
     // Keep the first four keys stable: IDs and shard assignments depend on them.
@@ -6742,6 +7205,8 @@ fn discover_stdin_source(
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>(),
+        &resolve_directives(&source, filename, &syn::parse_file(&source)?)?,
+        (&[], &[]),
     ))
 }
 
@@ -12399,5 +12864,144 @@ mod discovery_quality_regressions {
             );
         }
         assert!(in_memory(unrelated).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod selection_profile_tests {
+    use super::*;
+
+    #[test]
+    fn operator_union_label_is_sorted_and_deduplicated() {
+        let operators = vec![
+            "TOKEN-001".to_owned(),
+            "AUTH-001".to_owned(),
+            "TOKEN-001".to_owned(),
+        ];
+        assert_eq!(
+            selection_identity(&operators, &[], false).as_deref(),
+            Some("AUTH-001,TOKEN-001")
+        );
+        assert_eq!(
+            selection_identity(&["AUTH-001".to_owned()], &[], false).as_deref(),
+            Some("AUTH-001")
+        );
+        assert_eq!(selection_identity(&[], &[], false), None);
+    }
+
+    #[test]
+    fn exclude_operator_conflicting_with_selection_is_rejected() {
+        let operators = vec!["AUTH-001".to_owned()];
+        assert!(validate_operator_selection(&operators, &["AUTH-001".to_owned()]).is_err());
+        assert!(validate_operator_selection(&operators, &["TOKEN-001".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn production_only_skips_test_paths_and_test_items() {
+        assert!(is_test_only_path(Path::new("tests/foo.rs")));
+        assert!(is_test_only_path(Path::new("src/foo_tests.rs")));
+        assert!(!is_test_only_path(Path::new("src/foo.rs")));
+        let source = "pub fn live() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n#[test]\nfn top() {}\n";
+        let file = syn::parse_file(source).expect("fixture should parse");
+        let ranges = test_only_ranges(source, &file);
+        assert_eq!(ranges.len(), 2);
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("live").unwrap())));
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("mod tests").unwrap())));
+    }
+
+    #[test]
+    fn suppression_directives_are_parsed_and_validated() {
+        let source = "fn a() {\n    // soro-mutants: allow(AUTH-001) reason: guard is intentional\n    check();\n}\n";
+        let parsed = parse_suppression_directives(source, Path::new("src/lib.rs"))
+            .expect("valid directive should parse");
+        assert_eq!(parsed, vec![(3, "AUTH-001".to_owned())]);
+
+        let missing_reason = "// soro-mutants: allow(AUTH-001)\nfn a() {}\n";
+        assert!(parse_suppression_directives(missing_reason, Path::new("src/lib.rs")).is_err());
+        let unknown_operator = "// soro-mutants: allow(NOPE-999) reason: x\nfn a() {}\n";
+        assert!(parse_suppression_directives(unknown_operator, Path::new("src/lib.rs")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod maintainer_nested_test_regression {
+    use super::*;
+    #[test]
+    fn production_profile_does_not_follow_includes_in_test_modules() {
+        let file = syn::parse_file(
+            "#[cfg(test)] mod tests { include!(\"only-test.inc\"); } include!(\"live.inc\");",
+        )
+        .unwrap();
+        let all = collect_includes(&file, false);
+        let production = collect_includes(&file, true);
+        assert_eq!(all.len(), 2);
+        assert_eq!(production.len(), 1);
+        assert!(matches!(&production[0], IncludeRef::Literal(path) if path == "live.inc"));
+    }
+
+    #[test]
+    fn same_line_production_code_is_not_excluded() {
+        let source = "#[cfg(test)] mod tests { fn helper() {} } fn production() {}";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_ranges(source, &syntax);
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("helper").unwrap())));
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("production").unwrap())));
+    }
+
+    #[test]
+    fn nested_cfg_test_modules_are_excluded() {
+        let source = "mod outer {\n #[cfg(test)]\n mod tests {\n  fn test_only() {}\n }\n}\n";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_ranges(source, &syntax);
+        assert!(
+            ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&source.find("fn test_only").unwrap())),
+            "nested test module not detected: {ranges:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_raw_string_regression {
+    use super::*;
+    #[test]
+    fn raw_string_is_not_a_directive() {
+        let source = "const EXAMPLE: &str = r#\"\n// soro-mutants: allow(AUTH-001) reason: example\n\"#;\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_block_comment_regression {
+    use super::*;
+    #[test]
+    fn block_comment_content_is_not_a_directive() {
+        let source = "/*\n// soro-mutants: allow(AUTH-001) reason: example\n*/\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn real_directive_skips_nested_block_comments_and_string_delimiters() {
+        let source = "const S: &str = \"/* 🦀\";\n// soro-mutants: allow(AUTH-001) reason: intended\n/* nested /* comment */ still comment */\nfn actual() {}\n";
+        assert_eq!(
+            parse_suppression_directives(source, Path::new("src/lib.rs")).unwrap(),
+            vec![(4, "AUTH-001".to_owned())]
+        );
     }
 }

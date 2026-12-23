@@ -53,3 +53,22 @@ A `Some(binding)` pattern binds an `Address` only when the scrutinee has
 explicit `Option<Address>` evidence: a parameter or a `let` with that type
 annotation. The binding is visible in that arm's guard and body, and does not
 leak into other arms or after the `match`.
+
+### Production-only discovery and operator selection
+
+`--production-only` omits files in `test` or `tests` directories, files named
+`test.rs` or `tests.rs`, and files ending in `_test.rs` or `_tests.rs`. It also
+omits nested modules and functions marked with `#[cfg(test)]` or `#[test]`.
+This is a source-level heuristic: it does not evaluate complex `cfg`
+expressions, custom test attributes, or build configurations. Use path filters
+when those cases need different handling.
+
+`--operator` is repeatable and selects the union of the given operator IDs.
+`--exclude-operator` is also repeatable; selected and excluded IDs must not
+overlap. Use the same selection flags with `list`, `test`, and `diff`, because
+mutant IDs depend on the selection.
+
+A line comment of the form `// soro-mutants: allow(AUTH-001) reason: ...`
+suppresses that operator in the next statement, including a multiline
+statement. The reason is required. Invalid directives stop discovery and
+suppressions appear in reports.

@@ -71,8 +71,8 @@ fn every_consumer_exposes_identical_ids() {
         if shell == "bash" {
             assert_eq!(
                 script.matches(&joined).count(),
-                4,
-                "list, test, preview-stdin and diff"
+                7,
+                "positive and negative operator selectors"
             );
         }
     }
