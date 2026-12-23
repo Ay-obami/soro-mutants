@@ -48,6 +48,7 @@ match the current run. These are the complete inputs to the key:
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |
+| `test_retries` | Extra test-command attempts per mutant (`--test-retries`); retries can change outcomes for flaky tests |
 | format `version` | Cache schema version (currently `2`; version 1 stored single `file`/`function` strings); unknown versions are discarded |
 
 Within a matching identity, an individual mutant is matched by
@@ -157,3 +158,7 @@ Cache writes use an exclusive lock and merge compatible stored entries before
 writing. If a lock already exists, the write is skipped and a contention warning
 is emitted; the run still completes. A lock left by a terminated writer can be
 removed manually after confirming no writer is active.
+
+Retry-enabled runs and infrastructure outcomes are re-executed rather than
+reused from the existing outcome-only cache or progress records. This preserves
+retry, timeout-phase, and failure-reason details in the generated report.

@@ -52,6 +52,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) execution_env_hash: String,
     pub(crate) compile_timeout_seconds: u64,
     pub(crate) test_timeout_seconds: u64,
+    #[serde(default)]
+    pub(crate) test_retries: u16,
 }
 
 /// A finished mutant as stored in the result cache and the progress file.

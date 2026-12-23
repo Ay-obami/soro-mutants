@@ -403,6 +403,14 @@ enum Commands {
         /// Each worker uses its own scratch worktree and Cargo target directory.
         #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: u16,
+        /// Stop scheduling mutants after the first surviving mutant and report a partial run.
+        #[arg(long)]
+        fail_fast: bool,
+        /// Repeat each failed mutant test command up to N extra times before
+        /// recording the outcome; flaky and inconsistent retries are reported
+        /// as retry metadata on the result.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+        test_retries: Option<u16>,
         /// Record wall-clock timing for discovery, baseline, and executed mutants.
         #[arg(long)]
         timing: bool,
@@ -759,12 +767,42 @@ struct Mutant {
     end_byte: usize,
 }
 
+/// Which execution phase exceeded its timeout. The outcome stays `TIMEOUT`;
+/// the phase makes compile and test timeouts distinguishable in reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TimeoutPhase {
+    Compile,
+    Test,
+}
+
+/// Outcome of an opt-in `--test-retries` policy for one mutant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct RetryMetadata {
+    /// Total test-phase invocations (initial attempt plus retries).
+    attempts: u32,
+    /// A later attempt passed after an earlier attempt failed.
+    flaky: bool,
+    /// Failed attempts disagreed on their failure classification.
+    inconsistent: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct MutantResult {
     mutant: Mutant,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     timing: Option<MutantTiming>,
+    /// Set when `outcome` is `TIMEOUT`: the phase that exceeded its budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_phase: Option<TimeoutPhase>,
+    /// Structured, non-secret taxonomy for non-kill outcomes (for example
+    /// `compile_failure` or `signal`). Never carries raw command output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<String>,
+    /// Present only when `--test-retries` actually retried this mutant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<RetryMetadata>,
 }
 
 impl ReportRecord for MutantResult {
@@ -1296,9 +1334,10 @@ fn open_result_cache(path: &Path, identity: ResultCacheIdentity) -> Result<Resul
     Ok(cache)
 }
 
-/// Timeouts depend on host load and are never reused as cached evidence.
+/// Infrastructure outcomes carry phase/reason details that the current
+/// cache format does not persist. Re-execute them instead of losing evidence.
 fn is_cacheable(outcome: &Outcome) -> bool {
-    !matches!(outcome, Outcome::Timeout)
+    matches!(outcome, Outcome::Killed | Outcome::Survived)
 }
 
 /// Environment variables that can change how a test command behaves even when
@@ -1419,6 +1458,7 @@ fn test_report(results: &[MutantResult]) -> TestReport<'_> {
         results,
         metadata: None,
         suppression: None,
+        partial: None,
         by_operator: Some(summary_by_operator(results)),
         by_file: Some(summary_by_file(results)),
         by_function: Some(summary_by_function(results)),
@@ -1448,6 +1488,8 @@ enum ProcessFailureKind {
     Test,
     CommandNotFound,
     Spawn,
+    /// The process itself died from a signal instead of exiting with a code.
+    Signal,
 }
 
 impl ProcessFailureKind {
@@ -1457,7 +1499,13 @@ impl ProcessFailureKind {
             Self::Test => "test_failure",
             Self::CommandNotFound => "command_not_found",
             Self::Spawn => "spawn_failure",
+            Self::Signal => "signal",
         }
+    }
+
+    /// Launch and signal failures are infrastructure problems, not test verdicts.
+    fn is_infrastructure(self) -> bool {
+        matches!(self, Self::CommandNotFound | Self::Spawn | Self::Signal)
     }
 }
 
@@ -1474,6 +1522,9 @@ struct ProcessExecution {
 struct MutantExecution {
     outcome: Outcome,
     timing: Option<MutantTiming>,
+    timeout_phase: Option<TimeoutPhase>,
+    failure_reason: Option<String>,
+    retry: Option<RetryMetadata>,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -3721,6 +3772,8 @@ fn run() -> Result<()> {
             compile_timeout,
             test_timeout,
             jobs,
+            fail_fast,
+            test_retries,
             timing,
             json,
             markdown,
@@ -3767,6 +3820,7 @@ fn run() -> Result<()> {
                 "--timeout"
             };
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
+            let retries = test_retries.unwrap_or(0);
             let mut test_command = resolve_runner_command(runner, &test_command)?;
             if !package.is_empty() {
                 // #183: validate package names before they become shell words.
@@ -3897,9 +3951,9 @@ fn run() -> Result<()> {
                 } else if sarif {
                     print_sarif_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if csv {
-                    print_csv_report(&mut report, &[])?;
+                    print_csv_report(&mut report, &[], false)?;
                 } else if junit {
-                    print_junit_report(&mut report, &[], metadata.sampling.as_ref())?;
+                    print_junit_report(&mut report, &[], metadata.sampling.as_ref(), false)?;
                 } else {
                     if let Some(run_timing) = metadata.timing {
                         writeln!(
@@ -3922,7 +3976,12 @@ fn run() -> Result<()> {
                     )?;
                 }
                 if github_summary {
-                    append_github_summary(&[], metadata.sampling.as_ref(), &markdown_options)?;
+                    append_github_summary(
+                        &[],
+                        metadata.sampling.as_ref(),
+                        &markdown_options,
+                        false,
+                    )?;
                 }
                 ensure_min_score(&[], min_score)?;
                 return Ok(());
@@ -3986,6 +4045,7 @@ fn run() -> Result<()> {
                 execution_env_hash: execution_env_hash(),
                 compile_timeout_seconds: timeouts.compile,
                 test_timeout_seconds: timeouts.test,
+                test_retries: retries,
             };
 
             validate_and_isolate_cache(
@@ -4107,11 +4167,17 @@ fn run() -> Result<()> {
             let mutant_phase_started = Instant::now();
             let mut outcome_slots: Vec<Option<Outcome>> = vec![None; mutants.len()];
             let mut timing_slots: Vec<Option<MutantTiming>> = vec![None; mutants.len()];
+            let mut phase_slots: Vec<Option<TimeoutPhase>> = vec![None; mutants.len()];
+            let mut reason_slots: Vec<Option<String>> = vec![None; mutants.len()];
+            let mut retry_slots: Vec<Option<RetryMetadata>> = vec![None; mutants.len()];
             let mut pending_mutants = Vec::new();
             let mut pending_indices = Vec::new();
 
             for (index, mutant) in mutants.iter().enumerate() {
-                if let Some(completed) = progress.find_completed(mutant) {
+                if let Some(completed) = progress
+                    .find_completed(mutant)
+                    .filter(|entry| retries == 0 && is_cacheable(&entry.outcome))
+                {
                     if text_progress {
                         writeln!(
                             report,
@@ -4125,7 +4191,10 @@ fn run() -> Result<()> {
                     }
                     outcome_slots[index] = Some(completed.outcome);
                 } else if let Some(result_cache) = &result_cache {
-                    if let Some(completed) = result_cache.find(mutant) {
+                    if let Some(completed) = result_cache
+                        .find(mutant)
+                        .filter(|entry| retries == 0 && is_cacheable(&entry.outcome))
+                    {
                         cache_hits += 1;
                         if text_progress {
                             writeln!(
@@ -4160,6 +4229,17 @@ fn run() -> Result<()> {
                 }
             }
 
+            if fail_fast
+                && outcome_slots
+                    .iter()
+                    .any(|slot| matches!(slot, Some(Outcome::Survived)))
+            {
+                // A resumed or cached survivor already ends the run: stop
+                // scheduling before any pending mutant executes.
+                pending_indices.clear();
+                pending_mutants.clear();
+            }
+
             let pending_executions = execute_mutants(
                 &root,
                 &pending_mutants,
@@ -4171,6 +4251,8 @@ fn run() -> Result<()> {
                     scratch_root: &scratch_root,
                     jobs: usize::from(jobs),
                     timing,
+                    fail_fast,
+                    retries,
                 },
                 &mut |mutant, outcome| {
                     if text_progress {
@@ -4184,10 +4266,12 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    progress.record_completed(mutant, *outcome);
-                    save_progress_atomic(&progress_path, &progress)?;
+                    if retries == 0 && is_cacheable(outcome) {
+                        progress.record_completed(mutant, *outcome);
+                        save_progress_atomic(&progress_path, &progress)?;
+                    }
                     if let Some(result_cache) = &mut result_cache {
-                        if is_cacheable(outcome) {
+                        if retries == 0 && is_cacheable(outcome) {
                             result_cache.record(mutant, *outcome);
                         }
                         result_cache.save()?;
@@ -4198,22 +4282,44 @@ fn run() -> Result<()> {
 
             for (pending_pos, execution) in pending_executions.into_iter().enumerate() {
                 let index = pending_indices[pending_pos];
-                outcome_slots[index] = Some(execution.outcome);
-                timing_slots[index] = execution.timing;
+                if let Some(execution) = execution {
+                    outcome_slots[index] = Some(execution.outcome);
+                    timing_slots[index] = execution.timing;
+                    phase_slots[index] = execution.timeout_phase;
+                    reason_slots[index] = execution.failure_reason;
+                    retry_slots[index] = execution.retry;
+                }
             }
 
+            if !fail_fast && outcome_slots.iter().any(Option::is_none) {
+                bail!("mutation execution ended without an outcome");
+            }
+            let total_mutants = outcome_slots.len();
+            let partial_run = outcome_slots.iter().any(Option::is_none);
             let results = mutants
                 .into_iter()
                 .zip(outcome_slots)
                 .zip(timing_slots)
-                .map(|((mutant, outcome), mutant_timing)| {
-                    Ok(MutantResult {
-                        mutant,
-                        outcome: outcome.context("mutation execution ended without an outcome")?,
-                        timing: mutant_timing,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                .zip(phase_slots)
+                .zip(reason_slots)
+                .zip(retry_slots)
+                .filter_map(
+                    |(
+                        ((((mutant, outcome), mutant_timing), timeout_phase), failure_reason),
+                        retry,
+                    )| {
+                        outcome.map(|outcome| MutantResult {
+                            mutant,
+                            outcome,
+                            timing: mutant_timing,
+                            timeout_phase,
+                            failure_reason,
+                            retry,
+                        })
+                    },
+                )
+                .collect::<Vec<_>>();
+            let executed_mutants = results.len();
             let mutant_wall_ms = duration_ms(mutant_phase_started.elapsed());
 
             if timing {
@@ -4254,10 +4360,17 @@ fn run() -> Result<()> {
                             count: suppressed.len(),
                             details: &suppressed,
                         }),
+                        partial: partial_run.then_some(true),
                         ..test_report_with_metadata(&results, &metadata)
                     })?
                 )?;
             } else if markdown {
+                if partial_run {
+                    writeln!(
+                        report,
+                        "> **Partial run:** score covers executed mutants only.\n"
+                    )?;
+                }
                 print_markdown_report(
                     &mut report,
                     &results,
@@ -4265,13 +4378,34 @@ fn run() -> Result<()> {
                     &markdown_options,
                 )?;
             } else if html {
-                print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
+                if partial_run {
+                    let mut buffer = Vec::new();
+                    print_html_report(&mut buffer, &results, metadata.sampling.as_ref())?;
+                    let html = String::from_utf8(buffer)?;
+                    write!(report, "{}", html.replacen("<main class=\"report\">", "<main class=\"report\"><p><strong>Partial run:</strong> score covers executed mutants only.</p>", 1))?;
+                } else {
+                    print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
+                }
             } else if sarif {
-                print_sarif_report(&mut report, &results, metadata.sampling.as_ref())?;
+                if partial_run {
+                    let mut buffer = Vec::new();
+                    print_sarif_report(&mut buffer, &results, metadata.sampling.as_ref())?;
+                    let mut value: serde_json::Value = serde_json::from_slice(&buffer)?;
+                    value["runs"][0]["properties"]["partialRun"] =
+                        serde_json::json!({"executed": executed_mutants, "total": total_mutants});
+                    writeln!(report, "{}", serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    print_sarif_report(&mut report, &results, metadata.sampling.as_ref())?;
+                }
             } else if csv {
-                print_csv_report(&mut report, &results)?;
+                print_csv_report(&mut report, &results, partial_run)?;
             } else if junit {
-                print_junit_report(&mut report, &results, metadata.sampling.as_ref())?;
+                print_junit_report(
+                    &mut report,
+                    &results,
+                    metadata.sampling.as_ref(),
+                    partial_run,
+                )?;
             } else {
                 if let Some(run_timing) = metadata.timing {
                     writeln!(
@@ -4284,8 +4418,19 @@ fn run() -> Result<()> {
                         run_timing.test_ms
                     )?;
                 }
+                if partial_run {
+                    writeln!(
+                        report,
+                        "Partial run: stopped after first surviving mutant; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only."
+                    )?;
+                }
                 print_summary(&mut report, &results, metadata.sampling.as_ref())?;
                 print_suppression_summary(&mut report, &suppressed)?;
+            }
+            if partial_run && (markdown || html || sarif || csv || junit) {
+                diagnostics::note(&format!(
+                    "partial run: stopped after first surviving mutant; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only"
+                ));
             }
             if !suppressed.is_empty() && (markdown || html || sarif || csv || junit) {
                 print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
@@ -4299,7 +4444,12 @@ fn run() -> Result<()> {
                 )?;
             }
             if github_summary {
-                append_github_summary(&results, metadata.sampling.as_ref(), &markdown_options)?;
+                append_github_summary(
+                    &results,
+                    metadata.sampling.as_ref(),
+                    &markdown_options,
+                    partial_run,
+                )?;
             }
             ensure_min_score(&results, min_score)?;
         }
@@ -5701,6 +5851,7 @@ fn append_github_summary(
     results: &[MutantResult],
     sampling: Option<&SamplingMetadata>,
     options: &MarkdownOptions,
+    partial_run: bool,
 ) -> Result<()> {
     let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) else {
         // An explicit opt-in remains safe for local runs and non-GitHub CI.
@@ -5712,6 +5863,12 @@ fn append_github_summary(
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot append GitHub job summary at {}", path.display()))?;
+    if partial_run {
+        writeln!(
+            summary,
+            "> **Partial run:** score covers executed mutants only.\n"
+        )?;
+    }
     print_markdown_report(&mut summary, results, sampling, options)?;
     Ok(())
 }
@@ -8179,6 +8336,10 @@ struct ExecutionSettings<'a> {
     scratch_root: &'a Path,
     jobs: usize,
     timing: bool,
+    /// `--fail-fast`: stop scheduling after the first surviving mutant.
+    fail_fast: bool,
+    /// Extra test-command attempts allowed per mutant (`--test-retries`).
+    retries: u16,
 }
 
 /// Execute every mutant and return their outcomes in input order.
@@ -8186,6 +8347,10 @@ struct ExecutionSettings<'a> {
 /// `on_result` is called on the calling thread, in input order, as soon as the
 /// next outcome in sequence is available. Output is therefore identical for
 /// serial and parallel runs, independent of worker completion order.
+///
+/// Each slot holds `Some(execution)` for every mutant that ran. With
+/// `fail_fast`, scheduling stops after the first surviving mutant and the
+/// remaining slots stay `None`; without it, a `None` slot is an error.
 ///
 /// With `jobs == 1` the historical serial layout is used: one scratch worktree
 /// at `.soro-mutants-worktree` and the shared `mutants-shared` Cargo cache.
@@ -8198,7 +8363,7 @@ fn execute_mutants(
     mutants: &[Mutant],
     settings: &ExecutionSettings<'_>,
     on_result: &mut dyn FnMut(&Mutant, &Outcome) -> Result<()>,
-) -> Result<Vec<MutantExecution>> {
+) -> Result<Vec<Option<MutantExecution>>> {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
@@ -8215,8 +8380,8 @@ fn execute_mutants(
 
     if workers <= 1 {
         let scratch = settings.scratch_root.to_path_buf();
-        let mut executions = Vec::with_capacity(mutants.len());
-        for mutant in mutants {
+        let mut executions: Vec<Option<MutantExecution>> = vec![None; mutants.len()];
+        for (index, mutant) in mutants.iter().enumerate() {
             let execution = execute_mutant(
                 root,
                 mutant,
@@ -8228,9 +8393,18 @@ fn execute_mutants(
                 &serial_target,
                 &ignored,
                 settings.timing,
+                settings.retries,
             )?;
             on_result(mutant, &execution.outcome)?;
-            executions.push(execution);
+            let stop_after_survivor =
+                settings.fail_fast && matches!(execution.outcome, Outcome::Survived);
+            executions[index] = Some(execution);
+            if stop_after_survivor {
+                break;
+            }
+        }
+        if !settings.fail_fast && executions.iter().any(Option::is_none) {
+            bail!("mutant execution ended without an outcome");
         }
         return Ok(executions);
     }
@@ -8276,9 +8450,12 @@ fn execute_mutants(
                         target,
                         ignored,
                         settings.timing,
+                        settings.retries,
                     );
                     let failed = result.is_err();
-                    if failed {
+                    let survivor = settings.fail_fast
+                        && matches!(&result, Ok(execution) if matches!(execution.outcome, Outcome::Survived));
+                    if failed || survivor {
                         stop.store(true, Ordering::SeqCst);
                     }
                     if sender.send((index, result)).is_err() || failed {
@@ -8328,10 +8505,10 @@ fn execute_mutants(
         return Err(error);
     }
     cleanup?;
-    slots
-        .into_iter()
-        .map(|slot| slot.context("parallel mutant execution ended without an outcome"))
-        .collect()
+    if !settings.fail_fast && slots.iter().any(Option::is_none) {
+        bail!("parallel mutant execution ended without an outcome");
+    }
+    Ok(slots)
 }
 
 /// The Soro Mutants cache base when it lives inside the project root. It is
@@ -8355,6 +8532,7 @@ fn execute_mutant(
     target_dir: &Path,
     ignored: &[PathBuf],
     timing: bool,
+    retries: u16,
 ) -> Result<MutantExecution> {
     let total_started = Instant::now();
 
@@ -8367,35 +8545,148 @@ fn execute_mutant(
     copy_project(root, scratch, ignored)?;
     apply_mutant(scratch, mutant)?;
 
-    let result = (|| -> Result<(Outcome, Option<u64>, Option<u64>)> {
+    let result = (|| -> Result<MutantExecution> {
         let scratch_cwd = test_dir
             .map(|dir| scratch.join(dir))
             .unwrap_or_else(|| scratch.to_path_buf());
 
+        let build = |outcome: Outcome,
+                     timeout_phase: Option<TimeoutPhase>,
+                     failure_reason: Option<String>,
+                     retry: Option<RetryMetadata>,
+                     compile_ms: Option<u64>,
+                     test_ms: Option<u64>| MutantExecution {
+            outcome,
+            timing: timing.then(|| MutantTiming {
+                total_ms: duration_ms(total_started.elapsed()),
+                compile_ms,
+                test_ms,
+            }),
+            timeout_phase,
+            failure_reason,
+            retry,
+        };
+
         let mut compile_ms = None;
         if let Some(compile_command) = compile_command_for(test_command) {
             let compile_started = Instant::now();
-            let compile_result =
+            let (compile_result, compile_kind) =
                 run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
             if timing {
                 compile_ms = Some(duration_ms(compile_started.elapsed()));
             }
             match compile_result {
-                ProcessResult::Failed => return Ok((Outcome::Unviable, compile_ms, None)),
-                ProcessResult::Timeout => return Ok((Outcome::Timeout, compile_ms, None)),
+                ProcessResult::Failed => {
+                    // Non-kill outcome: record the structured, non-secret reason.
+                    let reason = compile_kind
+                        .unwrap_or(ProcessFailureKind::Compile)
+                        .label()
+                        .to_owned();
+                    return Ok(build(
+                        Outcome::Unviable,
+                        None,
+                        Some(reason),
+                        None,
+                        compile_ms,
+                        None,
+                    ));
+                }
+                ProcessResult::Timeout => {
+                    return Ok(build(
+                        Outcome::Timeout,
+                        Some(TimeoutPhase::Compile),
+                        None,
+                        None,
+                        compile_ms,
+                        None,
+                    ));
+                }
                 ProcessResult::Passed => {}
             }
         }
 
         let test_started = Instant::now();
-        let test_result = run_process(&scratch_cwd, test_command, timeouts.test, target_dir)?;
-        let test_ms = timing.then(|| duration_ms(test_started.elapsed()));
-        let outcome = match test_result {
-            ProcessResult::Passed => Outcome::Survived,
-            ProcessResult::Failed => Outcome::Killed,
-            ProcessResult::Timeout => Outcome::Timeout,
-        };
-        Ok((outcome, compile_ms, test_ms))
+        let max_attempts = u32::from(retries) + 1;
+        let mut attempts = 0u32;
+        let mut failed_kinds: Vec<ProcessFailureKind> = Vec::new();
+        loop {
+            attempts += 1;
+            let (test_result, test_kind) =
+                run_process(&scratch_cwd, test_command, timeouts.test, target_dir)?;
+            match test_result {
+                ProcessResult::Passed => {
+                    let retry = (attempts > 1).then(|| RetryMetadata {
+                        attempts,
+                        flaky: true,
+                        inconsistent: kinds_disagree(&failed_kinds),
+                    });
+                    return Ok(build(
+                        Outcome::Survived,
+                        None,
+                        None,
+                        retry,
+                        compile_ms,
+                        Some(duration_ms(test_started.elapsed())),
+                    ));
+                }
+                ProcessResult::Timeout => {
+                    let retry = (attempts > 1).then(|| RetryMetadata {
+                        attempts,
+                        flaky: false,
+                        inconsistent: kinds_disagree(&failed_kinds),
+                    });
+                    return Ok(build(
+                        Outcome::Timeout,
+                        Some(TimeoutPhase::Test),
+                        None,
+                        retry,
+                        compile_ms,
+                        Some(duration_ms(test_started.elapsed())),
+                    ));
+                }
+                ProcessResult::Failed => {
+                    let kind = test_kind.unwrap_or(ProcessFailureKind::Test);
+                    if kind.is_infrastructure() {
+                        // Never promote launch/signal failures to KILLED and
+                        // never retry them; surface the structured reason.
+                        let retry = (attempts > 1).then(|| {
+                            let mut kinds = failed_kinds.clone();
+                            kinds.push(kind);
+                            RetryMetadata {
+                                attempts,
+                                flaky: false,
+                                inconsistent: kinds_disagree(&kinds),
+                            }
+                        });
+                        return Ok(build(
+                            Outcome::Unviable,
+                            None,
+                            Some(kind.label().to_owned()),
+                            retry,
+                            compile_ms,
+                            Some(duration_ms(test_started.elapsed())),
+                        ));
+                    }
+                    failed_kinds.push(kind);
+                    if attempts >= max_attempts {
+                        let retry = (attempts > 1).then(|| RetryMetadata {
+                            attempts,
+                            flaky: false,
+                            inconsistent: kinds_disagree(&failed_kinds),
+                        });
+                        return Ok(build(
+                            Outcome::Killed,
+                            None,
+                            None,
+                            retry,
+                            compile_ms,
+                            Some(duration_ms(test_started.elapsed())),
+                        ));
+                    }
+                    // Opt-in repeat: run the test command again before deciding.
+                }
+            }
+        }
     })();
 
     let cleanup_result = if scratch.exists() {
@@ -8408,15 +8699,15 @@ fn execute_mutant(
     match (result, cleanup_result) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Ok((outcome, compile_ms, test_ms)), Ok(())) => Ok(MutantExecution {
-            outcome,
-            timing: timing.then(|| MutantTiming {
-                total_ms: duration_ms(total_started.elapsed()),
-                compile_ms,
-                test_ms,
-            }),
-        }),
+        (Ok(execution), Ok(())) => Ok(execution),
     }
+}
+
+/// Whether failed attempts recorded more than one failure classification.
+fn kinds_disagree(kinds: &[ProcessFailureKind]) -> bool {
+    kinds
+        .first()
+        .is_some_and(|first| kinds.iter().any(|kind| kind != first))
 }
 
 /// Preserve the original I/O error while explaining a filesystem path-length failure.
@@ -8694,7 +8985,10 @@ fn one_line_excerpt(value: &str) -> String {
 
 fn classify_failed_process(exit_code: Option<i32>, stderr: &str) -> ProcessFailureKind {
     let lower = stderr.to_ascii_lowercase();
-    if exit_code == Some(127) || lower.contains("command not found") {
+    if exit_code.is_none() {
+        // The process never exited with a status: it was terminated by a signal.
+        ProcessFailureKind::Signal
+    } else if exit_code == Some(127) || lower.contains("command not found") {
         ProcessFailureKind::CommandNotFound
     } else if lower.contains("could not compile") {
         ProcessFailureKind::Compile
@@ -8811,12 +9105,17 @@ fn run_process_detailed(
     })
 }
 
+/// Run one command, mirroring its stderr to this process's stderr.
+///
+/// Returns the process result plus the failure classification so callers can
+/// distinguish test failures from infrastructure failures (launch or signal).
+/// Launch failures stay fatal runner errors rather than mutant outcomes.
 fn run_process(
     cwd: &Path,
     command: &str,
     timeout_seconds: u64,
     target_dir: &Path,
-) -> Result<ProcessResult> {
+) -> Result<(ProcessResult, Option<ProcessFailureKind>)> {
     let execution = run_process_detailed(cwd, command, timeout_seconds, target_dir)?;
     if !execution.stderr.is_empty() {
         io::stderr().write_all(redact_environment_secrets(&execution.stderr).as_bytes())?;
@@ -8831,7 +9130,7 @@ fn run_process(
             redact_environment_secrets(command)
         );
     }
-    Ok(execution.result)
+    Ok((execution.result, execution.failure_kind))
 }
 fn print_report_banner(report: &mut dyn Write) -> Result<()> {
     writeln!(report, "{}", report::ReportMeta::current().text_line())?;
@@ -9349,10 +9648,14 @@ details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outlin
     Ok(())
 }
 
-fn print_csv_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_csv_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    partial_run: bool,
+) -> Result<()> {
     write!(
         report,
-        "fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement\r\n"
+        "fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement{}\r\n", if partial_run { ",partial_run" } else { "" }
     )?;
     for result in sorted_results(results) {
         let mutant = &result.mutant;
@@ -9377,7 +9680,11 @@ fn print_csv_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<
             .map(|field| escape_csv_field(field))
             .collect::<Vec<_>>()
             .join(",");
-        write!(report, "{encoded}\r\n")?;
+        write!(
+            report,
+            "{encoded}{}\r\n",
+            if partial_run { ",true" } else { "" }
+        )?;
     }
     Ok(())
 }
@@ -9386,6 +9693,7 @@ fn print_junit_report(
     report: &mut dyn Write,
     results: &[MutantResult],
     sampling: Option<&SamplingMetadata>,
+    partial_run: bool,
 ) -> Result<()> {
     let ordered = sorted_results(results);
     let killed = ordered
@@ -9423,6 +9731,12 @@ fn print_junit_report(
         ordered.len()
     )?;
     writeln!(report, "    <properties>")?;
+    if partial_run {
+        writeln!(
+            report,
+            "      <property name=\"partial_run\" value=\"true\"/>"
+        )?;
+    }
     writeln!(
         report,
         "      <property name=\"killed\" value=\"{killed}\"/>"
@@ -10133,11 +10447,17 @@ mod tests {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         };
         let killed = MutantResult {
             mutant,
             outcome: Outcome::Killed,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         };
         let mut output = Vec::new();
         print_github_annotations(
@@ -10166,6 +10486,9 @@ mod tests {
                     mutant,
                     outcome: Outcome::Survived,
                     timing: None,
+                    timeout_phase: None,
+                    failure_reason: None,
+                    retry: None,
                 }],
                 None,
             )
@@ -10187,6 +10510,9 @@ mod tests {
                 mutant,
                 outcome: Outcome::Survived,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             })
             .collect::<Vec<_>>();
         let mut output = Vec::new();
@@ -10212,6 +10538,9 @@ mod tests {
                 mutant,
                 outcome: Outcome::Survived,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             })
             .collect();
         let mut output = Vec::new();
@@ -10321,6 +10650,7 @@ mod tests {
             &target,
             &[],
             false,
+            0,
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Unviable);
@@ -10350,6 +10680,7 @@ mod tests {
             &target,
             &[],
             false,
+            0,
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Killed);
@@ -10444,6 +10775,9 @@ mod tests {
             mutant,
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         }];
         let mut output = Vec::new();
         print_html_report(&mut output, &results, None).unwrap();
@@ -10477,11 +10811,17 @@ mod tests {
                 mutant: hostile,
                 outcome: Outcome::Survived,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
             MutantResult {
                 mutant: second,
                 outcome: Outcome::Killed,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
         ];
 
@@ -10559,11 +10899,17 @@ mod tests {
                 mutant: b.clone(),
                 outcome: Outcome::Unviable,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
             MutantResult {
                 mutant: a.clone(),
                 outcome: Outcome::Survived,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
         ];
         let reversed = [
@@ -10571,18 +10917,24 @@ mod tests {
                 mutant: a.clone(),
                 outcome: Outcome::Survived,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
             MutantResult {
                 mutant: b,
                 outcome: Outcome::Unviable,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             },
         ];
 
         let mut out1 = Vec::new();
         let mut out2 = Vec::new();
-        print_csv_report(&mut out1, &forward).unwrap();
-        print_csv_report(&mut out2, &reversed).unwrap();
+        print_csv_report(&mut out1, &forward, false).unwrap();
+        print_csv_report(&mut out2, &reversed, false).unwrap();
         assert_eq!(out1, out2);
 
         let csv = String::from_utf8(out1).unwrap();
@@ -10619,6 +10971,9 @@ mod tests {
             },
             outcome,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         };
 
         let results = [
@@ -10629,7 +10984,7 @@ mod tests {
         ];
 
         let mut out = Vec::new();
-        print_junit_report(&mut out, &results, None).unwrap();
+        print_junit_report(&mut out, &results, None, false).unwrap();
         let xml = String::from_utf8(out).unwrap();
 
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
@@ -10660,7 +11015,7 @@ mod tests {
             make("M0002", 2, Outcome::Timeout, "b"),
         ];
         let mut infra_out = Vec::new();
-        print_junit_report(&mut infra_out, &infra_only, None).unwrap();
+        print_junit_report(&mut infra_out, &infra_only, None, false).unwrap();
         let infra_xml = String::from_utf8(infra_out).unwrap();
         assert!(infra_xml.contains("tests=\"2\" failures=\"0\" errors=\"1\" skipped=\"1\""));
         assert!(infra_xml.contains("<property name=\"killed\" value=\"0\"/>"));
@@ -10703,6 +11058,9 @@ mod tests {
             mutant: report_mutant(),
             outcome,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .collect();
         let mut text = Vec::new();
@@ -10755,6 +11113,9 @@ mod tests {
             mutant: report_mutant(),
             outcome,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .collect::<Vec<_>>();
         assert!(ensure_min_score(&results, Some(50.0)).is_ok());
@@ -10775,6 +11136,9 @@ mod tests {
                 mutant: report_mutant(),
                 outcome,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             }];
             let report = serde_json::to_value(test_report(&results)).unwrap();
             let example: serde_json::Value =
@@ -12468,6 +12832,7 @@ mod tests {
             &target,
             &[],
             false,
+            0,
         )
         .expect("mutant execution should succeed");
 
@@ -12642,6 +13007,8 @@ mod tests {
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
                     jobs,
                     timing: false,
+                    fail_fast: false,
+                    retries: 0,
                 },
                 &mut |mutant, outcome| {
                     reported.push((mutant.id.clone(), outcome_label(outcome)));
@@ -12652,7 +13019,14 @@ mod tests {
 
             let labels = outcomes
                 .iter()
-                .map(|execution| outcome_label(&execution.outcome))
+                .map(|execution| {
+                    outcome_label(
+                        &execution
+                            .as_ref()
+                            .expect("every mutant should have an outcome")
+                            .outcome,
+                    )
+                })
                 .collect::<Vec<_>>();
             assert_eq!(labels, ["KILLED", "SURVIVED", "SURVIVED"], "jobs={jobs}");
             assert_eq!(
@@ -12751,6 +13125,9 @@ mod tests {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .unwrap();
         assert!(without.get("timing").is_none());
@@ -12763,6 +13140,9 @@ mod tests {
                 compile_ms: Some(4),
                 test_ms: Some(3),
             }),
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .unwrap();
         assert_eq!(with["timing"]["total_ms"], 9);

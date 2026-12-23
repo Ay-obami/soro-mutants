@@ -11,7 +11,11 @@ Internal byte offsets are not serialized.
 
 `test` returns `{"schema_version": 1, "results": [...], "metadata": {...}}`. Each result contains
 `mutant` with those same fields and `outcome`, one of `KILLED`, `SURVIVED`,
-`UNVIABLE`, or `TIMEOUT`. See the [illustrative legacy report](json-report-example.json).
+`UNVIABLE`, or `TIMEOUT`. Optional additive result fields appear only when
+relevant: `timeout_phase` on `TIMEOUT` results, `failure_reason` on non-kill
+outcomes, and `retry` when `--test-retries` retried the mutant; a top-level
+`partial` flag marks `--fail-fast` runs that stopped early. See the
+[illustrative legacy report](json-report-example.json).
 The additional `metadata` object records `rustc_version` and `cargo_version` (strings,
 or null when unavailable), `test_command` (the configured command after environment-secret redaction),
 `compile_timeout_seconds`, and `test_timeout_seconds` (the effective budgets after
@@ -83,6 +87,10 @@ To enable robust client-side deserialization, the following field guarantees app
 | `mutant.replacement` | Mutant object | Required | String | Mutant replacement code snippet. Never `null`. |
 | `mutant.description` | Mutant object | Required | String | Human-readable explanation of the mutation. Never `null`. |
 | `outcome` | Result object | Required | String | Enum string: `"KILLED"`, `"SURVIVED"`, `"UNVIABLE"`, or `"TIMEOUT"`. Never `null`. |
+| `timeout_phase` | Result object | Optional | String | Present on `TIMEOUT` results only: `"compile"` or `"test"`, naming the phase that exceeded its budget. Absent otherwise. |
+| `failure_reason` | Result object | Optional | String | Structured non-secret taxonomy on non-kill outcomes (for example `"compile_failure"` or `"signal"`). Fixed labels; never raw command output or environment secrets. Absent otherwise. |
+| `retry` | Result object | Optional | Object | Present only when `--test-retries` actually retried the mutant: `attempts` (integer, total test-phase invocations), `flaky` (boolean, a later attempt passed after a failure), and `inconsistent` (boolean, failed attempts disagreed on their failure classification). |
+| `partial` | `test --json` root | Optional | Boolean | `true` when `--fail-fast` stopped the run before every selected mutant executed. Absent for complete runs. |
 
 ### Absence vs. Null vs. Empty Array vs. Zero
 - **Absent / Omitted**: Used exclusively for optional features that were not triggered (such as `suppression` when zero mutants were suppressed).
@@ -180,3 +188,9 @@ Text, JSON, Markdown, and HTML describe the same outcome set. The semantic score
 uses killed and survived mutants as its denominator; unviable and timed-out
 mutants are not counted as kills. SARIF reports surviving mutants as findings,
 so its result count can be lower than the total in the other formats.
+
+Fail-fast reports set `partial: true` when execution stops before all selected
+mutants run. Markdown and HTML include a visible partial-run notice; SARIF uses
+`runs[0].properties.partialRun`; JUnit uses the `partial_run` property; and a
+partial CSV adds a `partial_run` column. The GitHub job summary also identifies
+partial runs. Complete-run output retains its existing shape.
