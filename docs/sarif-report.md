@@ -29,3 +29,11 @@ steps:
 ```
 
 This is an opt-in integration example; Soro Mutants does not upload automatically. Code-scanning findings should be interpreted as surviving mutation tests, **not security alerts**.
+
+Each finding includes `partialFingerprints.soro-mutants/v1`, computed from the
+operator, normalized file path, source range, original text, and replacement.
+It does not depend on the sequential mutant ID, so adding another discovered
+mutant does not change the fingerprint of an unchanged mutation. A source edit
+that changes the mutation's range or content can change its fingerprint.
+
+The offline validation schema is vendored from the [OASIS SARIF repository](https://github.com/oasis-tcs/sarif-spec/tree/d428b42f8d4770c02cad2978d55b17252462eb2b/sarif-2.1/schema), commit `d428b42f8d4770c02cad2978d55b17252462eb2b`.

@@ -162,6 +162,18 @@ When `complete` is `false`, outcome counts and any score computed from them desc
 
 When `test --timing` is set, `metadata.timing` holds run-level phase durations in milliseconds: `discovery_ms`, `baseline_ms`, `mutant_wall_ms`, `compile_ms`, and `test_ms`. Each result then has `timing` with `total_ms`, and `compile_ms` and `test_ms` when those gates ran. Both fields are absent without the flag, so existing consumers are unaffected. The values vary between runs.
 
+### Discovery counts
+
+Project `list --json` reports `discovery_counts`; `test --json` includes the
+same fields in `metadata.discovery_counts`. `candidates` counts discovered
+mutation candidates before operator, file and function selection; path and
+production-only discovery restrictions apply earlier. `selected` is the final
+count after filters, changed-file selection, sampling, sharding and suppression.
+`directive_suppressed` and `equivalent_suppressed` count suppressions applied
+after the initial operator, file and function filters. `filtered_out` is the
+remaining number excluded by selection. These fields reconcile as candidates
+= filtered_out + directive_suppressed + equivalent_suppressed + selected.
+
 ### Cross-format outcome consistency
 
 Text, JSON, Markdown, and HTML describe the same outcome set. The semantic score
