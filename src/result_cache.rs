@@ -33,6 +33,10 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) test_dir: Option<String>,
     pub(crate) exclude_globs: Vec<String>,
     #[serde(default)]
+    pub(crate) follow_includes: bool,
+    #[serde(default)]
+    pub(crate) entrypoints_only: bool,
+    #[serde(default)]
     pub(crate) include_globs: Vec<String>,
     pub(crate) shard: Option<String>,
     #[serde(default)]
