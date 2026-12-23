@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://soro-mutants.dev/schemas/v1/list.schema.json",
+  "title": "Soro Mutants list report v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "mutants"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "mutants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "operator",
+          "file",
+          "function",
+          "span",
+          "original",
+          "replacement",
+          "description"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "operator": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "function": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "span": {
+            "type": "object",
+            "required": [
+              "line",
+              "column",
+              "end_line",
+              "end_column"
+            ],
+            "properties": {
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "column": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end_column": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "additionalProperties": true
+          },
+          "original": {
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "suppression": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}

@@ -32,6 +32,7 @@ A failed baseline is classified before any mutant executes:
 - `test_failure`: the command ran but returned a non-zero test/command status.
 - `command_not_found`: the shell could not find the requested command.
 - `spawn_failure`: Soro Mutants could not start the command shell itself.
+- `signal`: the process was terminated by a signal instead of exiting with a status code.
 - `timeout`: the baseline exceeded the effective test timeout.
 
 Baseline failures continue to use exit code **3**. The diagnostic includes the
@@ -42,6 +43,13 @@ for a failed baseline.
 
 Launch failures during mutant execution are fatal runner errors rather than
 being counted as `KILLED`, because no meaningful test result exists.
+
+Signal deaths are infrastructure failures too: a test process killed by a
+signal is recorded per mutant as `UNVIABLE` with the structured, non-secret
+`failure_reason` `signal`, never as `KILLED`. Other non-kill outcomes record
+their structured reason the same way (for example `compile_failure` on a
+failed compile gate), and the label vocabulary is fixed — raw command output
+and environment-derived secrets are never copied into result metadata.
 
 ## Output bounds
 

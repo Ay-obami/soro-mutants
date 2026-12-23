@@ -133,3 +133,19 @@ fn failure_log_dir_must_not_be_project_root() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("must not be the project root"), "{stderr}");
 }
+
+#[test]
+fn failed_baseline_compile_writes_compile_log() {
+    let fixture = Fixture::new("baseline-compile");
+    let output = fixture.run(&[
+        "--test-command",
+        "true",
+        "--compile-command",
+        "echo compile-failed >&2; exit 1",
+        "--failure-log-dir",
+        fixture.logs.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let log = fs::read_to_string(fixture.logs.join("baseline-compile.log")).unwrap();
+    assert!(log.contains("compile-failed"), "{log}");
+}

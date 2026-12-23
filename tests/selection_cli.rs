@@ -84,8 +84,16 @@ fn operator_ids_are_validated_before_discovery_or_execution() {
                 assert!(error.contains("invalid value"), "{error}");
             }
             assert!(error.contains("--operator <OPERATOR>"), "{error}");
-            for id in ["AUTH-001", "AUTH-002", "EVENT-001", "TOKEN-001", "TTL-001"] {
-                assert!(error.contains(id), "{error}");
+            if invalid == "AUTH-999" {
+                assert!(error.contains("valid IDs:"), "{error}");
+                for id in ["AUTH-001", "AUTH-002", "EVENT-001", "TOKEN-001", "TTL-001"] {
+                    assert!(error.contains(id), "{error}");
+                }
+            } else if !invalid.is_empty() {
+                assert!(
+                    error.contains("did you mean") || error.contains("valid IDs:"),
+                    "{error}"
+                );
             }
         }
         for id in ["AUTH-001", "AUTH-002", "EVENT-001", "TOKEN-001", "TTL-001"] {

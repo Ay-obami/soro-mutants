@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn generates_completions_for_supported_shells() {
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
             .args(["completions", shell])
             .output()
@@ -21,14 +21,83 @@ fn generates_completions_for_supported_shells() {
     }
 }
 
-#[test]
-fn rejects_unsupported_completion_shell() {
+fn completion(shell: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
-        .args(["completions", "powershell"])
+        .args(["completions", shell])
         .output()
         .expect("CLI should launch");
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid value"));
+    assert!(
+        output.status.success(),
+        "{shell}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("completion output should be UTF-8")
+}
+
+#[test]
+fn rejects_unsupported_completion_shell() {
+    for shell in ["elvish", "cmd", "PowerShell-Core"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+            .args(["completions", shell])
+            .output()
+            .expect("CLI should launch");
+        assert_eq!(output.status.code(), Some(2), "{shell} should be rejected");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid value"), "{stderr}");
+        assert!(
+            stderr.contains("powershell"),
+            "possible values should list powershell: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn powershell_completion_registers_commands_and_options() {
+    let script = completion("powershell");
+    assert!(script.contains("Register-ArgumentCompleter"), "{script}");
+    assert!(script.contains("cargo-soro-mutants"));
+    for command in [
+        "list",
+        "test",
+        "clean",
+        "validate-corpus",
+        "operators",
+        "completions",
+    ] {
+        assert!(
+            script.contains(&format!("'{command}'")),
+            "PowerShell completion should offer the `{command}` command"
+        );
+    }
+    for option in [
+        "--operator",
+        "--file",
+        "--function",
+        "--json",
+        "--diagnostics",
+        "--test-command",
+    ] {
+        assert!(
+            script.contains(&format!("'{option}'")),
+            "PowerShell completion should offer `{option}`"
+        );
+    }
+    assert!(
+        script.contains("AUTH-001"),
+        "operator IDs should be completable"
+    );
+}
+
+#[test]
+fn powershell_completion_is_deterministic_and_does_not_alter_other_shells() {
+    assert_eq!(completion("powershell"), completion("powershell"));
+    for shell in ["bash", "zsh", "fish"] {
+        let script = completion(shell);
+        assert!(
+            !script.contains("Register-ArgumentCompleter"),
+            "{shell} output must not contain PowerShell-specific code"
+        );
+    }
 }
 
 #[test]

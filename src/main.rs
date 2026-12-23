@@ -1,23 +1,43 @@
 mod command;
 mod diagnostics;
+mod output;
 mod pathguard;
 mod redaction;
+mod result_cache;
 mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
-use cargo_soro_mutants::report;
+use cargo_soro_mutants::{
+    filters::{
+        normalize_selectors, parse_exclude_glob, parse_file_filter, parse_function_filter,
+        parse_include_glob, parse_operator, Shard,
+    },
+    operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
+    parser::{self, MAX_RUST_SOURCE_BYTES, MAX_RUST_SYNTAX_NESTING},
+    report::{
+        self, escape_html, summary_by_file, summary_by_function, summary_by_operator,
+        OutcomeCounts, ReportOutcome as Outcome, ReportRecord, ReportRunTiming as RunTiming,
+        ReportTiming as MutantTiming, REPORT_SCHEMA_VERSION,
+    },
+    sampling::{self, SampleSpec, SamplingMetadata},
+    span::{replace_source_range, source_for_span, span_to_offsets, SourceSpan},
+    workspace::PackageSelection,
+};
+use clap::builder::{PossibleValue, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
+use result_cache::{CompletedMutant, ResultCache, ResultCacheIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
     io::{self, Read, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -30,8 +50,42 @@ use syn::{
 use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
-mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
+/// Clap parser that accepts registry operator IDs and reports nearest matches.
+#[derive(Clone)]
+struct OperatorValueParser;
+
+impl TypedValueParser for OperatorValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let value = value.to_str().ok_or_else(|| {
+            clap::Error::raw(ErrorKind::InvalidUtf8, "operator ID must be valid UTF-8")
+        })?;
+        if value.is_empty() {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "a value is required for --operator <OPERATOR>",
+            ));
+        }
+        parse_operator(value).map_err(|message| {
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value {value:?} for --operator <OPERATOR>: {message}"),
+            )
+        })
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(
+            BUILTIN_OPERATOR_IDS.iter().copied().map(PossibleValue::new),
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -40,95 +94,13 @@ use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shar
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Read project defaults from this JSON config file (see docs/project-config.md).
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Ignore any project config file, including soro-mutants.json in the project root.
+    #[arg(long, global = true, conflicts_with = "config")]
+    no_config: bool,
 }
-
-/// All built-in mutation operators, sorted by ID.
-///
-/// Each entry is `(id, one-line description)`. The slice is kept in ascending
-/// lexicographic order so that `cargo soro-mutants operators` always emits a
-/// deterministic list without any runtime sorting.
-const BUILTIN_OPERATORS: &[(&str, &str)] = &[
-    ("AUTH-001", "remove a require_auth() call"),
-    (
-        "AUTH-002",
-        "replace require_auth() receiver with a different Address parameter",
-    ),
-    (
-        "AUTH-003",
-        "replace require_auth_for_args(...) argument set with an empty Soroban Vec",
-    ),
-    (
-        "AUTH-004",
-        "skip or redirect authorization through a simple local require_auth() helper",
-    ),
-    (
-        "AUTH-005",
-        "replace a stored admin/owner authority Address with another Address parameter",
-    ),
-    (
-        "AUTH-006",
-        "remove or redirect authorization in a recognized Soroban initialization entrypoint",
-    ),
-    (
-        "AUTH-007",
-        "remove or redirect authorization in a recognized Soroban contract upgrade entrypoint",
-    ),
-    ("CALL-001", "replace direct Env::invoke_contract dependency address with another typed Address parameter"),
-    ("CALL-002", "replace a generated contract-client call argument with another compatible typed parameter"),
-    ("CALL-003", "remove a supported generated contract-client return mismatch check"),
-    (
-        "EVENT-001",
-        "remove a Soroban event publication (env.events().publish(...))",
-    ),
-    (
-        "EVENT-002",
-        "remove a standalone #[contractevent] typed event publication",
-    ),
-    (
-        "EVENT-003",
-        "replace an Address field in a typed Soroban event with another Address parameter",
-    ),
-    (
-        "EVENT-004",
-        "replace a numeric field in a typed Soroban event with zero",
-    ),
-    (
-        "EVENT-005",
-        "replace a typed Soroban event topic Address with another Address parameter",
-    ),
-    (
-        "STORAGE-001",
-        "replace a direct Soroban storage class accessor with another storage class",
-    ),
-    (
-        "TOKEN-001",
-        "swap the sender and recipient arguments of a token transfer",
-    ),
-    (
-        "TOKEN-002",
-        "swap the owner and spender Address arguments of a token allowance call",
-    ),
-    (
-        "TOKEN-003",
-        "replace a typed token transfer amount with zero or one",
-    ),
-    (
-        "TOKEN-004",
-        "replace a recognized token client receiver with another in-scope token client",
-    ),
-    (
-        "TTL-001",
-        "remove an extend_ttl() call on a Soroban storage accessor",
-    ),
-    (
-        "TTL-002",
-        "renew storage TTL even when remaining lifetime exceeds threshold",
-    ),
-    (
-        "TTL-003",
-        "shorten storage TTL extension target to its threshold",
-    ),
-];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Runner {
@@ -136,6 +108,66 @@ enum Runner {
     Nextest,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum AnnotationLevel {
+    Notice,
+    #[default]
+    Warning,
+    Error,
+}
+
+impl AnnotationLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkdownOptions {
+    survivor_limit: Option<usize>,
+    source_link_base: Option<String>,
+}
+
+/// Restrict source links to immutable GitHub blob URLs and avoid URL injection.
+fn parse_source_link_base(input: &str) -> Result<String, String> {
+    let input = input.trim_end_matches('/');
+    let Some(path) = input.strip_prefix("https://github.com/") else {
+        return Err("expected an immutable https://github.com/OWNER/REPO/blob/COMMIT URL".into());
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let safe_name = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if parts.len() != 4
+        || !safe_name(parts[0])
+        || !safe_name(parts[1])
+        || parts[2] != "blob"
+        || parts[3].len() != 40
+        || !parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("source link must end with /OWNER/REPO/blob/ followed by a full 40-character commit SHA".into());
+    }
+    Ok(input.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum DiagnosticsFormat {
+    #[default]
+    Human,
+    Json,
+}
+
+// Command arguments are parsed once; boxing individual fields would obscure the CLI model.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Discover semantic mutants without executing them.
@@ -147,24 +179,41 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
-        operator: Option<String>,
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include!("file") items inside the project root.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only list mutants in source files ending with this path.
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Only list mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only list mutants inside this function.
+        file: Vec<String>,
+        /// Only list mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -180,7 +229,96 @@ enum Commands {
         /// Print only the number of matching semantic mutants.
         #[arg(long, conflicts_with = "json")]
         count_only: bool,
+        /// Also report calls that look like a supported Soroban sink but were
+        /// skipped, with a reason (unsupported receiver, missing type
+        /// evidence, unsupported shape). Locations only, never source text.
+        #[arg(long, conflicts_with = "count_only")]
+        explain_skipped: bool,
         /// Write the selected text, count, or JSON report to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Discovery diagnostic format. `json` writes a machine-readable document to stderr.
+        #[arg(long, value_enum, default_value = "human")]
+        diagnostics: DiagnosticsFormat,
+    },
+    /// Discover mutants in Rust source read from stdin, without Cargo or file access.
+    PreviewStdin {
+        /// Virtual project-relative .rs path used to label results; it is never opened.
+        #[arg(long, value_name = "PATH", default_value = "stdin.rs", value_parser = parser::parse_virtual_filename)]
+        filename: PathBuf,
+        /// Only list mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Option<String>,
+        /// Only list mutants inside this function.
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Option<String>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Print only the number of matching semantic mutants.
+        #[arg(long, conflicts_with = "json")]
+        count_only: bool,
+    },
+    /// Print one discovered mutant as a unified diff without running any tests.
+    ///
+    /// Mutant IDs depend on the selection, so pass the same selection flags
+    /// that were given to `list`. The project is never modified.
+    Diff {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Mutant ID from `list` with the same selection flags, such as M0003.
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Only consider mutants in the specified Cargo workspace package (repeatable).
+        #[arg(short = 'p', long = "package", value_name = "SPEC")]
+        package: Vec<String>,
+        /// Only consider mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
+        /// Exclude a project-relative file or directory glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
+        exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include! items.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Limit discovery to contract entrypoints.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
+        /// Select project-relative source paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
+        /// Select a reproducible sample before sharding.
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Seed used for reproducible sampling.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Select shard INDEX/TOTAL (one-based), after discovery filters.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<Shard>,
+        /// Only consider mutants in source files ending with this path (repeatable: any of them).
+        #[arg(long, value_parser = parse_file_filter)]
+        file: Vec<String>,
+        /// Only consider mutants inside this function (repeatable: any of them).
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Vec<String>,
+        /// Restrict selection to these project-relative paths (repeatable).
+        #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
+        changed_file: Vec<PathBuf>,
+        /// Restrict selection to files changed against this Git revision.
+        #[arg(long, value_name = "REV", conflicts_with = "changed_file")]
+        diff_base: Option<String>,
+        /// With --diff-base, select only functions intersecting changed lines.
+        #[arg(long, requires = "diff_base")]
+        changed_functions: bool,
+        /// Write the diff to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -193,24 +331,41 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
-        operator: Option<String>,
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Vec<String>,
+        /// Exclude mutants for this operator (repeatable).
+        #[arg(long, value_parser = OperatorValueParser)]
+        exclude_operator: Vec<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include!("file") items inside the project root.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Only mutate methods exported by #[contractimpl] blocks, skipping helper-only code.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Skip test files and test-only modules or functions.
+        #[arg(long)]
+        production_only: bool,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
-        /// Only execute mutants in source files ending with this path.
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Only execute mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only execute mutants inside this function.
+        file: Vec<String>,
+        /// Only execute mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -239,6 +394,12 @@ enum Commands {
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
+        /// Explicit compile gate run on the clean baseline and before each
+        /// mutant's test command. Overrides the compile command inferred
+        /// from --test-command; use it for shell or wrapper test commands
+        /// whose compile step cannot be inferred.
+        #[arg(long, value_name = "COMMAND")]
+        compile_command: Option<String>,
         /// Run tests using cargo test (default) or an installed cargo-nextest.
         #[arg(long, value_enum, default_value_t = Runner::CargoTest)]
         runner: Runner,
@@ -251,10 +412,21 @@ enum Commands {
         /// Timeout in seconds for baseline and mutant test commands.
         #[arg(long, value_parser = parse_duration, allow_hyphen_values = true)]
         test_timeout: Option<u64>,
+        /// Overall wall-clock budget for mutant execution; when it elapses, no new mutants are scheduled and unfinished mutants are reported separately.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, allow_hyphen_values = true)]
+        run_budget: Option<u64>,
         /// Number of mutants to execute concurrently (1 keeps serial execution).
         /// Each worker uses its own scratch worktree and Cargo target directory.
         #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: u16,
+        /// Stop scheduling mutants after the first surviving mutant and report a partial run.
+        #[arg(long)]
+        fail_fast: bool,
+        /// Repeat each failed mutant test command up to N extra times before
+        /// recording the outcome; flaky and inconsistent retries are reported
+        /// as retry metadata on the result.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+        test_retries: Option<u16>,
         /// Record wall-clock timing for discovery, baseline, and executed mutants.
         #[arg(long)]
         timing: bool,
@@ -268,14 +440,32 @@ enum Commands {
         #[arg(long, conflicts_with = "json")]
         html: bool,
         /// Emit SARIF 2.1.0 code-scanning results for surviving mutants.
-        #[arg(long, conflicts_with_all = ["json", "markdown", "html"])]
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "csv", "junit"])]
         sarif: bool,
+        /// Emit an RFC 4180 CSV result table for offline analysis.
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "sarif", "junit"])]
+        csv: bool,
+        /// Emit a JUnit XML report for mutation testing CI dashboards.
+        #[arg(long, conflicts_with_all = ["json", "markdown", "html", "sarif", "csv"])]
+        junit: bool,
         /// Emit GitHub Actions warning annotations for surviving mutants on stderr.
         #[arg(long)]
         github_annotations: bool,
         /// Append a Markdown report to GITHUB_STEP_SUMMARY when set.
         #[arg(long)]
         github_summary: bool,
+        /// Limit survivor rows in Markdown reports and GitHub summaries.
+        #[arg(long, value_name = "COUNT")]
+        markdown_survivor_limit: Option<usize>,
+        /// Use an immutable GitHub blob URL as the base for Markdown source links.
+        #[arg(long, value_name = "URL", value_parser = parse_source_link_base)]
+        source_link_base: Option<String>,
+        /// Severity of GitHub annotations (default: warning).
+        #[arg(long, value_enum, requires = "github_annotations")]
+        annotation_level: Option<AnnotationLevel>,
+        /// Maximum GitHub annotations to emit; omitted survivors remain in reports.
+        #[arg(long, value_name = "COUNT", requires = "github_annotations")]
+        annotation_limit: Option<usize>,
         /// Fail with exit code 4 when the semantic score is below PERCENT (0–100).
         #[arg(long, value_name = "PERCENT", value_parser = parse_min_score)]
         min_score: Option<f64>,
@@ -300,6 +490,15 @@ enum Commands {
         /// Clear persistent mutation results under --target-dir before starting this run.
         #[arg(long)]
         clear_cache: bool,
+        /// Discard stored outcomes older than DURATION when loading the cache (requires --cache).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, requires = "cache")]
+        cache_max_age: Option<u64>,
+        /// Keep at most N stored outcomes, evicting the oldest first (requires --cache).
+        #[arg(long, value_name = "N", requires = "cache")]
+        cache_max_entries: Option<u64>,
+        /// Report what retention pruning would remove, then exit without running mutants.
+        #[arg(long, requires = "cache")]
+        cache_prune_dry_run: bool,
     },
     /// Remove Soro Mutants scratch and build-cache directories.
     Clean {
@@ -357,9 +556,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Print the package names discovered under PATH, one per line (used by shell completion).
+    #[command(hide = true)]
+    CompletePackages {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Generate shell completion scripts on stdout.
     Completions {
-        /// Target shell (bash, zsh, or fish).
+        /// Target shell (bash, zsh, fish, or powershell).
         #[arg(value_enum)]
         shell: CompletionShell,
     },
@@ -370,6 +576,8 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 impl From<CompletionShell> for Shell {
@@ -378,6 +586,7 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Bash => Shell::Bash,
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
+            CompletionShell::PowerShell => Shell::PowerShell,
         }
     }
 }
@@ -394,7 +603,7 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
 
     if matches!(shell, CompletionShell::Bash) {
         let script = String::from_utf8_lossy(&output);
-        return script
+        let mut script = script
             .replace(
                 r#"COMPREPLY=($(compgen -f "${cur}"))"#,
                 r#"COMPREPLY=()
@@ -403,9 +612,89 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
                     done < <(compgen -f -- "${cur}")"#,
             )
             .into_bytes();
+        script.extend_from_slice(BASH_PACKAGE_COMPLETION.as_bytes());
+        return script;
+    }
+
+    if matches!(shell, CompletionShell::Fish) {
+        output.extend_from_slice(FISH_PACKAGE_COMPLETION.as_bytes());
     }
 
     output
+}
+
+/// Bash wrapper completing `-p`/`--package` with packages discovered by
+/// `complete-packages`, which reads `cargo metadata --no-deps` (no build
+/// scripts run) or falls back to parsing manifests. Other words use the
+/// generated completion unchanged.
+const BASH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+_cargo_soro_mutants_dynamic() {
+    local cur prev root word i completion names
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    case "$prev" in
+        -p|--package)
+            root="."
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                word="${COMP_WORDS[i]}"
+                case "$word" in
+                    -*) continue ;;
+                esac
+                if [[ -d "$word" ]]; then
+                    root="$word"
+                    break
+                fi
+            done
+            names=$(cargo-soro-mutants complete-packages "$root" 2>/dev/null)
+            COMPREPLY=()
+            while IFS= read -r completion; do
+                COMPREPLY+=("$completion")
+            done < <(compgen -W "$names" -- "$cur")
+            return 0
+            ;;
+    esac
+    _cargo-soro-mutants "$@"
+}
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _cargo_soro_mutants_dynamic -o nosort -o bashdefault -o default cargo-soro-mutants
+else
+    complete -F _cargo_soro_mutants_dynamic -o bashdefault -o default cargo-soro-mutants
+fi
+"#;
+
+/// Fish completion of discovered packages for `-p`/`--package` of the current directory.
+const FISH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+complete -c cargo-soro-mutants -n "__fish_seen_subcommand_from list test" -s p -l package -x -a "(cargo-soro-mutants complete-packages . 2>/dev/null)"
+"#;
+
+/// Package names safe to hand to a shell word list: no whitespace, quotes or
+/// leading dash.
+fn completion_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Sorted, de-duplicated discovered package names for shell completion.
+///
+/// Never executes build scripts and never writes to the project. A path that
+/// does not exist or has no Cargo manifest yields no names.
+fn completion_package_names(root: &Path) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = cargo_soro_mutants::workspace::discover_packages(&root)
+        .into_iter()
+        .map(|package| package.name)
+        .filter(|name| completion_safe_package_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
@@ -418,6 +707,27 @@ fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
         .collect()
 }
 
+/// Applies `--sample` to the filtered selection, before sharding, so that the
+/// shards of one sampled run partition a single sample. Mutant IDs and report
+/// order are preserved.
+fn select_sample(
+    mutants: Vec<Mutant>,
+    spec: Option<SampleSpec>,
+) -> (Vec<Mutant>, Option<SamplingMetadata>) {
+    let Some(spec) = spec else {
+        return (mutants, None);
+    };
+    let (selected, metadata) = sampling::select(mutants, spec, |mutant, rank| {
+        rank.field(mutant.operator.as_bytes());
+        rank.field(normalized_report_path(&mutant.file).as_bytes());
+        rank.field(&(mutant.start_byte as u64).to_le_bytes());
+        rank.field(&(mutant.end_byte as u64).to_le_bytes());
+        rank.field(mutant.replacement.as_bytes());
+    });
+    diagnostics::note(&metadata.summary());
+    (selected, Some(metadata))
+}
+
 fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -426,12 +736,32 @@ fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     builder.build().context("cannot build exclude-path matcher")
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct SourceSpan {
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
+/// Builds the `--include-path` matcher; `None` means no include filter is active.
+fn inclusion_set(patterns: &[globset::Glob]) -> Result<Option<GlobSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(pattern.clone());
+    }
+    builder
+        .build()
+        .map(Some)
+        .context("cannot build include-path matcher")
+}
+
+/// Keeps only mutants whose project-relative path matches an include glob.
+/// Separators are normalized to `/`, and exclusions have already been applied
+/// during discovery, so an excluded path stays excluded.
+fn retain_included(mutants: Vec<Mutant>, include: Option<&GlobSet>) -> Vec<Mutant> {
+    let Some(include) = include else {
+        return mutants;
+    };
+    mutants
+        .into_iter()
+        .filter(|mutant| include.is_match(normalized_report_path(&mutant.file)))
+        .collect()
 }
 
 fn normalized_report_path(path: &Path) -> String {
@@ -462,31 +792,24 @@ struct Mutant {
     end_byte: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum Outcome {
-    Killed,
-    Survived,
-    Unviable,
-    Timeout,
+/// Which execution phase exceeded its timeout. The outcome stays `TIMEOUT`;
+/// the phase makes compile and test timeouts distinguishable in reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TimeoutPhase {
+    Compile,
+    Test,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct MutantTiming {
-    total_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compile_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    test_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct RunTiming {
-    discovery_ms: u64,
-    baseline_ms: u64,
-    mutant_wall_ms: u64,
-    compile_ms: u64,
-    test_ms: u64,
+/// Outcome of an opt-in `--test-retries` policy for one mutant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct RetryMetadata {
+    /// Total test-phase invocations (initial attempt plus retries).
+    attempts: u32,
+    /// A later attempt passed after an earlier attempt failed.
+    flaky: bool,
+    /// Failed attempts disagreed on their failure classification.
+    inconsistent: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -495,140 +818,182 @@ struct MutantResult {
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     timing: Option<MutantTiming>,
+    /// Set when `outcome` is `TIMEOUT`: the phase that exceeded its budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_phase: Option<TimeoutPhase>,
+    /// Structured, non-secret taxonomy for non-kill outcomes (for example
+    /// `compile_failure` or `signal`). Never carries raw command output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<String>,
+    /// Present only when `--test-retries` actually retried this mutant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<RetryMetadata>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct OutcomeCounts {
-    generated: usize,
-    killed: usize,
-    survived: usize,
-    unviable: usize,
-    timeout: usize,
-}
+impl ReportRecord for MutantResult {
+    fn operator(&self) -> &str {
+        &self.mutant.operator
+    }
 
-impl OutcomeCounts {
-    fn record(&mut self, outcome: Outcome) {
-        self.generated += 1;
-        match outcome {
-            Outcome::Killed => self.killed += 1,
-            Outcome::Survived => self.survived += 1,
-            Outcome::Unviable => self.unviable += 1,
-            Outcome::Timeout => self.timeout += 1,
-        }
+    fn file(&self) -> String {
+        normalized_report_path(&self.mutant.file)
+    }
+
+    fn function(&self) -> Option<&str> {
+        self.mutant.function.as_deref()
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
     }
 }
 
-fn summary_by_operator(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.operator.clone())
-            .or_default()
-            .record(result.outcome.clone());
-    }
-    summary
+#[derive(Clone, Debug, Serialize)]
+struct DiscoveryCounts {
+    candidates: usize,
+    filtered_out: usize,
+    directive_suppressed: usize,
+    equivalent_suppressed: usize,
+    selected: usize,
 }
 
-fn summary_by_file(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.file.to_string_lossy().replace('\\', "/"))
-            .or_default()
-            .record(result.outcome.clone());
+fn discovery_counts(
+    candidates: usize,
+    suppressed: &[SuppressedMutant],
+    selected: usize,
+) -> DiscoveryCounts {
+    let directive_suppressed = suppressed
+        .iter()
+        .filter(|entry| entry.reason == SUPPRESSED_BY_DIRECTIVE)
+        .count();
+    let equivalent_suppressed = suppressed.len() - directive_suppressed;
+    DiscoveryCounts {
+        candidates,
+        filtered_out: candidates.saturating_sub(suppressed.len() + selected),
+        directive_suppressed,
+        equivalent_suppressed,
+        selected,
     }
-    summary
 }
-
-fn summary_by_function(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        if let Some(function) = result.mutant.function.as_ref() {
-            summary
-                .entry(function.clone())
-                .or_default()
-                .record(result.outcome.clone());
-        }
-    }
-    summary
-}
-
-const JSON_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize)]
 struct ListReport<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_counts: Option<DiscoveryCounts>,
     schema_version: u32,
     mutants: &'a [Mutant],
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<SelectionMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suppression: Option<SuppressionSummary<'a>>,
+    /// Present only with `--explain-skipped` (#371).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<SkippedReport<'a>>,
 }
 
-#[derive(Serialize)]
-struct SuppressionSummary<'a> {
-    count: usize,
-    details: &'a [SuppressedMutant],
-}
-
-#[derive(Serialize)]
-struct TestReport<'a> {
-    schema_version: u32,
-    results: &'a [MutantResult],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<&'a RunMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suppression: Option<SuppressionSummary<'a>>,
-    by_operator: BTreeMap<String, OutcomeCounts>,
-    by_file: BTreeMap<String, OutcomeCounts>,
-    by_function: BTreeMap<String, OutcomeCounts>,
-}
+type TestReport<'a> = report::JsonTestReport<'a, MutantResult, RunMetadata, SuppressedMutant>;
+type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 
 #[derive(Clone, Debug, Serialize)]
 struct SelectionMetadata {
     operator_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    operator_filters: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_operators: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    production_only: bool,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
+}
+
+/// Single-selector reports keep their original shape: the `*_filters` arrays
+/// are only emitted when a selector was repeated.
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn fewer_than_two(values: &[String]) -> bool {
+    values.len() < 2
+}
+
+/// The legacy single-valued `*_filter` field: the selector when exactly one
+/// was given, otherwise `null` (see the `*_filters` array for repeats).
+fn single_selector(values: &[String]) -> Option<String> {
+    match values {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
 }
 
 impl SelectionMetadata {
     fn capture(
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
+        sampling: Option<SamplingMetadata>,
     ) -> Option<Self> {
         if operator_filter.is_none()
-            && file_filter.is_none()
-            && function_filter.is_none()
+            && file_filters.is_empty()
+            && function_filters.is_empty()
             && shard.is_none()
+            && sampling.is_none()
         {
             return None;
         }
         Some(Self {
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            operator_filters: Vec::new(),
+            excluded_operators: Vec::new(),
+            production_only: false,
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling,
         })
     }
 }
 
 #[derive(Debug, Serialize)]
 struct RunMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_counts: Option<DiscoveryCounts>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    operator_filters: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_operators: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    production_only: bool,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     compile_timeout_seconds: u64,
     test_timeout_seconds: u64,
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scratch_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,23 +1003,32 @@ struct RunMetadata {
 impl RunMetadata {
     fn capture(
         test_command: &str,
+        compile_command: Option<&str>,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
     ) -> Self {
         Self {
+            discovery_counts: None,
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
+            compile_command: compile_command.map(redact_environment_secrets),
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            operator_filters: Vec::new(),
+            excluded_operators: Vec::new(),
+            production_only: false,
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling: None,
             scratch_dir: None,
             timing: None,
         }
@@ -676,113 +1050,16 @@ struct CacheIdentity {
     workspace_root: PathBuf,
     source_hash: String,
     test_command: String,
+    /// Explicit `--compile-command`, if any. It decides UNVIABLE versus
+    /// KILLED, so a resumed run must not mix outcomes across gates.
+    /// `default` keeps progress/cache files written before #320 readable;
+    /// they only match a current run that also has no explicit gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_command: Option<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     packages: Vec<String>,
     operator: Option<String>,
-}
-
-const RESULT_CACHE_VERSION: u32 = 1;
-
-/// Every input that may change a mutation outcome is part of this identity.
-/// `docs/result-cache.md` documents each field and the reason it is included.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct ResultCacheIdentity {
-    workspace_root: String,
-    source_hash: String,
-    workspace_source_hash: String,
-    lockfile_hash: String,
-    toolchain_file_hash: String,
-    test_command: String,
-    rustc_version: Option<String>,
-    cargo_version: Option<String>,
-    packages: Vec<String>,
-    operator: Option<String>,
-    file: Option<String>,
-    function: Option<String>,
-    test_dir: Option<String>,
-    exclude_globs: Vec<String>,
-    shard: Option<String>,
-    changed_file: Vec<String>,
-    diff_base: Option<String>,
-    changed_functions: bool,
-    jobs: usize,
-    #[serde(default)]
-    scratch_dir: Option<String>,
-    execution_env_hash: String,
-    compile_timeout_seconds: u64,
-    test_timeout_seconds: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct PersistentResultCache {
-    version: u32,
-    identity: ResultCacheIdentity,
-    /// Digest of `entries`; any out-of-band edit invalidates the whole cache.
-    entries_hash: String,
-    entries: Vec<CompletedMutant>,
-}
-
-impl PersistentResultCache {
-    fn empty(identity: ResultCacheIdentity) -> Self {
-        Self {
-            version: RESULT_CACHE_VERSION,
-            identity,
-            entries_hash: Self::hash_entries(&[]),
-            entries: Vec::new(),
-        }
-    }
-
-    fn hash_entries(entries: &[CompletedMutant]) -> String {
-        let Ok(json) = serde_json::to_string(entries) else {
-            return "unserializable".to_owned();
-        };
-        let mut hasher = DeterministicHasher::new();
-        hasher.write_str(&json);
-        hasher.hex()
-    }
-
-    fn refresh_hash(&mut self) {
-        self.entries_hash = Self::hash_entries(&self.entries);
-    }
-
-    fn find(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.entries.iter().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        })
-    }
-
-    fn record(&mut self, mutant: &Mutant, outcome: Outcome) {
-        // Timeouts depend on host load and are never reused as cached evidence.
-        if matches!(outcome, Outcome::Timeout) {
-            return;
-        }
-        if let Some(existing) = self.entries.iter_mut().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        }) {
-            existing.outcome = outcome;
-            existing.id = mutant.id.clone();
-        } else {
-            self.entries.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
-        }
-        self.refresh_hash();
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -790,17 +1067,6 @@ struct RunProgress {
     version: u32,
     run_identity: CacheIdentity,
     completed: Vec<CompletedMutant>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct CompletedMutant {
-    id: String,
-    operator: String,
-    file: PathBuf,
-    line: usize,
-    original: String,
-    replacement: String,
-    outcome: Outcome,
 }
 
 impl RunProgress {
@@ -813,34 +1079,18 @@ impl RunProgress {
     }
 
     fn find_completed(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.completed.iter().find(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        })
+        self.completed.iter().find(|entry| entry.matches(mutant))
     }
 
     fn record_completed(&mut self, mutant: &Mutant, outcome: Outcome) {
-        if let Some(pos) = self.completed.iter().position(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        }) {
-            self.completed[pos].outcome = outcome;
+        if let Some(entry) = self
+            .completed
+            .iter_mut()
+            .find(|entry| entry.matches(mutant))
+        {
+            entry.outcome = outcome;
         } else {
-            self.completed.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
+            self.completed.push(CompletedMutant::new(mutant, outcome));
         }
     }
 }
@@ -888,6 +1138,20 @@ fn load_and_validate_progress(path: &Path, expected: &CacheIdentity) -> Result<R
             expected.test_command
         );
     }
+    if prev.compile_command != expected.compile_command {
+        bail!(
+            "cannot resume: compile command changed from '{}' to '{}'",
+            prev.compile_command
+                .as_deref()
+                .map(redact_environment_secrets)
+                .unwrap_or_else(|| "<inferred>".to_owned()),
+            expected
+                .compile_command
+                .as_deref()
+                .map(redact_environment_secrets)
+                .unwrap_or_else(|| "<inferred>".to_owned())
+        );
+    }
     if prev.rustc_version != expected.rustc_version || prev.cargo_version != expected.cargo_version
     {
         bail!("cannot resume: toolchain changed since the previous run");
@@ -913,6 +1177,94 @@ fn save_progress_atomic(path: &Path, progress: &RunProgress) -> Result<()> {
     Ok(())
 }
 
+/// `<progress-file>.lock`, the sibling lock file guarding `progress_path`.
+fn lock_path_for(progress_path: &Path) -> PathBuf {
+    let mut name = progress_path
+        .file_name()
+        .map_or_else(|| OsString::from("progress.json"), OsString::from);
+    name.push(".lock");
+    progress_path.with_file_name(name)
+}
+
+/// Exclusive ownership of a progress file for the lifetime of one run.
+///
+/// Two runs sharing a progress path must never silently overwrite each other's
+/// checkpoint. On Unix the lock is an advisory `flock` held on an open
+/// descriptor, so the kernel releases it even when the process crashes and a
+/// stale lock can never block a later run. On Windows the lock file's existence
+/// is the lock; it is removed when the run finishes.
+#[cfg(unix)]
+struct ProgressLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        use rustix::fs::{flock, FlockOperation};
+
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("cannot open progress lock at {}", lock_path.display()))?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => bail!(
+                "another run is already using progress file at {}",
+                progress_path.display()
+            ),
+            Err(error) => Err(error)
+                .with_context(|| format!("cannot lock progress file at {}", lock_path.display())),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ProgressLock {
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                drop(file);
+                Ok(Self { path: lock_path })
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+                "another run is already using progress file at {} (lock file: {}; delete it when no run is active)",
+                progress_path.display(),
+                lock_path.display()
+            ),
+            Err(error) => Err(error).with_context(|| {
+                format!("cannot create progress lock at {}", lock_path.display())
+            }),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProgressLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Default)]
 struct DeterministicHasher(u64);
 
@@ -936,6 +1288,72 @@ impl DeterministicHasher {
     fn hex(&self) -> String {
         format!("{:016x}", self.0)
     }
+}
+
+/// Build scripts can read inputs outside the source tree. Until those inputs
+/// are tracked, persistent result reuse is unsafe.
+/// Conservatively reject persistent reuse if Cargo cannot prove that no
+/// workspace package has a path dependency. Metadata is read offline.
+fn workspace_may_have_path_dependencies(root: &Path) -> bool {
+    let output = match Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(root)
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return true,
+    };
+    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return true;
+    };
+    let Some(packages) = metadata.get("packages").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    packages.iter().any(
+        |package| match package.get("dependencies").and_then(|v| v.as_array()) {
+            Some(dependencies) => dependencies.iter().any(|dependency| {
+                !dependency
+                    .get("path")
+                    .unwrap_or(&serde_json::Value::Null)
+                    .is_null()
+            }),
+            None => true,
+        },
+    )
+}
+
+fn workspace_has_build_scripts(root: &Path) -> bool {
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| !ignored_entry(e, root))
+    {
+        let Ok(entry) = entry else { return true };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == "build.rs") {
+            return true;
+        }
+        if path.file_name().is_some_and(|n| n == "Cargo.toml") {
+            let Ok(content) = fs::read_to_string(path) else {
+                return true;
+            };
+            if content.lines().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "build")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn compute_source_hash(root: &Path, package_dirs: Option<&[PathBuf]>) -> Result<String> {
@@ -1014,55 +1432,161 @@ fn toolchain_file_hash(root: &Path) -> String {
     hash_optional_file(root, &["rust-toolchain.toml", "rust-toolchain"])
 }
 
-fn result_cache_path(cache_base: &Path) -> PathBuf {
-    cache_base.join("result-cache.json")
+/// Hash Cargo configuration files discovered in the project ancestors and CARGO_HOME.
+fn cargo_config_hash(root: &Path) -> String {
+    let mut hasher = DeterministicHasher::new();
+    let mut dirs: Vec<PathBuf> = root.ancestors().map(|p| p.join(".cargo")).collect();
+    if let Some(home) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(home));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".cargo"));
+    }
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            let path = dir.join(name);
+            hasher.write_str(&path.to_string_lossy());
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    hasher.write_str("present");
+                    hasher.write(&bytes);
+                }
+                Err(error) => {
+                    hasher.write_str("unreadable-or-absent");
+                    hasher.write_str(&format!("{:?}", error.kind()));
+                }
+            }
+        }
+    }
+    hasher.hex()
 }
 
-fn load_result_cache(path: &Path, expected: &ResultCacheIdentity) -> Result<PersistentResultCache> {
-    if !path.exists() {
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("cannot read result cache at {}", path.display()))?;
-    let cache: PersistentResultCache = match serde_json::from_str(&content) {
-        Ok(cache) => cache,
-        Err(_) => {
-            diagnostics::warning(&format!(
-                "result cache miss: ignoring malformed cache at {}",
-                path.display()
-            ));
-            return Ok(PersistentResultCache::empty(expected.clone()));
-        }
-    };
-    if cache.version != RESULT_CACHE_VERSION {
-        diagnostics::warning(&format!(
-            "result cache miss: unsupported cache version {} at {}",
-            cache.version,
-            path.display()
-        ));
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.identity != *expected {
-        diagnostics::warning("result cache miss: cache identity does not match the current run");
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.entries_hash != PersistentResultCache::hash_entries(&cache.entries) {
-        diagnostics::warning("result cache miss: stored outcomes failed their integrity check");
-        return Ok(PersistentResultCache::empty(expected.clone()));
+/// Opens the persistent cache, explaining on stderr why stored results are unusable.
+fn open_result_cache(path: &Path, identity: ResultCacheIdentity) -> Result<ResultCache> {
+    let (cache, rejected) = ResultCache::open(path, identity)?;
+    if let Some(reason) = rejected {
+        diagnostics::warning(&format!("result cache miss: {reason}"));
     }
     Ok(cache)
 }
 
-fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// Opt-in retention bounds for the persistent result cache.
+#[derive(Clone, Copy, Debug, Default)]
+struct CacheRetention {
+    max_age_seconds: Option<u64>,
+    max_entries: Option<u64>,
+}
+
+impl CacheRetention {
+    fn is_active(self) -> bool {
+        self.max_age_seconds.is_some() || self.max_entries.is_some()
     }
-    cache.refresh_hash();
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let json = serde_json::to_string_pretty(&*cache)?;
-    fs::write(&tmp_path, json)?;
-    fs::rename(&tmp_path, path)?;
+}
+
+/// What retention would remove from a cache, computed without modifying it.
+struct CachePrunePlan {
+    /// The cache file is older than `max_age_seconds`, so every entry goes.
+    expired: bool,
+    /// Entries beyond `max_entries`, counted from the oldest first.
+    evict: usize,
+    total: usize,
+}
+
+/// Whole-file age in seconds, or `None` when the timestamp is unavailable.
+fn cache_file_age_seconds(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(elapsed.as_secs())
+}
+
+/// Deterministic eviction: expiry drops every entry; size keeps the newest
+/// `max_entries` and evicts the remainder from the oldest first. The stored
+/// identity is never part of the plan, so pruning cannot invalidate it.
+fn plan_cache_prune(
+    cache: &ResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> CachePrunePlan {
+    let total = cache.entries.len();
+    let expired = retention
+        .max_age_seconds
+        .is_some_and(|max_age| cache_file_age_seconds(cache_path).is_some_and(|age| age > max_age));
+    let evict = if expired {
+        0
+    } else {
+        retention.max_entries.map_or(0, |max| {
+            total.saturating_sub(usize::try_from(max).unwrap_or(usize::MAX))
+        })
+    };
+    CachePrunePlan {
+        expired,
+        evict,
+        total,
+    }
+}
+
+/// Apply a prune plan in memory; the end-of-run save persists it. Only
+/// `entries` change: identity files and Cargo caches are never touched.
+fn apply_cache_prune(cache: &mut ResultCache, plan: &CachePrunePlan) {
+    if plan.expired {
+        cache.entries.clear();
+    } else if plan.evict > 0 {
+        cache.entries.drain(..plan.evict);
+    } else {
+        return;
+    }
+}
+
+/// Dry-run output for retention pruning, modeled on `clean --dry-run`.
+fn report_cache_prune(
+    report: &mut dyn Write,
+    cache: &ResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> Result<()> {
+    if !cache_path.exists() {
+        writeln!(report, "No result cache found at {}.", cache_path.display())?;
+        return Ok(());
+    }
+    if cache.entries.is_empty() {
+        writeln!(
+            report,
+            "No stored outcomes found at {}.",
+            cache_path.display()
+        )?;
+        return Ok(());
+    }
+    let plan = plan_cache_prune(cache, cache_path, retention);
+    if plan.expired {
+        writeln!(
+            report,
+            "Would discard {} stored outcome(s) from {} (older than {}s)",
+            plan.total,
+            cache_path.display(),
+            retention.max_age_seconds.unwrap_or_default()
+        )?;
+    } else if plan.evict > 0 {
+        writeln!(
+            report,
+            "Would prune {} stored outcome(s) from {}, keeping the newest {}",
+            plan.evict,
+            cache_path.display(),
+            plan.total - plan.evict
+        )?;
+    } else {
+        writeln!(
+            report,
+            "Result cache is within the retention limits; nothing to prune"
+        )?;
+    }
     Ok(())
+}
+
+/// Infrastructure outcomes carry phase/reason details that the current
+/// cache format does not persist. Re-execute them instead of losing evidence.
+fn is_cacheable(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Killed | Outcome::Survived)
 }
 
 /// Environment variables that can change how a test command behaves even when
@@ -1166,190 +1690,27 @@ fn validate_and_isolate_cache(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct WorkspacePackage {
-    name: String,
-    package_dir: PathBuf,
-}
-
-fn discover_workspace_packages(root: &Path) -> Result<Vec<WorkspacePackage>> {
-    let manifest_path = root.join("Cargo.toml");
-    if !manifest_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let output = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest_path)
-        .current_dir(root)
-        .output();
-
-    if let Ok(output) = output {
-        if output.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                if let Some(packages) = val.get("packages").and_then(|p| p.as_array()) {
-                    let mut result = Vec::new();
-                    for pkg in packages {
-                        if let (Some(name), Some(manifest)) = (
-                            pkg.get("name").and_then(|n| n.as_str()),
-                            pkg.get("manifest_path").and_then(|m| m.as_str()),
-                        ) {
-                            let manifest_buf = PathBuf::from(manifest);
-                            let pkg_dir = manifest_buf.parent().unwrap_or(root).to_path_buf();
-                            result.push(WorkspacePackage {
-                                name: name.to_string(),
-                                package_dir: pkg_dir,
-                            });
-                        }
-                    }
-                    if !result.is_empty() {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: parse manifest directly
-    let mut packages = Vec::new();
-    let content = fs::read_to_string(&manifest_path).unwrap_or_default();
-    if let Some(name) = parse_package_name_from_toml(&content) {
-        packages.push(WorkspacePackage {
-            name,
-            package_dir: root.to_path_buf(),
-        });
-    }
-
-    // Also look for workspace members if [workspace]
-    if let Some(members) = parse_workspace_members_from_toml(&content) {
-        for member in members {
-            let member_dir = root.join(&member);
-            let member_manifest = member_dir.join("Cargo.toml");
-            if member_manifest.exists() {
-                if let Ok(member_content) = fs::read_to_string(&member_manifest) {
-                    if let Some(name) = parse_package_name_from_toml(&member_content) {
-                        packages.push(WorkspacePackage {
-                            name,
-                            package_dir: member_dir,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(packages)
-}
-
-fn parse_package_name_from_toml(content: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package && trimmed.starts_with("name") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                return Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
-            }
-        }
-    }
-    None
-}
-
-fn parse_workspace_members_from_toml(content: &str) -> Option<Vec<String>> {
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_workspace = trimmed == "[workspace]";
-            in_members = false;
-            continue;
-        }
-        if in_workspace && trimmed.starts_with("members") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                let val = val.trim();
-                if val.starts_with('[') {
-                    in_members = true;
-                }
-            }
-        }
-        if in_members {
-            for part in trimmed.split(',') {
-                let clean = part
-                    .trim()
-                    .trim_matches('[')
-                    .trim_matches(']')
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if !clean.is_empty() {
-                    members.push(clean.to_string());
-                }
-            }
-            if trimmed.ends_with(']') {
-                in_members = false;
-            }
-        }
-    }
-
-    if members.is_empty() {
-        None
-    } else {
-        Some(members)
-    }
-}
-
-fn resolve_package_filter(root: &Path, selected: &[String]) -> Result<Option<Vec<PathBuf>>> {
-    if selected.is_empty() {
-        return Ok(None);
-    }
-
-    let all_packages = discover_workspace_packages(root)?;
-    let mut selected_dirs = Vec::new();
-    for name in selected {
-        if let Some(pkg) = all_packages.iter().find(|p| &p.name == name) {
-            let canonical = pkg
-                .package_dir
-                .canonicalize()
-                .unwrap_or_else(|_| pkg.package_dir.clone());
-            selected_dirs.push(canonical);
-        } else {
-            bail!("package `{}` not found in workspace", name);
-        }
-    }
-
-    Ok(Some(selected_dirs))
-}
-
 fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListReport<'_> {
     ListReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        discovery_counts: None,
+        schema_version: REPORT_SCHEMA_VERSION,
         mutants,
         metadata,
         suppression: None,
+        skipped: None,
     }
 }
 
 fn test_report(results: &[MutantResult]) -> TestReport<'_> {
     TestReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        schema_version: REPORT_SCHEMA_VERSION,
         results,
         metadata: None,
         suppression: None,
-        by_operator: summary_by_operator(results),
-        by_file: summary_by_file(results),
-        by_function: summary_by_function(results),
+        partial: None,
+        by_operator: Some(summary_by_operator(results)),
+        by_file: Some(summary_by_file(results)),
+        by_function: Some(summary_by_function(results)),
     }
 }
 
@@ -1376,6 +1737,8 @@ enum ProcessFailureKind {
     Test,
     CommandNotFound,
     Spawn,
+    /// The process itself died from a signal instead of exiting with a code.
+    Signal,
 }
 
 impl ProcessFailureKind {
@@ -1385,7 +1748,13 @@ impl ProcessFailureKind {
             Self::Test => "test_failure",
             Self::CommandNotFound => "command_not_found",
             Self::Spawn => "spawn_failure",
+            Self::Signal => "signal",
         }
+    }
+
+    /// Launch and signal failures are infrastructure problems, not test verdicts.
+    fn is_infrastructure(self) -> bool {
+        matches!(self, Self::CommandNotFound | Self::Spawn | Self::Signal)
     }
 }
 
@@ -1402,6 +1771,9 @@ struct ProcessExecution {
 struct MutantExecution {
     outcome: Outcome,
     timing: Option<MutantTiming>,
+    timeout_phase: Option<TimeoutPhase>,
+    failure_reason: Option<String>,
+    retry: Option<RetryMetadata>,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -1462,6 +1834,31 @@ struct LexicalScope {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+}
+
+/// Splits an `if`/`while` condition into its top-level `&&` operands, left to
+/// right, when at least one operand is a `let` (a let chain). Returns `None`
+/// for a plain `if let`/`while let` and for conditions without `let`, which
+/// keep their existing handling.
+fn let_chain_operands(cond: &Expr) -> Option<Vec<&Expr>> {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                flatten(&binary.left, out);
+                flatten(&binary.right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+    if !matches!(cond, Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_))) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    flatten(cond, &mut operands);
+    operands
+        .iter()
+        .any(|operand| matches!(operand, Expr::Let(_)))
+        .then_some(operands)
 }
 
 fn pattern_names(pat: &Pat) -> Vec<String> {
@@ -1533,6 +1930,56 @@ fn soroban_aliases(items: &[Item]) -> std::collections::HashMap<String, SorobanA
             walk(&import.tree, &mut Vec::new(), &mut out);
         }
     }
+    // Resolve only finite, nongeneric type-alias chains rooted in an explicit
+    // SDK path. Unknown names and cycles remain unrecognized.
+    let mut resolved = std::collections::HashMap::new();
+    for _ in 0..items.len() {
+        let mut changed = false;
+        for item in items {
+            let Item::Type(alias) = item else { continue };
+            if !alias.generics.params.is_empty() || alias.generics.where_clause.is_some() {
+                continue;
+            }
+            let Type::Path(path) = alias.ty.as_ref() else {
+                continue;
+            };
+            if path.qself.is_some()
+                || path.path.leading_colon.is_some()
+                || path.path.segments.iter().any(|s| !s.arguments.is_none())
+            {
+                continue;
+            }
+            let parts: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let kind = match parts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["soroban_sdk", "Address"] => Some(SorobanAlias::Address),
+                ["soroban_sdk", "Env"] => Some(SorobanAlias::Env),
+                ["soroban_sdk", "token", "Client"] => Some(SorobanAlias::TokenClient),
+                [name] => resolved.get(*name).copied(),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let name = alias.ident.to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = resolved.entry(name) {
+                    entry.insert(kind);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out.extend(resolved);
     out
 }
 
@@ -1584,6 +2031,43 @@ fn normalize_soroban_type(
         }
         _ => {}
     }
+}
+
+fn local_type_names(
+    items: &[Item],
+    aliases: &std::collections::HashMap<String, SorobanAlias>,
+) -> std::collections::HashSet<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(v) => Some(v.ident.to_string()),
+            Item::Enum(v) => Some(v.ident.to_string()),
+            Item::Union(v) => Some(v.ident.to_string()),
+            Item::Type(v) if !aliases.contains_key(&v.ident.to_string()) => {
+                Some(v.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn mask_shadowed_types(ty: &mut Type, names: &std::collections::HashSet<String>) {
+    use syn::visit_mut::{self, VisitMut};
+    struct Mask<'a>(&'a std::collections::HashSet<String>);
+    impl VisitMut for Mask<'_> {
+        fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
+            if path.qself.is_none()
+                && path.path.leading_colon.is_none()
+                && path.path.segments.len() == 1
+                && self.0.contains(&path.path.segments[0].ident.to_string())
+            {
+                path.path.segments[0].ident =
+                    syn::Ident::new("__soro_shadowed_type", path.path.segments[0].ident.span());
+            }
+            visit_mut::visit_type_path_mut(self, path);
+        }
+    }
+    Mask(names).visit_type_mut(ty);
 }
 
 fn normalized_soroban_signature(
@@ -1662,6 +2146,7 @@ struct SemanticVisitor<'a> {
     source: &'a str,
     file: PathBuf,
     sdk_aliases: std::collections::HashMap<String, SorobanAlias>,
+    local_type_names: std::collections::HashSet<String>,
     current_function: Option<String>,
     lifecycle: Option<LifecycleKind>,
     address_params: Vec<String>,
@@ -1680,7 +2165,17 @@ struct SemanticVisitor<'a> {
     impl_type: Option<String>,
     impl_method_collisions: std::collections::HashSet<String>,
     local_bindings: std::collections::HashSet<String>,
+    /// Restrict discovery to `#[contractimpl]` entrypoints (`--entrypoints-only`).
+    entrypoints_only: bool,
+    in_entrypoint: bool,
+    in_contract_impl: bool,
+    impl_is_trait: bool,
+    /// Client types generated by `#[contractclient]` traits in this file.
+    generated_clients: std::collections::HashSet<String>,
     mutants: Vec<Mutant>,
+    /// Calls that look like a supported Soroban sink but produced no mutant
+    /// (#371). Always collected; only reported with `list --explain-skipped`.
+    skipped: Vec<SkippedCandidate>,
 }
 
 impl<'a> SemanticVisitor<'a> {
@@ -1689,6 +2184,7 @@ impl<'a> SemanticVisitor<'a> {
             source,
             file,
             sdk_aliases: std::collections::HashMap::new(),
+            local_type_names: std::collections::HashSet::new(),
             current_function: None,
             lifecycle: None,
             address_params: Vec::new(),
@@ -1707,8 +2203,63 @@ impl<'a> SemanticVisitor<'a> {
             impl_type: None,
             impl_method_collisions: std::collections::HashSet::new(),
             local_bindings: std::collections::HashSet::new(),
+            entrypoints_only: false,
+            in_entrypoint: false,
+            in_contract_impl: false,
+            impl_is_trait: false,
+            generated_clients: std::collections::HashSet::new(),
             mutants: Vec::new(),
+            skipped: Vec::new(),
         }
+    }
+
+    /// #371: records why a call whose method name matches a supported
+    /// Soroban sink produced no mutant. Only the location, enclosing function
+    /// and method name are kept, never source text. A call is treated as
+    /// recognized when any mutant (including ones pushed earlier, such as
+    /// AUTH-005 or typed EVENT-002) lies inside its span.
+    fn record_skipped_candidate(&mut self, node: &ExprMethodCall, method: &str) {
+        let Some(expected_args) = supported_sink_arities(method) else {
+            return;
+        };
+        let Some((start, end, span)) = span_to_offsets(self.source, node.span()) else {
+            return;
+        };
+        if self
+            .mutants
+            .iter()
+            .any(|mutant| mutant.start_byte >= start && mutant.end_byte <= end)
+        {
+            return;
+        }
+        let reason = if !expected_args.contains(&node.args.len()) {
+            SkipReason::UnsupportedShape
+        } else if matches!(node.receiver.as_ref(), Expr::Struct(_)) {
+            // A struct literal `.publish(..)` without `#[contractevent]`.
+            SkipReason::MissingTypeEvidence
+        } else if receiver_ident(&node.receiver).is_some() {
+            SkipReason::MissingTypeEvidence
+        } else {
+            SkipReason::UnsupportedReceiver
+        };
+        self.skipped.push(SkippedCandidate {
+            file: self.file.clone(),
+            function: self.current_function.clone(),
+            line: span.line,
+            column: span.column,
+            method: method.to_owned(),
+            reason,
+        });
+    }
+
+    fn with_entrypoints_only(mut self, enabled: bool) -> Self {
+        self.entrypoints_only = enabled;
+        self
+    }
+
+    /// True while `--entrypoints-only` is active outside a contract entrypoint.
+    fn outside_selected_entrypoint(&self) -> bool {
+        self.entrypoints_only && !self.in_entrypoint
     }
 
     fn snapshot_scope(&self) -> LexicalScope {
@@ -1746,14 +2297,47 @@ impl<'a> SemanticVisitor<'a> {
         self.env_params.retain(|value| value != name);
     }
 
+    /// Visits the operands of a `let` chain left to right. A `let` operand's
+    /// scrutinee is visited before its pattern binds, so `let Some(x) = x`
+    /// still reads the outer `x`; its bindings then shadow earlier names and,
+    /// for a simple `Some(binding)` over an `Option<Address>` parameter,
+    /// become Address candidates for the remaining operands and the body.
+    /// Boolean operands (guards) are visited in the scope built so far.
+    fn visit_let_chain_operands(&mut self, operands: &[&Expr]) {
+        for operand in operands {
+            let Expr::Let(let_expr) = operand else {
+                visit::visit_expr(self, operand);
+                continue;
+            };
+            visit::visit_expr(self, &let_expr.expr);
+            let option_address = receiver_ident(&let_expr.expr)
+                .is_some_and(|name| contains_ident(&self.address_option_params, &name));
+            for name in pattern_names(&let_expr.pat) {
+                self.shadow_name(&name);
+            }
+            if option_address {
+                if let Some(binding) = option_address_binding(&let_expr.pat) {
+                    self.address_params.push(binding);
+                }
+            }
+            visit::visit_pat(self, &let_expr.pat);
+        }
+    }
+
     fn normalized_type(&self, ty: &Type) -> Type {
         let mut normalized = ty.clone();
         normalize_soroban_type(&mut normalized, &self.sdk_aliases);
+        mask_shadowed_types(&mut normalized, &self.local_type_names);
         normalized
     }
 
     fn enter_signature(&mut self, sig: &Signature, body: &syn::Block) -> FunctionState {
-        let normalized = normalized_soroban_signature(sig, &self.sdk_aliases);
+        let mut normalized = normalized_soroban_signature(sig, &self.sdk_aliases);
+        for arg in &mut normalized.inputs {
+            if let FnArg::Typed(typed) = arg {
+                mask_shadowed_types(&mut typed.ty, &self.local_type_names);
+            }
+        }
         let mut bindings = BindingNames::default();
         bindings.visit_block(body);
         FunctionState {
@@ -1934,6 +2518,9 @@ impl<'a> SemanticVisitor<'a> {
         replacement: String,
         description: String,
     ) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
         let Some((start, end, source_span)) = span_to_offsets(self.source, span) else {
             return;
         };
@@ -1962,6 +2549,9 @@ impl<'a> SemanticVisitor<'a> {
     /// `Address` parameters of the enclosing function. The edit covers the span
     /// from the first role argument to the second, preserving the separator text.
     fn push_allowance_role_swap(&mut self, node: &ExprMethodCall, role_a: &str, role_b: &str) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
         let mut args = node.args.iter();
         let (Some(first), Some(second)) = (args.next(), args.next()) else {
             return;
@@ -2167,6 +2757,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         self.sdk_aliases = soroban_aliases(&node.items);
         self.impl_method_collisions = impl_method_collisions(node);
+        self.generated_clients = generated_client_names(&node.items);
         self.typed_event_structs = node
             .items
             .iter()
@@ -2227,13 +2818,16 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.module_depth += 1;
         let previous_aliases = self.sdk_aliases.clone();
+        let previous_local_types = self.local_type_names.clone();
         if let Some((_, items)) = &node.content {
             self.module_path.push(node.ident.to_string());
             // An inline module has its own direct import scope.
             self.sdk_aliases = soroban_aliases(items);
+            self.local_type_names = local_type_names(items, &self.sdk_aliases);
         }
         visit::visit_item_mod(self, node);
         self.sdk_aliases = previous_aliases;
+        self.local_type_names = previous_local_types;
         if node.content.is_some() {
             self.module_path.pop();
         }
@@ -2360,23 +2954,63 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        // A free function is never a contract entrypoint.
+        let previous_entrypoint = std::mem::replace(&mut self.in_entrypoint, false);
         let previous = self.enter_signature(&node.sig, &node.block);
         self.push_stored_authority_mutants(&node.block);
         visit::visit_item_fn(self, node);
         self.leave_signature(previous);
+        self.in_entrypoint = previous_entrypoint;
+    }
+
+    /// `#[contractclient]` traits are SDK-generated client declarations, not
+    /// user contract logic.
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if node
+            .attrs
+            .iter()
+            .any(|attribute| is_sdk_attribute(attribute, "contractclient"))
+        {
+            return;
+        }
+        visit::visit_item_trait(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // Impls of a type generated by `#[contractclient]` are not user logic.
+        if let Type::Path(type_path) = node.self_ty.as_ref() {
+            if type_path.path.segments.last().is_some_and(|segment| {
+                self.generated_clients
+                    .contains(&ident_unraw(&segment.ident))
+            }) {
+                return;
+            }
+        }
         let previous = self.impl_type.replace(type_display_name(&node.self_ty));
+        let previous_contract_impl = std::mem::replace(
+            &mut self.in_contract_impl,
+            node.attrs
+                .iter()
+                .any(|attribute| is_sdk_attribute(attribute, "contractimpl")),
+        );
+        let previous_is_trait = std::mem::replace(&mut self.impl_is_trait, node.trait_.is_some());
         visit::visit_item_impl(self, node);
+        self.impl_is_trait = previous_is_trait;
+        self.in_contract_impl = previous_contract_impl;
         self.impl_type = previous;
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        // Inside `#[contractimpl]`, `pub` methods (and every method of a trait
+        // impl) are exported entrypoints; private methods are helpers.
+        let is_entrypoint = self.in_contract_impl
+            && (self.impl_is_trait || matches!(node.vis, syn::Visibility::Public(_)));
+        let previous_entrypoint = std::mem::replace(&mut self.in_entrypoint, is_entrypoint);
         let previous = self.enter_signature(&node.sig, &node.block);
         self.push_stored_authority_mutants(&node.block);
         visit::visit_impl_item_fn(self, node);
         self.leave_signature(previous);
+        self.in_entrypoint = previous_entrypoint;
     }
 
     fn visit_local(&mut self, node: &'ast Local) {
@@ -2416,6 +3050,10 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 let ty = self.normalized_type(&typed.ty);
                 if type_is_address(&ty) {
                     self.address_params.push(name);
+                } else if type_is_option_of_address(&ty) {
+                    // Explicit `Option<Address>` evidence lets a later
+                    // `match`/`if let` bind its `Some(..)` payload as an Address.
+                    self.address_option_params.push(name);
                 } else if type_is_env(&ty) {
                     self.env_params.push(name);
                 } else if type_is_token_client(&ty) {
@@ -2469,6 +3107,13 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.body);
+            self.restore_scope(previous);
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let yields_address = receiver_ident(&let_expr.expr)
@@ -2549,6 +3194,19 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            // #360: each `&&` operand sees only the bindings introduced by the
+            // `let` operands before it. The then-branch sees all of them; the
+            // else-branch runs in the scope from before the `if`.
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.then_branch);
+            self.restore_scope(previous);
+            if let Some((_, else_expr)) = &node.else_branch {
+                visit::visit_expr(self, else_expr);
+            }
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let option_address = receiver_ident(&let_expr.expr)
@@ -2888,6 +3546,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        self.record_skipped_candidate(node, &method_name);
         visit::visit_expr_method_call(self, node);
     }
 }
@@ -2963,20 +3622,7 @@ fn parse_duration(value: &str) -> std::result::Result<u64, String> {
 
 fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()> {
     if let Some(minimum) = minimum {
-        let killed = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Killed))
-            .count();
-        let survived = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Survived))
-            .count();
-        let viable = killed + survived;
-        let actual = if viable == 0 {
-            0.0
-        } else {
-            killed as f64 * 100.0 / viable as f64
-        };
+        let actual = OutcomeCounts::tally(results).score();
         if actual < minimum {
             return Err(ScoreThresholdFailure { actual, minimum }.into());
         }
@@ -2987,11 +3633,16 @@ fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()
 /// The active selection options, rendered for empty-selection diagnostics.
 struct SelectionFilters<'a> {
     package: &'a [String],
-    operator: Option<&'a str>,
+    operators: &'a [String],
+    excluded_operators: &'a [String],
+    production_only: bool,
     exclude_globs: Vec<String>,
+    entrypoints_only: bool,
+    include_globs: Vec<String>,
     shard: Option<Shard>,
-    file: Option<&'a str>,
-    function: Option<&'a str>,
+    sample: Option<SampleSpec>,
+    file: &'a [String],
+    function: &'a [String],
     changed_file: &'a [PathBuf],
     diff_base: Option<&'a str>,
     changed_functions: bool,
@@ -3001,19 +3652,37 @@ impl SelectionFilters<'_> {
     fn discovery_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
         filters.extend(self.package.iter().map(|name| format!("--package {name}")));
-        if let Some(operator) = self.operator {
-            filters.push(format!("--operator {operator}"));
+        filters.extend(
+            self.operators
+                .iter()
+                .map(|operator| format!("--operator {operator}")),
+        );
+        filters.extend(
+            self.excluded_operators
+                .iter()
+                .map(|operator| format!("--exclude-operator {operator}")),
+        );
+        if self.production_only {
+            filters.push("--production-only".to_owned());
         }
-        if let Some(file) = self.file {
-            filters.push(format!("--file {file}"));
-        }
-        if let Some(function) = self.function {
-            filters.push(format!("--function {function}"));
-        }
+        filters.extend(self.file.iter().map(|file| format!("--file {file}")));
+        filters.extend(
+            self.function
+                .iter()
+                .map(|function| format!("--function {function}")),
+        );
         filters.extend(
             self.exclude_globs
                 .iter()
                 .map(|glob| format!("--exclude-path {glob}")),
+        );
+        if self.entrypoints_only {
+            filters.push("--entrypoints-only".to_owned());
+        }
+        filters.extend(
+            self.include_globs
+                .iter()
+                .map(|glob| format!("--include-path {glob}")),
         );
         filters
     }
@@ -3039,7 +3708,7 @@ impl SelectionFilters<'_> {
         root: &Path,
         stats: DiscoveryStats,
         after_discovery: usize,
-        after_changed: usize,
+        before_sharding: usize,
     ) -> diagnostics::EmptySelection {
         let discovery_filters = self.discovery_filters();
         let changed_filters = self.changed_filters();
@@ -3048,6 +3717,10 @@ impl SelectionFilters<'_> {
             .map(|value| format!("--shard {}/{}", value.index, value.total));
         let mut filters = discovery_filters.clone();
         filters.extend(changed_filters.iter().cloned());
+        filters.extend(
+            self.sample
+                .map(|value| format!("--sample {} --sample-seed {}", value.count, value.seed)),
+        );
         filters.extend(shard.iter().cloned());
         diagnostics::EmptySelection {
             root: root.to_path_buf(),
@@ -3059,16 +3732,23 @@ impl SelectionFilters<'_> {
             unparsable_files: stats.unparsable_files,
             candidates: stats.candidates,
             after_discovery,
-            after_changed,
+            // A sample is empty only when its population is, so this count
+            // still identifies an empty changed-code selection.
+            after_changed: before_sharding,
         }
     }
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    match run_entrypoint() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::fatal(&error);
+            if error
+                .downcast_ref::<diagnostics::JsonDiagnosticsEmitted>()
+                .is_none()
+            {
+                diagnostics::fatal(&error);
+            }
             if error.downcast_ref::<BaselineFailure>().is_some() {
                 std::process::ExitCode::from(3)
             } else if error.downcast_ref::<ScoreThresholdFailure>().is_some() {
@@ -3080,22 +3760,58 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+// Windows' default main-thread stack is too small for the CLI dispatcher in
+// debug builds. Keep errors and panics identical while providing room for it.
+#[cfg(windows)]
+fn run_entrypoint() -> Result<()> {
+    let worker = std::thread::Builder::new()
+        .name("soro-mutants-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?;
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(not(windows))]
+fn run_entrypoint() -> Result<()> {
+    run()
+}
+
+fn parse_cli(args: Vec<OsString>) -> Cli {
     let mut command = Cli::command();
     if env::var_os("NO_COLOR").is_some() {
         // Apply before parsing so help and argument errors also honor NO_COLOR.
         command = command.color(ColorChoice::Never);
     }
-    let matches = command.get_matches_from(normalized_args());
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let matches = command.get_matches_from(args);
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
 
+fn run() -> Result<()> {
+    let args = normalized_args();
+    let mut cli = parse_cli(args.clone());
+    if let Some(configured) = project_config_args(&args, &cli)? {
+        // Config values are injected as ordinary options, so CLI flags that
+        // were given explicitly still win.
+        cli = parse_cli(configured);
+    }
+
+    let mut stdout = output::stdout();
     match cli.command {
         Commands::List {
             path,
             package,
             operator,
+            exclude_operator,
             exclude_path,
+            follow_includes,
+            entrypoints_only,
+            production_only,
+            include_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3103,90 +3819,212 @@ fn run() -> Result<()> {
             changed_functions,
             json,
             count_only,
+            explain_skipped,
             output,
+            diagnostics: diagnostic_format,
         } => {
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let package_dirs = resolve_package_filter(&root, &package)?;
-            let selection_filters = SelectionFilters {
-                package: &package,
-                operator: operator.as_deref(),
-                exclude_globs: exclude_path
-                    .iter()
-                    .map(|glob| glob.glob().to_string())
-                    .collect(),
-                shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
-                changed_file: &changed_file,
-                diff_base: diff_base.as_deref(),
-                changed_functions,
-            };
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let sample = SampleSpec::from_options(sample, sample_seed);
+            let json_diagnostics = diagnostic_format == DiagnosticsFormat::Json;
+            let requested_path = path.clone();
+            let outcome = (|| -> Result<()> {
+                let root = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot resolve {}", path.display()))?;
+                let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+                let selection_filters = SelectionFilters {
+                    entrypoints_only,
+                    package: &package,
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
+                    production_only,
+                    exclude_globs: exclude_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    include_globs: include_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    shard,
+                    sample,
+                    file: &file,
+                    function: &function,
+                    changed_file: &changed_file,
+                    diff_base: diff_base.as_deref(),
+                    changed_functions,
+                };
+                let Discovery {
+                    mutants,
+                    suppressed,
+                    mut stats,
+                } = discover_mutants_with_options(
+                    &root,
+                    package_dirs.as_deref(),
+                    None,
+                    &file,
+                    &function,
+                    &exclusion_set(exclude_path)?,
+                    DiscoveryOptions {
+                        follow_includes,
+                        entrypoints_only,
+                        production_only,
+                        operators: &operator,
+                        excluded_operators: &exclude_operator,
+                    },
+                )?;
+                let included = inclusion_set(&include_path)?;
+                if let Some(included) = &included {
+                    stats.skipped.retain(|candidate| {
+                        included.is_match(normalized_report_path(&candidate.file))
+                    });
+                }
+                let skipped = std::mem::take(&mut stats.skipped);
+                let mutants = retain_included(mutants, included.as_ref());
+                let after_discovery = mutants.len();
+                let mutants = filter_changed_mutants(
+                    &root,
+                    mutants,
+                    &changed_file,
+                    diff_base.as_deref(),
+                    changed_functions,
+                )?;
+                let (mutants, sampling) = select_sample(mutants, sample);
+                let after_changed = mutants.len();
+                let mutants = select_shard(mutants, shard);
+                let counts = discovery_counts(stats.candidates, &suppressed, mutants.len());
+                let selection =
+                    selection_filters.empty_selection(&root, stats, after_discovery, after_changed);
+                if json_diagnostics {
+                    diagnostics::emit_json_report(&diagnostics::discovery_diagnostics(
+                        &selection,
+                        mutants.is_empty(),
+                    ))?;
+                } else if mutants.is_empty() {
+                    diagnostics::report_empty_selection(&selection);
+                }
+                let mut selection_metadata = SelectionMetadata::capture(
+                    single_selector(&operator).as_deref().or_else(|| {
+                        (!exclude_operator.is_empty() || production_only || operator.len() > 1)
+                            .then_some("profile")
+                    }),
+                    &file,
+                    &function,
+                    shard,
+                    sampling.clone(),
+                );
+                if let Some(metadata) = &mut selection_metadata {
+                    metadata.operator_filter = single_selector(&operator);
+                    metadata.operator_filters = operator.clone();
+                    metadata.excluded_operators = exclude_operator.clone();
+                    metadata.production_only = production_only;
+                }
+                let mut report = report_writer(output.as_deref())?;
+                if count_only {
+                    writeln!(report, "{}", mutants.len())?;
+                } else if json {
+                    writeln!(
+                        report,
+                        "{}",
+                        serde_json::to_string_pretty(&ListReport {
+                            discovery_counts: Some(counts),
+                            suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                                count: suppressed.len(),
+                                details: &suppressed,
+                            }),
+                            skipped: explain_skipped.then(|| SkippedReport::new(&skipped)),
+                            ..list_report(&mutants, selection_metadata,)
+                        })?
+                    )?;
+                } else {
+                    print_mutants(&mut report, &mutants)?;
+                    if let Some(sampling) = &sampling {
+                        writeln!(report, "Sample: {}", sampling.summary())?;
+                    }
+                    print_suppression_summary(&mut report, &suppressed)?;
+                    if explain_skipped {
+                        print_skipped(&mut report, &skipped)?;
+                    }
+                }
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => {}
+                Err(error) if json_diagnostics => {
+                    diagnostics::emit_json_report(&diagnostics::fatal_discovery_diagnostics(
+                        &error,
+                        &requested_path,
+                    ))?;
+                    return Err(diagnostics::JsonDiagnosticsEmitted.into());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Commands::PreviewStdin {
+            filename,
+            operator,
+            function,
+            json,
+            count_only,
+        } => {
             let Discovery {
                 mutants,
                 suppressed,
                 stats,
-            } = discover_mutants_detailed(
-                &root,
-                package_dirs.as_deref(),
+            } = discover_stdin_source(
+                io::stdin().lock(),
+                &filename,
                 operator.as_deref(),
-                file.as_deref(),
                 function.as_deref(),
-                &exclusion_set(exclude_path)?,
             )?;
-            let after_discovery = mutants.len();
-            let mutants = filter_changed_mutants(
-                &root,
-                mutants,
-                &changed_file,
-                diff_base.as_deref(),
-                changed_functions,
-            )?;
-            let after_changed = mutants.len();
-            let mutants = select_shard(mutants, shard);
             if mutants.is_empty() {
-                diagnostics::report_empty_selection(&selection_filters.empty_selection(
-                    &root,
-                    stats,
-                    after_discovery,
-                    after_changed,
-                ));
+                let filters: Vec<String> = [("--operator", &operator), ("--function", &function)]
+                    .into_iter()
+                    .filter_map(|(flag, value)| {
+                        value.as_ref().map(|value| format!("{flag} {value}"))
+                    })
+                    .collect();
+                diagnostics::report_empty_selection(&diagnostics::EmptySelection {
+                    root: filename,
+                    discovery_filters: filters.clone(),
+                    filters,
+                    files_scanned: stats.files_scanned,
+                    candidates: stats.candidates,
+                    ..diagnostics::EmptySelection::default()
+                });
             }
-            let mut report = report_writer(output.as_deref())?;
-            if count_only {
-                writeln!(report, "{}", mutants.len())?;
-            } else if json {
-                writeln!(
-                    report,
-                    "{}",
-                    serde_json::to_string_pretty(&ListReport {
-                        suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
-                            count: suppressed.len(),
-                            details: &suppressed,
-                        }),
-                        ..list_report(
-                            &mutants,
-                            SelectionMetadata::capture(
-                                operator.as_deref(),
-                                file.as_deref(),
-                                function.as_deref(),
-                                shard,
-                            ),
-                        )
-                    })?
-                )?;
-            } else {
-                print_mutants(&mut report, &mutants)?;
-                print_suppression_summary(&mut report, &suppressed)?;
-            }
+            write_list_report(
+                &mut stdout,
+                &mutants,
+                &suppressed,
+                SelectionMetadata::capture(
+                    operator.as_deref(),
+                    &[],
+                    &function.into_iter().collect::<Vec<_>>(),
+                    None,
+                    None,
+                ),
+                json,
+                count_only,
+            )?;
         }
         Commands::Test {
             path,
             package,
             operator,
+            exclude_operator,
             exclude_path,
+            follow_includes,
+            entrypoints_only,
+            production_only,
+            include_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3197,18 +4035,28 @@ fn run() -> Result<()> {
             scratch_dir,
             failure_log_dir,
             test_command,
+            compile_command,
             runner,
             timeout,
             compile_timeout,
             test_timeout,
+            run_budget,
             jobs,
+            fail_fast,
+            test_retries,
             timing,
             json,
             markdown,
             html,
             sarif,
+            csv,
+            junit,
             github_annotations,
             github_summary,
+            markdown_survivor_limit,
+            source_link_base,
+            annotation_level,
+            annotation_limit,
             min_score,
             output,
             no_progress,
@@ -3217,15 +4065,62 @@ fn run() -> Result<()> {
             cache,
             no_cache,
             clear_cache,
+            cache_max_age,
+            cache_max_entries,
+            cache_prune_dry_run,
         } => {
+            if cache_max_entries == Some(0) {
+                bail!("--cache-max-entries must be greater than zero");
+            }
+            if cache_prune_dry_run && cache_max_age.is_none() && cache_max_entries.is_none() {
+                bail!("--cache-prune-dry-run requires --cache-max-age or --cache-max-entries");
+            }
+            if cache_prune_dry_run && (!cache || no_cache || clear_cache) {
+                bail!("--cache-prune-dry-run requires --cache and cannot be combined with --clear-cache");
+            }
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let operator_identity =
+                selection_identity(&operator, &exclude_operator, production_only);
+            if (markdown_survivor_limit.is_some() || source_link_base.is_some())
+                && !(markdown || github_summary)
+            {
+                bail!("--markdown-survivor-limit and --source-link-base require --markdown or --github-summary");
+            }
+            let markdown_options = MarkdownOptions {
+                survivor_limit: markdown_survivor_limit,
+                source_link_base,
+            };
+            let annotation_level = annotation_level.unwrap_or_default();
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let sample = SampleSpec::from_options(sample, sample_seed);
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
             } else {
                 "--timeout"
             };
+            let compile_timeout_source = if compile_timeout.is_some() {
+                "--compile-timeout"
+            } else {
+                "--timeout"
+            };
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
+            // #320: validate the explicit compile gate up front, with the
+            // same shell-command rules as --test-command, so a bad value
+            // fails before discovery, cache, or scratch state is touched.
+            let compile_command = validate_compile_command(compile_command.as_deref())?;
+            let retries = test_retries.unwrap_or(0);
             let mut test_command = resolve_runner_command(runner, &test_command)?;
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
             if !package.is_empty() {
+                validate_package_scope(&package, &test_command, &root, test_dir.as_deref())?;
+                if let Some(gate) = compile_command.as_deref() {
+                    validate_package_scope(&package, gate, &root, test_dir.as_deref())?;
+                }
                 // #183: validate package names before they become shell words.
                 let package_words = command::package_words(&package)?;
                 if runner == Runner::Nextest && test_command == "cargo nextest run" {
@@ -3236,15 +4131,17 @@ fn run() -> Result<()> {
             }
             let mut metadata = RunMetadata::capture(
                 &test_command,
+                compile_command.as_deref(),
                 timeouts,
-                operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                None,
+                &file,
+                &function,
                 shard,
             );
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            metadata.operator_filter = single_selector(&operator);
+            metadata.operator_filters = operator.clone();
+            metadata.excluded_operators = exclude_operator.clone();
+            metadata.production_only = production_only;
             let scratch_root = resolve_scratch_root(&root, scratch_dir.as_deref())?;
             let failure_log_dir = resolve_failure_log_dir(&root, failure_log_dir.as_deref())?;
             if scratch_dir.is_some() {
@@ -3252,18 +4149,26 @@ fn run() -> Result<()> {
             }
 
             let discovery_started = Instant::now();
-            let package_dirs = resolve_package_filter(&root, &package)?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
             let exclude_globs = exclude_path
                 .iter()
                 .map(|glob| glob.glob().to_string())
                 .collect::<Vec<_>>();
             let selection_filters = SelectionFilters {
                 package: &package,
-                operator: operator.as_deref(),
+                operators: &operator,
+                excluded_operators: &exclude_operator,
+                production_only,
                 exclude_globs: exclude_globs.clone(),
+                entrypoints_only,
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
+                sample,
+                file: &file,
+                function: &function,
                 changed_file: &changed_file,
                 diff_base: diff_base.as_deref(),
                 changed_functions,
@@ -3272,14 +4177,22 @@ fn run() -> Result<()> {
                 mutants,
                 suppressed,
                 stats,
-            } = discover_mutants_detailed(
+            } = discover_mutants_with_options(
                 &root,
                 package_dirs.as_deref(),
-                operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                None,
+                &file,
+                &function,
                 &exclusion_set(exclude_path)?,
+                DiscoveryOptions {
+                    follow_includes,
+                    entrypoints_only,
+                    production_only,
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
+                },
             )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
             let after_discovery = mutants.len();
             let mutants = filter_changed_mutants(
                 &root,
@@ -3288,8 +4201,15 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
-            let after_changed = mutants.len();
+            let (mutants, sampling) = select_sample(mutants, sample);
+            let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
+            metadata.sampling = sampling;
+            metadata.discovery_counts = Some(discovery_counts(
+                stats.candidates,
+                &suppressed,
+                mutants.len(),
+            ));
             let discovery_ms = duration_ms(discovery_started.elapsed());
             if timing {
                 metadata.timing = Some(RunTiming {
@@ -3302,7 +4222,7 @@ fn run() -> Result<()> {
                     &root,
                     stats,
                     after_discovery,
-                    after_changed,
+                    before_sharding,
                 ));
             }
             if !mutants.is_empty() && runner == Runner::Nextest {
@@ -3323,11 +4243,20 @@ fn run() -> Result<()> {
                         })?
                     )?;
                 } else if markdown {
-                    print_markdown_report(&mut report, &[])?;
+                    print_markdown_report(
+                        &mut report,
+                        &[],
+                        metadata.sampling.as_ref(),
+                        &markdown_options,
+                    )?;
                 } else if html {
-                    print_html_report(&mut report, &[])?;
+                    print_html_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if sarif {
-                    print_sarif_report(&mut report, &[])?;
+                    print_sarif_report(&mut report, &[], metadata.sampling.as_ref())?;
+                } else if csv {
+                    print_csv_report(&mut report, &[], false)?;
+                } else if junit {
+                    print_junit_report(&mut report, &[], metadata.sampling.as_ref(), false)?;
                 } else {
                     if let Some(run_timing) = metadata.timing {
                         writeln!(
@@ -3342,10 +4271,20 @@ fn run() -> Result<()> {
                     print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
                 }
                 if github_annotations {
-                    print_github_annotations(&mut std::io::stderr(), &[])?;
+                    print_github_annotations(
+                        &mut std::io::stderr(),
+                        &[],
+                        annotation_level,
+                        annotation_limit,
+                    )?;
                 }
                 if github_summary {
-                    append_github_summary(&[])?;
+                    append_github_summary(
+                        &[],
+                        metadata.sampling.as_ref(),
+                        &markdown_options,
+                        false,
+                    )?;
                 }
                 ensure_min_score(&[], min_score)?;
                 return Ok(());
@@ -3367,10 +4306,11 @@ fn run() -> Result<()> {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
             };
             let result_identity = ResultCacheIdentity {
                 workspace_root: root.display().to_string(),
@@ -3378,16 +4318,25 @@ fn run() -> Result<()> {
                 workspace_source_hash,
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
+                cargo_config_hash: cargo_config_hash(&root),
                 test_command: test_command.clone(),
+                compile_command: compile_command.clone(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
-                operator: operator.clone(),
+                operator: operator_identity.clone(),
                 file: file.clone(),
                 function: function.clone(),
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
                 exclude_globs,
+                follow_includes,
+                entrypoints_only,
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard: shard.map(|value| format!("{}/{}", value.index, value.total)),
+                sample: sample.map(|value| format!("{}@{}", value.count, value.seed)),
                 changed_file: changed_file
                     .iter()
                     .map(|path| path.display().to_string())
@@ -3401,7 +4350,28 @@ fn run() -> Result<()> {
                 execution_env_hash: execution_env_hash(),
                 compile_timeout_seconds: timeouts.compile,
                 test_timeout_seconds: timeouts.test,
+                test_retries: retries,
             };
+
+            // A preview must not acquire locks, clear caches, or initialize Cargo state.
+            if cache_prune_dry_run {
+                let cache_file = ResultCache::path_in(&cache_base);
+                let result_cache = open_result_cache(&cache_file, result_identity)?;
+                return report_cache_prune(
+                    &mut report,
+                    &result_cache,
+                    &cache_file,
+                    CacheRetention {
+                        max_age_seconds: cache_max_age,
+                        max_entries: cache_max_entries,
+                    },
+                );
+            }
+
+            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
+            // Acquired before any progress or cache state is touched so two
+            // runs sharing this path fail loudly instead of overwriting it.
+            let _progress_lock = ProgressLock::acquire(&progress_path)?;
 
             validate_and_isolate_cache(
                 &cache_base,
@@ -3411,16 +4381,7 @@ fn run() -> Result<()> {
                 &current_identity,
             )?;
 
-            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
-            let mut progress = if resume {
-                load_and_validate_progress(&progress_path, &current_identity)?
-            } else {
-                let prog = RunProgress::new(current_identity);
-                save_progress_atomic(&progress_path, &prog)?;
-                prog
-            };
-
-            let cache_file = result_cache_path(&cache_base);
+            let cache_file = ResultCache::path_in(&cache_base);
             if clear_cache && cache_file.exists() {
                 pathguard::require_owned_cache_path(&cache_file, &cache_base)?;
                 fs::remove_file(&cache_file).with_context(|| {
@@ -3431,18 +4392,68 @@ fn run() -> Result<()> {
                     cache_file.display()
                 ));
             }
-            let cache_enabled = cache && !no_cache;
+            let build_script = cache && !no_cache && workspace_has_build_scripts(&root);
+            if build_script {
+                diagnostics::warning(
+                    "result cache disabled: build script external inputs are not tracked",
+                );
+            }
+            let path_dependencies =
+                cache && !no_cache && workspace_may_have_path_dependencies(&root);
+            if path_dependencies {
+                diagnostics::warning("result cache disabled: path dependencies or their external inputs cannot be safely tracked");
+            }
+            let cache_enabled = cache && !no_cache && !build_script && !path_dependencies;
             let mut result_cache = if cache_enabled {
                 diagnostics::note(&format!(
                     "persistent result cache enabled at {}",
                     cache_file.display()
                 ));
-                load_result_cache(&cache_file, &result_identity)?
+                Some(open_result_cache(&cache_file, result_identity)?)
             } else {
                 if no_cache {
                     diagnostics::note("persistent result cache disabled");
                 }
-                PersistentResultCache::empty(result_identity.clone())
+                None
+            };
+
+            let retention = CacheRetention {
+                max_age_seconds: cache_max_age,
+                max_entries: cache_max_entries,
+            };
+            if let Some(result_cache) = &mut result_cache {
+                result_cache.set_retention(cache_max_age, cache_max_entries);
+            }
+            if let Some(result_cache) = result_cache.as_mut().filter(|_| retention.is_active()) {
+                let plan = plan_cache_prune(result_cache, &cache_file, retention);
+                if plan.expired {
+                    apply_cache_prune(result_cache, &plan);
+                    diagnostics::warning(&format!(
+                        "result cache expired: discarded {} stored outcome(s) older than {}s at {}",
+                        plan.total,
+                        retention.max_age_seconds.unwrap_or_default(),
+                        cache_file.display()
+                    ));
+                } else if plan.evict > 0 {
+                    apply_cache_prune(result_cache, &plan);
+                    diagnostics::note(&format!(
+                        "result cache pruned: removed {} of {} stored outcome(s), keeping the newest {}",
+                        plan.evict,
+                        plan.total,
+                        plan.total - plan.evict
+                    ));
+                }
+                if plan.expired || plan.evict > 0 {
+                    result_cache.save()?;
+                }
+            }
+
+            let mut progress = if resume {
+                load_and_validate_progress(&progress_path, &current_identity)?
+            } else {
+                let prog = RunProgress::new(current_identity);
+                save_progress_atomic(&progress_path, &prog)?;
+                prog
             };
             let mut cache_hits = 0usize;
             let mut cache_misses = 0usize;
@@ -3451,7 +4462,64 @@ fn run() -> Result<()> {
                 .as_deref()
                 .map(|dir| root.join(dir))
                 .unwrap_or_else(|| root.clone());
-            let text_progress = !json && !markdown && !html && !sarif && !no_progress;
+            let text_progress =
+                !json && !markdown && !html && !sarif && !csv && !junit && !no_progress;
+            // #320 baseline/test parity: an explicit compile gate must pass
+            // on the clean checkout, in the same working directory and with
+            // the baseline cache, before it can classify any mutant. A gate
+            // that is broken for unrelated reasons therefore aborts as a
+            // baseline failure instead of marking every mutant UNVIABLE.
+            // The inferred gate keeps its historical behavior and is not
+            // re-run here; the baseline test command already compiles.
+            let baseline_started = Instant::now();
+            if let Some(compile_command) = compile_command.as_deref() {
+                if text_progress {
+                    writeln!(
+                        report,
+                        "Baseline compile: {}",
+                        redact_environment_secrets(compile_command)
+                    )?;
+                }
+                let compile_execution = run_process_detailed(
+                    &test_cwd,
+                    compile_command,
+                    timeouts.compile,
+                    &baseline_target_dir,
+                )?;
+                if compile_execution.result != ProcessResult::Passed {
+                    if let Some(dir) = failure_log_dir.as_deref() {
+                        write_failure_log(
+                            dir,
+                            "baseline",
+                            "compile",
+                            compile_command,
+                            &compile_execution,
+                        )?;
+                    }
+                }
+                match compile_execution.result {
+                    ProcessResult::Passed => {}
+                    ProcessResult::Failed => {
+                        return Err(baseline_execution_failure(
+                            "baseline compile",
+                            &test_cwd,
+                            compile_command,
+                            &compile_execution,
+                        )
+                        .into());
+                    }
+                    ProcessResult::Timeout => {
+                        return Err(BaselineFailure::new(format!(
+                            "baseline compile timed out after {}s (effective timeout from {}) in {} using `{}`; mutation results were not created",
+                            timeouts.compile,
+                            compile_timeout_source,
+                            test_cwd.display(),
+                            redact_environment_secrets(compile_command)
+                        ))
+                        .into());
+                    }
+                }
+            }
             if text_progress {
                 writeln!(
                     report,
@@ -3459,7 +4527,6 @@ fn run() -> Result<()> {
                     redact_environment_secrets(&test_command)
                 )?;
             }
-            let baseline_started = Instant::now();
             let baseline_execution = run_process_detailed(
                 &test_cwd,
                 &test_command,
@@ -3479,27 +4546,13 @@ fn run() -> Result<()> {
                     }
                 }
                 ProcessResult::Failed => {
-                    let kind = baseline_execution
-                        .failure_kind
-                        .unwrap_or(ProcessFailureKind::Test);
-                    let mut message = format!(
-                        "baseline tests failed ({}) in {} using `{}`; mutation results were not created",
-                        kind.label(),
-                        test_cwd.display(),
-                        redact_environment_secrets(&test_command)
-                    );
-                    let stdout = one_line_excerpt(&baseline_execution.stdout);
-                    let stderr = one_line_excerpt(&baseline_execution.stderr);
-                    if !stdout.is_empty() {
-                        message.push_str(&format!("; stdout: {stdout}"));
-                    }
-                    if !stderr.is_empty() {
-                        message.push_str(&format!("; stderr: {stderr}"));
-                    }
-                    if let Some(code) = baseline_execution.exit_code {
-                        message.push_str(&format!("; exit code: {code}"));
-                    }
-                    return Err(BaselineFailure::new(message).into());
+                    return Err(baseline_execution_failure(
+                        "baseline tests",
+                        &test_cwd,
+                        &test_command,
+                        &baseline_execution,
+                    )
+                    .into());
                 }
                 ProcessResult::Timeout => {
                     return Err(BaselineFailure::new(format!(
@@ -3515,11 +4568,17 @@ fn run() -> Result<()> {
             let mutant_phase_started = Instant::now();
             let mut outcome_slots: Vec<Option<Outcome>> = vec![None; mutants.len()];
             let mut timing_slots: Vec<Option<MutantTiming>> = vec![None; mutants.len()];
+            let mut phase_slots: Vec<Option<TimeoutPhase>> = vec![None; mutants.len()];
+            let mut reason_slots: Vec<Option<String>> = vec![None; mutants.len()];
+            let mut retry_slots: Vec<Option<RetryMetadata>> = vec![None; mutants.len()];
             let mut pending_mutants = Vec::new();
             let mut pending_indices = Vec::new();
 
             for (index, mutant) in mutants.iter().enumerate() {
-                if let Some(completed) = progress.find_completed(mutant) {
+                if let Some(completed) = progress
+                    .find_completed(mutant)
+                    .filter(|entry| retries == 0 && is_cacheable(&entry.outcome))
+                {
                     if text_progress {
                         writeln!(
                             report,
@@ -3531,9 +4590,12 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    outcome_slots[index] = Some(completed.outcome.clone());
-                } else if cache_enabled {
-                    if let Some(completed) = result_cache.find(mutant) {
+                    outcome_slots[index] = Some(completed.outcome);
+                } else if let Some(result_cache) = &result_cache {
+                    if let Some(completed) = result_cache
+                        .find(mutant)
+                        .filter(|entry| retries == 0 && is_cacheable(&entry.outcome))
+                    {
                         cache_hits += 1;
                         if text_progress {
                             writeln!(
@@ -3546,7 +4608,7 @@ fn run() -> Result<()> {
                                 mutant.description
                             )?;
                         }
-                        outcome_slots[index] = Some(completed.outcome.clone());
+                        outcome_slots[index] = Some(completed.outcome);
                     } else {
                         cache_misses += 1;
                         if text_progress {
@@ -3568,6 +4630,17 @@ fn run() -> Result<()> {
                 }
             }
 
+            if fail_fast
+                && outcome_slots
+                    .iter()
+                    .any(|slot| matches!(slot, Some(Outcome::Survived)))
+            {
+                // A resumed or cached survivor already ends the run: stop
+                // scheduling before any pending mutant executes.
+                pending_indices.clear();
+                pending_mutants.clear();
+            }
+
             let pending_executions = execute_mutants(
                 &root,
                 &pending_mutants,
@@ -3575,11 +4648,15 @@ fn run() -> Result<()> {
                     test_dir: test_dir.as_deref(),
                     test_command: &test_command,
                     failure_log_dir: failure_log_dir.as_deref(),
+                    compile_command: compile_command.as_deref(),
                     timeouts,
                     target_dir: target_dir.as_deref(),
                     scratch_root: &scratch_root,
                     jobs: usize::from(jobs),
                     timing,
+                    run_budget,
+                    fail_fast,
+                    retries,
                 },
                 &mut |mutant, outcome| {
                     if text_progress {
@@ -3593,11 +4670,15 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    progress.record_completed(mutant, outcome.clone());
-                    save_progress_atomic(&progress_path, &progress)?;
-                    if cache_enabled {
-                        result_cache.record(mutant, outcome.clone());
-                        save_result_cache(&cache_file, &mut result_cache)?;
+                    if retries == 0 && is_cacheable(outcome) {
+                        progress.record_completed(mutant, *outcome);
+                        save_progress_atomic(&progress_path, &progress)?;
+                    }
+                    if let Some(result_cache) = &mut result_cache {
+                        if retries == 0 && is_cacheable(outcome) {
+                            result_cache.record(mutant, *outcome);
+                        }
+                        result_cache.save()?;
                     }
                     Ok(())
                 },
@@ -3605,22 +4686,62 @@ fn run() -> Result<()> {
 
             for (pending_pos, execution) in pending_executions.into_iter().enumerate() {
                 let index = pending_indices[pending_pos];
-                outcome_slots[index] = Some(execution.outcome);
-                timing_slots[index] = execution.timing;
+                if let Some(execution) = execution {
+                    outcome_slots[index] = Some(execution.outcome);
+                    timing_slots[index] = execution.timing;
+                    phase_slots[index] = execution.timeout_phase;
+                    reason_slots[index] = execution.failure_reason;
+                    retry_slots[index] = execution.retry;
+                }
             }
 
+            let unfinished = outcome_slots.iter().filter(|x| x.is_none()).count();
+            let budget_stopped = unfinished > 0
+                && run_budget.is_some()
+                && !(fail_fast
+                    && outcome_slots
+                        .iter()
+                        .flatten()
+                        .any(|x| matches!(x, Outcome::Survived)));
+            if budget_stopped {
+                diagnostics::warning(&format!(
+                    "run budget reached: {unfinished} mutant(s) were not executed"
+                ));
+            }
+            if !fail_fast && run_budget.is_none() && outcome_slots.iter().any(Option::is_none) {
+                bail!("mutation execution ended without an outcome");
+            }
+            let stop_reason = if budget_stopped {
+                "run budget reached"
+            } else {
+                "stopped after first surviving mutant"
+            };
+            let total_mutants = outcome_slots.len();
+            let partial_run = outcome_slots.iter().any(Option::is_none);
             let results = mutants
                 .into_iter()
                 .zip(outcome_slots)
                 .zip(timing_slots)
-                .map(|((mutant, outcome), mutant_timing)| {
-                    Ok(MutantResult {
-                        mutant,
-                        outcome: outcome.context("mutation execution ended without an outcome")?,
-                        timing: mutant_timing,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                .zip(phase_slots)
+                .zip(reason_slots)
+                .zip(retry_slots)
+                .filter_map(
+                    |(
+                        ((((mutant, outcome), mutant_timing), timeout_phase), failure_reason),
+                        retry,
+                    )| {
+                        outcome.map(|outcome| MutantResult {
+                            mutant,
+                            outcome,
+                            timing: mutant_timing,
+                            timeout_phase,
+                            failure_reason,
+                            retry,
+                        })
+                    },
+                )
+                .collect::<Vec<_>>();
+            let executed_mutants = results.len();
             let mutant_wall_ms = duration_ms(mutant_phase_started.elapsed());
 
             if timing {
@@ -3644,12 +4765,11 @@ fn run() -> Result<()> {
                 });
             }
 
-            if cache_enabled {
-                result_cache.identity = result_identity;
-                save_result_cache(&cache_file, &mut result_cache)?;
+            if let Some(result_cache) = &mut result_cache {
+                result_cache.save()?;
                 diagnostics::note(&format!(
                     "result cache: {cache_hits} hit(s), {cache_misses} miss(es), {} stored",
-                    result_cache.entries.len()
+                    result_cache.len()
                 ));
             }
 
@@ -3662,15 +4782,52 @@ fn run() -> Result<()> {
                             count: suppressed.len(),
                             details: &suppressed,
                         }),
+                        partial: partial_run.then_some(true),
                         ..test_report_with_metadata(&results, &metadata)
                     })?
                 )?;
             } else if markdown {
-                print_markdown_report(&mut report, &results)?;
+                if partial_run {
+                    writeln!(
+                        report,
+                        "> **Partial run:** score covers executed mutants only.\n"
+                    )?;
+                }
+                print_markdown_report(
+                    &mut report,
+                    &results,
+                    metadata.sampling.as_ref(),
+                    &markdown_options,
+                )?;
             } else if html {
-                print_html_report(&mut report, &results)?;
+                if partial_run {
+                    let mut buffer = Vec::new();
+                    print_html_report(&mut buffer, &results, metadata.sampling.as_ref())?;
+                    let html = String::from_utf8(buffer)?;
+                    write!(report, "{}", html.replacen("<main class=\"report\">", "<main class=\"report\"><p><strong>Partial run:</strong> score covers executed mutants only.</p>", 1))?;
+                } else {
+                    print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
+                }
             } else if sarif {
-                print_sarif_report(&mut report, &results)?;
+                if partial_run {
+                    let mut buffer = Vec::new();
+                    print_sarif_report(&mut buffer, &results, metadata.sampling.as_ref())?;
+                    let mut value: serde_json::Value = serde_json::from_slice(&buffer)?;
+                    value["runs"][0]["properties"]["partialRun"] =
+                        serde_json::json!({"executed": executed_mutants, "total": total_mutants});
+                    writeln!(report, "{}", serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    print_sarif_report(&mut report, &results, metadata.sampling.as_ref())?;
+                }
+            } else if csv {
+                print_csv_report(&mut report, &results, partial_run)?;
+            } else if junit {
+                print_junit_report(
+                    &mut report,
+                    &results,
+                    metadata.sampling.as_ref(),
+                    partial_run,
+                )?;
             } else {
                 if let Some(run_timing) = metadata.timing {
                     writeln!(
@@ -3683,17 +4840,41 @@ fn run() -> Result<()> {
                         run_timing.test_ms
                     )?;
                 }
-                print_summary(&mut report, &results)?;
+                if partial_run {
+                    writeln!(
+                        report,
+                        "Partial run: {stop_reason}; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only."
+                    )?;
+                }
+                if budget_stopped {
+                    writeln!(report, "  Unfinished: {unfinished} (run budget reached)")?;
+                }
+                print_summary(&mut report, &results, metadata.sampling.as_ref())?;
                 print_suppression_summary(&mut report, &suppressed)?;
             }
-            if !suppressed.is_empty() && (markdown || html || sarif) {
+            if partial_run && (markdown || html || sarif || csv || junit) {
+                diagnostics::note(&format!(
+                    "partial run: {stop_reason}; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only"
+                ));
+            }
+            if !suppressed.is_empty() && (markdown || html || sarif || csv || junit) {
                 print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
             }
             if github_annotations {
-                print_github_annotations(&mut std::io::stderr(), &results)?;
+                print_github_annotations(
+                    &mut std::io::stderr(),
+                    &results,
+                    annotation_level,
+                    annotation_limit,
+                )?;
             }
             if github_summary {
-                append_github_summary(&results)?;
+                append_github_summary(
+                    &results,
+                    metadata.sampling.as_ref(),
+                    &markdown_options,
+                    partial_run,
+                )?;
             }
             ensure_min_score(&results, min_score)?;
         }
@@ -3707,20 +4888,24 @@ fn run() -> Result<()> {
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
             let paths = clean_generated_state(&root, target_dir.as_deref(), dry_run)?;
             if paths.is_empty() {
-                println!("No Soro Mutants generated state found.");
+                writeln!(stdout, "No Soro Mutants generated state found.")?;
             } else {
                 for path in paths {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{} {}",
                         if dry_run { "Would remove" } else { "Removed" },
                         path.display()
-                    );
+                    )?;
                 }
             }
         }
         Commands::ValidateCorpus { path } => {
             let count = validate_corpus(&path)?;
-            println!("Validated {count} corpus entries (schema version 1).");
+            writeln!(
+                stdout,
+                "Validated {count} corpus entries (schema version 1)."
+            )?;
         }
         Commands::BenchmarkMatrix {
             manifest,
@@ -3757,9 +4942,9 @@ fn run() -> Result<()> {
         Commands::CheckPlatform { json } => {
             let report = check_platform_policy()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                print_platform_report(&mut io::stdout(), &report)?;
+                print_platform_report(&mut stdout, &report)?;
             }
             if report.status == "unsupported" {
                 bail!(
@@ -3767,21 +4952,97 @@ fn run() -> Result<()> {
                 );
             }
         }
+        Commands::Diff {
+            path,
+            id,
+            package,
+            operator,
+            exclude_operator,
+            exclude_path,
+            follow_includes,
+            entrypoints_only,
+            production_only,
+            include_path,
+            sample,
+            sample_seed,
+            shard,
+            file,
+            function,
+            changed_file,
+            diff_base,
+            changed_functions,
+            output,
+        } => {
+            let operator = normalize_selectors(operator);
+            let exclude_operator = normalize_selectors(exclude_operator);
+            validate_operator_selection(&operator, &exclude_operator)?;
+            let sample = SampleSpec::from_options(sample, sample_seed);
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+            let Discovery { mutants, .. } = discover_mutants_with_options(
+                &root,
+                package_dirs.as_deref(),
+                None,
+                &file,
+                &function,
+                &exclusion_set(exclude_path)?,
+                DiscoveryOptions {
+                    follow_includes,
+                    entrypoints_only,
+                    production_only,
+                    operators: &operator,
+                    excluded_operators: &exclude_operator,
+                },
+            )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
+            let mutants = filter_changed_mutants(
+                &root,
+                mutants,
+                &changed_file,
+                diff_base.as_deref(),
+                changed_functions,
+            )?;
+            let (mutants, _) = select_sample(mutants, sample);
+            let mutants = select_shard(mutants, shard);
+            let Some(mutant) = mutants.iter().find(|mutant| mutant.id == id) else {
+                bail!(
+                    "mutant {id:?} is not in the current selection ({} mutant(s)); IDs depend on the selection flags, so pass the same flags that were given to `list`",
+                    mutants.len()
+                );
+            };
+            // Read-only: the diff is built in memory and the source is never written.
+            let source = read_rust_source(&root.join(&mutant.file))?;
+            let diff = mutant_unified_diff(&source, mutant)?;
+            let mut report = report_writer(output.as_deref())?;
+            report.write_all(diff.as_bytes())?;
+        }
         Commands::Operators { json } => {
             if json {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&OperatorsReport::current())?
-                );
+                )?;
             } else {
-                print_operators(&mut io::stdout())?;
+                print_operators(&mut stdout)?;
+            }
+        }
+        Commands::CompletePackages { path } => {
+            for name in completion_package_names(&path) {
+                writeln!(stdout, "{name}")?;
             }
         }
         Commands::Completions { shell } => {
-            io::stdout().write_all(&completion_script(shell))?;
+            stdout.write_all(&completion_script(shell))?;
         }
     }
 
+    // Surface failures that only appear when buffered output is written out.
+    stdout.flush().context("cannot write to stdout")?;
     Ok(())
 }
 
@@ -4116,7 +5377,7 @@ fn load_benchmark_manifest(path: &Path) -> Result<BenchmarkManifest> {
             bail!("{location}.test_command must not be empty");
         }
         if let Some(operator) = target.operator.as_deref() {
-            if !BUILTIN_OPERATORS.iter().any(|(id, _)| *id == operator) {
+            if !operators::is_builtin(operator) {
                 bail!("{location}.operator is not a built-in operator: {operator}");
             }
         }
@@ -4508,8 +5769,8 @@ fn run_benchmark_matrix(
             &root,
             None,
             target.operator.as_deref(),
-            target.file.as_deref(),
-            target.function.as_deref(),
+            target.file.as_slice(),
+            target.function.as_slice(),
             &exclusion_set(Vec::new())?,
         )?;
 
@@ -4577,7 +5838,7 @@ fn run_benchmark_matrix(
                 target.id
             )
         })?;
-        if report.schema_version != JSON_SCHEMA_VERSION {
+        if report.schema_version != REPORT_SCHEMA_VERSION {
             bail!(
                 "benchmark target {} emitted unsupported JSON schema_version {}",
                 target.id,
@@ -5011,7 +6272,12 @@ fn print_platform_report(report: &mut dyn Write, policy: &PlatformReport) -> Res
     Ok(())
 }
 
-fn append_github_summary(results: &[MutantResult]) -> Result<()> {
+fn append_github_summary(
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+    options: &MarkdownOptions,
+    partial_run: bool,
+) -> Result<()> {
     let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) else {
         // An explicit opt-in remains safe for local runs and non-GitHub CI.
         return Ok(());
@@ -5022,7 +6288,13 @@ fn append_github_summary(results: &[MutantResult]) -> Result<()> {
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot append GitHub job summary at {}", path.display()))?;
-    print_markdown_report(&mut summary, results)?;
+    if partial_run {
+        writeln!(
+            summary,
+            "> **Partial run:** score covers executed mutants only.\n"
+        )?;
+    }
+    print_markdown_report(&mut summary, results, sampling, options)?;
     Ok(())
 }
 
@@ -5042,8 +6314,197 @@ fn report_writer(output: Option<&Path>) -> Result<Box<dyn Write>> {
                 .with_context(|| format!("cannot create report at {}", path.display()))?;
             Ok(Box::new(file))
         }
-        None => Ok(Box::new(io::stdout())),
+        None => Ok(Box::new(output::stdout())),
     }
+}
+
+/// File name looked up in the project root when `--config` is not given.
+const PROJECT_CONFIG_FILE: &str = "soro-mutants.json";
+const PROJECT_CONFIG_VERSION: u32 = 1;
+
+/// Versioned project defaults (`docs/project-config.md`). Unknown keys are
+/// rejected, and no key can carry a command to execute.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectConfig {
+    version: u32,
+    #[serde(default)]
+    package: Vec<String>,
+    operator: Option<String>,
+    #[serde(default)]
+    exclude_path: Vec<String>,
+    #[serde(default)]
+    include_path: Vec<String>,
+    file: Option<String>,
+    function: Option<String>,
+    runner: Option<String>,
+    timeout: Option<String>,
+    jobs: Option<u16>,
+}
+
+fn load_project_config(path: &Path) -> Result<ProjectConfig> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("cannot read project config {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if value.get("test_command").is_some() {
+        bail!(
+            "invalid project config {}: test_command is not allowed in a config file; pass --test-command explicitly",
+            path.display()
+        );
+    }
+    let config: ProjectConfig = serde_json::from_value(value)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if config.version != PROJECT_CONFIG_VERSION {
+        bail!(
+            "unsupported project config version {} in {} (supported: {})",
+            config.version,
+            path.display(),
+            PROJECT_CONFIG_VERSION
+        );
+    }
+    if let Some(operator) = &config.operator {
+        parse_operator(operator).map_err(|message| {
+            anyhow::anyhow!("invalid project config {}: {message}", path.display())
+        })?;
+    }
+    if let Some(runner) = &config.runner {
+        if !matches!(runner.as_str(), "cargo-test" | "nextest") {
+            bail!(
+                "invalid project config {}: runner must be cargo-test or nextest, got {runner:?}",
+                path.display()
+            );
+        }
+    }
+    Ok(config)
+}
+
+/// True when the command line already sets one of these flags (long form,
+/// `--flag=value`, or a short flag with an attached value). Stops at `--`.
+fn cli_sets_flag(args: &[OsString], long: &str, short: Option<char>) -> bool {
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        if arg == "--" {
+            break;
+        }
+        if arg == long || arg.starts_with(&format!("{long}=")) {
+            return true;
+        }
+        if let Some(short) = short {
+            if !arg.starts_with("--") && arg.starts_with(&format!("-{short}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl ProjectConfig {
+    /// Options this config contributes for a `list` or `test` run, as
+    /// `--flag=value` words in a fixed order. A flag the command line already
+    /// sets is skipped, so CLI values always take precedence.
+    fn as_args(&self, is_test: bool, cli_args: &[OsString]) -> Vec<OsString> {
+        let mut out: Vec<OsString> = Vec::new();
+        let mut add = |flag: &str, short: Option<char>, values: Vec<&str>| {
+            if values.is_empty() || cli_sets_flag(cli_args, flag, short) {
+                return;
+            }
+            for value in values {
+                out.push(OsString::from(format!("{flag}={value}")));
+            }
+        };
+        add(
+            "--package",
+            Some('p'),
+            self.package.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--operator",
+            None,
+            self.operator.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--exclude-path",
+            None,
+            self.exclude_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--include-path",
+            None,
+            self.include_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--file",
+            None,
+            self.file.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--function",
+            None,
+            self.function.iter().map(String::as_str).collect(),
+        );
+        if is_test {
+            add(
+                "--runner",
+                None,
+                self.runner.iter().map(String::as_str).collect(),
+            );
+            add(
+                "--timeout",
+                None,
+                self.timeout.iter().map(String::as_str).collect(),
+            );
+            let jobs = self.jobs.map(|jobs| jobs.to_string());
+            add(
+                "--jobs",
+                Some('j'),
+                jobs.iter().map(String::as_str).collect(),
+            );
+        }
+        out
+    }
+}
+
+/// Returns the argument list with project-config defaults spliced in right
+/// after the `list`/`test`/`diff` subcommand, or `None` when no config applies.
+///
+/// `--no-config` skips the lookup entirely; `--config PATH` must exist; without
+/// either, `soro-mutants.json` in the project root is used when present.
+fn project_config_args(args: &[OsString], cli: &Cli) -> Result<Option<Vec<OsString>>> {
+    let (path, is_test) = match &cli.command {
+        Commands::List { path, .. } | Commands::Diff { path, .. } => (path, false),
+        Commands::Test { path, .. } => (path, true),
+        _ => return Ok(None),
+    };
+    if cli.no_config {
+        return Ok(None);
+    }
+    let config_path = match &cli.config {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let candidate = path.join(PROJECT_CONFIG_FILE);
+            if !candidate.is_file() {
+                return Ok(None);
+            }
+            candidate
+        }
+    };
+    let config = load_project_config(&config_path)?;
+    let Some(subcommand) = args
+        .iter()
+        .skip(1)
+        .position(|arg| arg == "list" || arg == "test" || arg == "diff")
+        .map(|index| index + 1)
+    else {
+        return Ok(None);
+    };
+    let injected = config.as_args(is_test, &args[subcommand + 1..]);
+    if injected.is_empty() {
+        return Ok(None);
+    }
+    let mut configured = args.to_vec();
+    configured.splice(subcommand + 1..subcommand + 1, injected);
+    Ok(Some(configured))
 }
 
 fn normalized_args() -> Vec<OsString> {
@@ -5419,98 +6880,21 @@ fn discover_mutants(
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<Vec<Mutant>> {
-    Ok(discover_mutants_with_suppressions(
-        root,
-        None,
-        operator,
-        file_filter,
-        function_filter,
-        exclusions,
-    )?
-    .0)
+    let files: Vec<String> = file_filter.map(str::to_owned).into_iter().collect();
+    let functions: Vec<String> = function_filter.map(str::to_owned).into_iter().collect();
+    Ok(discover_mutants_with_suppressions(root, None, operator, &files, &functions, exclusions)?.0)
 }
 
-const MAX_RUST_SYNTAX_NESTING: usize = 256;
-
 fn validate_source_nesting(source: &str, path: &Path) -> Result<()> {
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut line_comment = false;
-    let mut block_comment = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment += 1;
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment -= 1;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        match bytes[i] {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_RUST_SYNTAX_NESTING {
-                    bail!(
-                        "Rust source nesting in {} exceeds supported depth {}",
-                        path.display(),
-                        MAX_RUST_SYNTAX_NESTING
-                    );
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
+    if parser::validate_nesting(source).is_err() {
+        bail!(
+            "Rust source nesting in {} exceeds supported depth {}",
+            path.display(),
+            MAX_RUST_SYNTAX_NESTING
+        );
     }
     Ok(())
 }
-
-const MAX_RUST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_rust_source(path: &Path) -> Result<String> {
     let metadata =
@@ -5526,12 +6910,585 @@ fn read_rust_source(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
+/// Whether `attribute` is the SDK attribute `name`: bare (`#[contractimpl]`)
+/// or `#[soroban_sdk::contractimpl]`. Similarly named attributes such as
+/// `#[my_contractimpl]` or `#[other::contractimpl]` do not match.
+fn is_sdk_attribute(attribute: &syn::Attribute, name: &str) -> bool {
+    let segments: Vec<String> = attribute
+        .path()
+        .segments
+        .iter()
+        .map(|segment| ident_unraw(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [only] => only == name,
+        [krate, last] => krate == "soroban_sdk" && last == name,
+        _ => false,
+    }
+}
+
+/// The client type named by `#[contractclient(name = "...")]`, if given.
+fn contractclient_name(attribute: &syn::Attribute) -> Option<String> {
+    let mut name = None;
+    let _ = attribute.parse_nested_meta(|meta| {
+        if meta.path.is_ident("name") {
+            let value: syn::LitStr = meta.value()?.parse()?;
+            name = Some(value.value());
+        } else if meta.input.peek(syn::Token![=]) {
+            let _: Expr = meta.value()?.parse()?;
+        }
+        Ok(())
+    });
+    name
+}
+
+/// Client type names generated by `#[contractclient]` traits (inline modules
+/// included): the explicit `name = "..."`, else `<Trait>Client`.
+fn generated_client_names(items: &[Item]) -> std::collections::HashSet<String> {
+    fn walk(items: &[Item], out: &mut std::collections::HashSet<String>) {
+        for item in items {
+            match item {
+                Item::Trait(item_trait) => {
+                    if let Some(attribute) = item_trait
+                        .attrs
+                        .iter()
+                        .find(|attribute| is_sdk_attribute(attribute, "contractclient"))
+                    {
+                        out.insert(contractclient_name(attribute).unwrap_or_else(|| {
+                            format!("{}Client", ident_unraw(&item_trait.ident))
+                        }));
+                    }
+                }
+                Item::Mod(item_mod) => {
+                    if let Some((_, inner)) = &item_mod.content {
+                        walk(inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    walk(items, &mut out);
+    out
+}
+
+/// Optional discovery behaviors (all off by default).
+#[derive(Clone, Copy, Debug, Default)]
+struct DiscoveryOptions<'a> {
+    operators: &'a [String],
+    excluded_operators: &'a [String],
+    production_only: bool,
+    /// Follow literal `include!("path")` items to files inside the project root.
+    follow_includes: bool,
+    /// Only mutate `#[contractimpl]` entrypoints.
+    entrypoints_only: bool,
+}
+
+/// One `include!(...)` item found in a parsed file.
+enum IncludeRef {
+    Literal(String),
+    NonLiteral,
+}
+
+#[derive(Default)]
+struct IncludeCollector {
+    references: Vec<IncludeRef>,
+    production_only: bool,
+}
+
+impl<'ast> Visit<'ast> for IncludeCollector {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !(self.production_only && node.attrs.iter().any(is_test_only_attr)) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !(self.production_only && node.attrs.iter().any(is_test_only_attr)) {
+            visit::visit_item_fn(self, node);
+        }
+    }
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        let path = &node.mac.path;
+        let is_include = path.is_ident("include")
+            || (path.segments.len() == 2
+                && path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "std" || segment.ident == "core")
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "include"));
+        if is_include {
+            match syn::parse2::<syn::LitStr>(node.mac.tokens.clone()) {
+                Ok(literal) => self.references.push(IncludeRef::Literal(literal.value())),
+                Err(_) => self.references.push(IncludeRef::NonLiteral),
+            }
+        }
+        visit::visit_item_macro(self, node);
+    }
+}
+
+fn collect_includes(file: &syn::File, production_only: bool) -> Vec<IncludeRef> {
+    let mut collector = IncludeCollector {
+        production_only,
+        ..IncludeCollector::default()
+    };
+    collector.visit_file(file);
+    collector.references
+}
+
+struct IncludeContext<'a> {
+    production_only: bool,
+    root: &'a Path,
+    package_dirs: Option<&'a [PathBuf]>,
+    exclusions: &'a GlobSet,
+    entrypoints_only: bool,
+    directives: &'a mut Vec<(PathBuf, usize, usize, String)>,
+    /// Canonical paths already discovered, from the directory walk or an include.
+    visited: std::collections::HashSet<PathBuf>,
+}
+
+/// Discovers files reached by literal `include!` items, conservatively.
+///
+/// Only string-literal paths that resolve (relative to the including file) to a
+/// file inside the project root are followed. Expressions, absolute paths,
+/// missing or external files, and cycles are skipped with a warning; files
+/// already discovered (including the ones the directory walk found) are never
+/// discovered twice. Exclusions and `--package` still apply.
+fn follow_includes(
+    includer: &Path,
+    references: Vec<IncludeRef>,
+    ctx: &mut IncludeContext<'_>,
+    stack: &mut Vec<PathBuf>,
+    mutants: &mut Vec<Mutant>,
+    stats: &mut DiscoveryStats,
+) -> Result<()> {
+    let shown = normalized_report_path(includer.strip_prefix(ctx.root).unwrap_or(includer));
+    for reference in references {
+        let literal = match reference {
+            IncludeRef::Literal(value) => value,
+            IncludeRef::NonLiteral => {
+                diagnostics::warning(&format!(
+                    "include! in {shown} is not followed: only string literal paths are supported"
+                ));
+                continue;
+            }
+        };
+        if Path::new(&literal).is_absolute() {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: absolute paths are not supported"
+            ));
+            continue;
+        }
+        let Some(parent) = includer.parent() else {
+            continue;
+        };
+        let Ok(target) = parent.join(&literal).canonicalize() else {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: file not found"
+            ));
+            continue;
+        };
+        if !target.starts_with(ctx.root) {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: path is outside the project root"
+            ));
+            continue;
+        }
+        if !target.is_file() {
+            continue;
+        }
+        let relative = target
+            .strip_prefix(ctx.root)
+            .unwrap_or(&target)
+            .to_path_buf();
+        let in_ignored_dir = relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(
+                    ".git"
+                        | "target"
+                        | ".soro-mutants-target"
+                        | ".soro-mutants-worktree"
+                        | "mutants.out"
+                        | "node_modules"
+                )
+            )
+        });
+        if in_ignored_dir
+            || ctx.exclusions.is_match(&relative)
+            || (ctx.production_only && is_test_only_path(&relative))
+        {
+            continue;
+        }
+        if let Some(allowed) = ctx.package_dirs {
+            if !allowed.iter().any(|dir| target.starts_with(dir)) {
+                continue;
+            }
+        }
+        if stack.contains(&target) {
+            diagnostics::warning(&format!(
+                "include! of {literal:?} in {shown} is not followed: include cycle"
+            ));
+            continue;
+        }
+        if !ctx.visited.insert(target.clone()) {
+            continue;
+        }
+
+        let source = read_rust_source(&target)?;
+        validate_source_nesting(&source, &target)?;
+        let mut syntax = match syn::parse_file(&source) {
+            Ok(file) => file,
+            Err(_) => {
+                stats.unparsable_files.push(relative);
+                continue;
+            }
+        };
+        stats.files_scanned += 1;
+        let test_ranges = if ctx.production_only {
+            test_only_ranges(&source, &syntax)
+        } else {
+            Vec::new()
+        };
+        ctx.directives
+            .extend(resolve_directives(&source, &relative, &syntax)?);
+        sdk_reexports::normalize_with_external(&mut syntax, &target, ctx.root, ctx.exclusions);
+        let nested = collect_includes(&syntax, ctx.production_only);
+        let mut visitor =
+            SemanticVisitor::new(&source, relative).with_entrypoints_only(ctx.entrypoints_only);
+        visitor.visit_file(&syntax);
+        mutants.extend(visitor.mutants.into_iter().filter(|m| {
+            !test_ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&m.start_byte))
+        }));
+        stats.skipped.extend(visitor.skipped);
+
+        stack.push(target.clone());
+        follow_includes(&target, nested, ctx, stack, mutants, stats)?;
+        stack.pop();
+    }
+    Ok(())
+}
+
+const SUPPRESSED_BY_DIRECTIVE: &str = "source suppression directive";
+const DIRECTIVE_PREFIX: &str = "soro-mutants:";
+
+/// Rejects an operator that is both selected and excluded in one run.
+fn validate_operator_selection(operators: &[String], excluded: &[String]) -> Result<()> {
+    if let Some(operator) = operators.iter().find(|op| excluded.contains(*op)) {
+        bail!(
+            "operator {operator} is both selected with --operator and excluded with --exclude-operator; remove one of the two"
+        );
+    }
+    Ok(())
+}
+
+/// Stable label for cache identity and reports: sorted, deduplicated operator
+/// IDs, then any exclusions and the production-only profile. A single
+/// --operator with no other options yields the same label as before.
+fn selection_identity(
+    operators: &[String],
+    excluded: &[String],
+    production_only: bool,
+) -> Option<String> {
+    use std::collections::BTreeSet;
+
+    let selected: BTreeSet<&str> = operators.iter().map(String::as_str).collect();
+    let excluded_ids: BTreeSet<&str> = excluded.iter().map(String::as_str).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !selected.is_empty() {
+        parts.push(selected.into_iter().collect::<Vec<_>>().join(","));
+    }
+    if !excluded_ids.is_empty() {
+        parts.push(format!(
+            "exclude-operator={}",
+            excluded_ids.into_iter().collect::<Vec<_>>().join(",")
+        ));
+    }
+    if production_only {
+        parts.push("production-only".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+/// Test-only files: `tests/` or `test/` directories, `tests.rs`, `test.rs`,
+/// and `*_test.rs` / `*_tests.rs` files.
+fn is_test_only_path(relative: &Path) -> bool {
+    let in_test_dir = relative
+        .components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some("tests" | "test")));
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    in_test_dir
+        || file_name == "tests.rs"
+        || file_name == "test.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+}
+
+fn is_test_only_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if attr.path().is_ident("cfg") {
+        if let syn::Meta::List(list) = &attr.meta {
+            return list.tokens.to_string() == "test";
+        }
+    }
+    false
+}
+
+/// Byte ranges of test-only modules and functions, including nested items.
+fn test_only_ranges(source: &str, file: &syn::File) -> Vec<(usize, usize)> {
+    use syn::spanned::Spanned;
+    struct TestRanges<'a> {
+        source: &'a str,
+        ranges: Vec<(usize, usize)>,
+    }
+    impl<'ast> Visit<'ast> for TestRanges<'_> {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
+            } else {
+                visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
+            } else {
+                visit::visit_item_fn(self, item);
+            }
+        }
+    }
+    let mut visitor = TestRanges {
+        source,
+        ranges: Vec::new(),
+    };
+    visitor.visit_file(file);
+    visitor.ranges
+}
+
+/// Parses `allow(OPERATOR) reason: TEXT` after the directive prefix.
+fn parse_directive_operator(body: &str) -> std::result::Result<String, String> {
+    let rest = body
+        .strip_prefix("allow(")
+        .ok_or("expected allow(OPERATOR) reason: TEXT")?;
+    let (id, rest) = rest
+        .split_once(')')
+        .ok_or("missing ')' after the operator ID")?;
+    let operator = parse_operator(id.trim())?;
+    let reason = rest
+        .trim_start()
+        .strip_prefix("reason:")
+        .ok_or("a 'reason: TEXT' clause is mandatory")?;
+    if reason.trim().is_empty() {
+        return Err("the reason text must not be empty".to_owned());
+    }
+    Ok(operator)
+}
+
+/// Collects `// soro-mutants: allow(OPERATOR) reason: TEXT` line comments.
+/// Each directive targets the next non-blank, non-comment line. Returns
+/// (target line, operator) pairs; malformed directives are errors.
+fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(usize, String)>> {
+    if !source.contains(DIRECTIVE_PREFIX) {
+        return Ok(Vec::new());
+    }
+    // Mask literal spans before scanning comments so strings cannot imitate
+    // either line comments or nested block-comment delimiters.
+    fn mask_literals(
+        source: &str,
+        stream: proc_macro2::TokenStream,
+        masked: &mut [u8],
+    ) -> Result<()> {
+        for token in stream {
+            match token {
+                proc_macro2::TokenTree::Literal(literal) => {
+                    let (start, end, _) = span_to_offsets(source, literal.span())
+                        .ok_or_else(|| anyhow::anyhow!("cannot resolve literal span"))?;
+                    for byte in &mut masked[start..end] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    mask_literals(source, group.stream(), masked)?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let tokens = source
+        .parse::<proc_macro2::TokenStream>()
+        .map_err(|error| anyhow::anyhow!("cannot tokenize {}: {error}", relative.display()))?;
+    let mut masked = source.as_bytes().to_vec();
+    mask_literals(source, tokens, &mut masked)?;
+    let mut code = source.as_bytes().to_vec();
+    let mut comment_lines = std::collections::HashSet::new();
+    let mut depth = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+    while index < masked.len() {
+        if masked[index] == b'\n' {
+            line += 1;
+            line_start = index + 1;
+            index += 1;
+            continue;
+        }
+        let next = masked.get(index + 1).copied();
+        if depth == 0 && masked[index] == b'/' && next == Some(b'/') {
+            if masked[line_start..index]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+            {
+                comment_lines.insert(line);
+            }
+            while index < masked.len() && masked[index] != b'\n' {
+                code[index] = b' ';
+                index += 1;
+            }
+        } else if masked[index] == b'/' && next == Some(b'*') {
+            depth += 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else if depth > 0 && masked[index] == b'*' && next == Some(b'/') {
+            depth -= 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else {
+            if depth > 0 {
+                code[index] = b' ';
+            }
+            index += 1;
+        }
+    }
+    let code = String::from_utf8(code)
+        .map_err(|error| anyhow::anyhow!("invalid comment boundaries: {error}"))?;
+    let code_lines: Vec<&str> = code.lines().collect();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut directives = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !comment_lines.contains(&(index + 1)) {
+            continue;
+        }
+        let Some(comment) = line.trim_start().strip_prefix("//") else {
+            continue;
+        };
+        let Some(body) = comment.trim_start().strip_prefix(DIRECTIVE_PREFIX) else {
+            continue;
+        };
+        let location = format!("{}:{}", relative.display(), index + 1);
+        let operator = match parse_directive_operator(body.trim_start()) {
+            Ok(operator) => operator,
+            Err(reason) => bail!("{location}: malformed soro-mutants directive: {reason}"),
+        };
+        let target = code_lines
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, next)| {
+                let next = next.trim();
+                !next.is_empty()
+            })
+            .map(|(target_index, _)| target_index + 1);
+        match target {
+            Some(target) => directives.push((target, operator)),
+            None => bail!("{location}: soro-mutants directive is not followed by a statement"),
+        }
+    }
+    Ok(directives)
+}
+
+/// Resolves each directive to the entire following statement, including multiline calls.
+fn resolve_directives(
+    source: &str,
+    file: &Path,
+    syntax: &syn::File,
+) -> Result<Vec<(PathBuf, usize, usize, String)>> {
+    use syn::spanned::Spanned;
+    struct Statements<'a> {
+        source: &'a str,
+        ranges: Vec<(usize, usize, usize)>,
+    }
+    impl<'ast> Visit<'ast> for Statements<'_> {
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            if let Some((start, end, span)) = span_to_offsets(self.source, stmt.span()) {
+                self.ranges.push((span.line, start, end));
+            }
+            visit::visit_stmt(self, stmt);
+        }
+    }
+    let mut statements = Statements {
+        source,
+        ranges: Vec::new(),
+    };
+    statements.visit_file(syntax);
+    parse_suppression_directives(source, file)?
+        .into_iter()
+        .map(|(line, operator)| {
+            let (_, start, end) = statements
+                .ranges
+                .iter()
+                .filter(|(start_line, _, _)| *start_line == line)
+                .min_by_key(|(_, start, end)| (*start, std::cmp::Reverse(end - start)))
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}:{line}: directive must precede a Rust statement",
+                        file.display()
+                    )
+                })?;
+            Ok((file.to_path_buf(), start, end, operator))
+        })
+        .collect()
+}
+
+fn apply_suppression_directives(
+    mutants: Vec<Mutant>,
+    directives: &[(PathBuf, usize, usize, String)],
+) -> (Vec<Mutant>, Vec<SuppressedMutant>) {
+    let mut retained = Vec::with_capacity(mutants.len());
+    let mut suppressed = Vec::new();
+    for mutant in mutants {
+        let directed = directives.iter().any(|(file, start, end, operator)| {
+            *file == mutant.file
+                && (*start..*end).contains(&mutant.start_byte)
+                && *operator == mutant.operator
+        });
+        if directed {
+            suppressed.push(SuppressedMutant {
+                operator: mutant.operator,
+                reason: SUPPRESSED_BY_DIRECTIVE,
+            });
+        } else {
+            retained.push(mutant);
+        }
+    }
+    (retained, suppressed)
+}
+
 fn discover_mutants_with_suppressions(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<(Vec<Mutant>, Vec<SuppressedMutant>)> {
     let discovery = discover_mutants_detailed(
@@ -5560,17 +7517,160 @@ struct DiscoveryStats {
     unparsable_files: Vec<PathBuf>,
     /// Mutants found before operator/file/function filters and suppression.
     candidates: usize,
+    /// Sink-like calls that produced no mutant, after `--file`/`--function`
+    /// selection, in deterministic order (#371).
+    skipped: Vec<SkippedCandidate>,
+}
+
+/// Why a call that looks like a supported Soroban sink produced no mutant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkipReason {
+    /// The receiver is not a simple binding or a recognized `env`/client
+    /// chain, e.g. `self.admin.require_auth()` or `get_admin(&e).require_auth()`.
+    UnsupportedReceiver,
+    /// The receiver is a simple binding, but nothing in the function proves
+    /// its Soroban type (an untyped or lookalike `Address`, token client,
+    /// `Env`, or event struct).
+    MissingTypeEvidence,
+    /// The method name matches, but the argument count is not a supported
+    /// shape for it (e.g. `transfer` with two arguments).
+    UnsupportedShape,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnsupportedReceiver => "unsupported receiver",
+            Self::MissingTypeEvidence => "missing type evidence",
+            Self::UnsupportedShape => "unsupported shape",
+        }
+    }
+}
+
+/// One skipped sink-like call. Carries no source text by design.
+#[derive(Clone, Debug, Serialize)]
+struct SkippedCandidate {
+    #[serde(serialize_with = "serialize_portable_path")]
+    file: PathBuf,
+    function: Option<String>,
+    line: usize,
+    column: usize,
+    method: String,
+    reason: SkipReason,
+}
+
+/// Method names that some operator recognizes, with the argument counts it
+/// supports. Calls with any other name are never reported as skipped.
+fn supported_sink_arities(method: &str) -> Option<&'static [usize]> {
+    match method {
+        "require_auth" => Some(&[0]),
+        "require_auth_for_args" => Some(&[1]),
+        "transfer" | "invoke_contract" => Some(&[3]),
+        "approve" | "transfer_from" => Some(&[4]),
+        "allowance" => Some(&[2]),
+        "burn_from" => Some(&[3]),
+        // Typed events take `&env`; `env.events().publish(topics, data)` two.
+        "publish" => Some(&[1, 2]),
+        // Instance storage takes two arguments, keyed storage three.
+        "extend_ttl" => Some(&[2, 3]),
+        _ => None,
+    }
+}
+
+/// `SkipReason` counts in a fixed order, every reason always present.
+#[derive(Serialize)]
+struct SkippedCounts {
+    unsupported_receiver: usize,
+    missing_type_evidence: usize,
+    unsupported_shape: usize,
+}
+
+impl SkippedCounts {
+    fn of(skipped: &[SkippedCandidate]) -> Self {
+        let count = |reason| skipped.iter().filter(|c| c.reason == reason).count();
+        Self {
+            unsupported_receiver: count(SkipReason::UnsupportedReceiver),
+            missing_type_evidence: count(SkipReason::MissingTypeEvidence),
+            unsupported_shape: count(SkipReason::UnsupportedShape),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkippedReport<'a> {
+    total: usize,
+    counts: SkippedCounts,
+    candidates: &'a [SkippedCandidate],
+}
+
+impl<'a> SkippedReport<'a> {
+    fn new(skipped: &'a [SkippedCandidate]) -> Self {
+        Self {
+            total: skipped.len(),
+            counts: SkippedCounts::of(skipped),
+            candidates: skipped,
+        }
+    }
+}
+
+fn print_skipped(report: &mut dyn Write, skipped: &[SkippedCandidate]) -> Result<()> {
+    let counts = SkippedCounts::of(skipped);
+    writeln!(
+        report,
+        "Skipped candidates: {} (unsupported receiver: {}, missing type evidence: {}, unsupported shape: {})",
+        skipped.len(),
+        counts.unsupported_receiver,
+        counts.missing_type_evidence,
+        counts.unsupported_shape
+    )?;
+    for candidate in skipped {
+        writeln!(
+            report,
+            "  {}:{}:{} {} in {}: {}",
+            normalized_report_path(&candidate.file),
+            candidate.line,
+            candidate.column,
+            candidate.method,
+            candidate.function.as_deref().unwrap_or("<no function>"),
+            candidate.reason.label()
+        )?;
+    }
+    Ok(())
 }
 
 fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<Discovery> {
+    discover_mutants_with_options(
+        root,
+        package_dirs,
+        operator,
+        file_filter,
+        function_filter,
+        exclusions,
+        DiscoveryOptions::default(),
+    )
+}
+
+fn discover_mutants_with_options(
+    root: &Path,
+    package_dirs: Option<&[PathBuf]>,
+    operator: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
+    exclusions: &GlobSet,
+    options: DiscoveryOptions<'_>,
+) -> Result<Discovery> {
     let mut stats = DiscoveryStats::default();
+    let mut visited_files = std::collections::HashSet::new();
+    let mut pending_includes: Vec<(PathBuf, Vec<IncludeRef>)> = Vec::new();
+    let mut directives = Vec::new();
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -5607,6 +7707,11 @@ fn discover_mutants_detailed(
             continue;
         }
 
+        if options.production_only
+            && is_test_only_path(entry.path().strip_prefix(&root).unwrap_or(entry.path()))
+        {
+            continue;
+        }
         let source = read_rust_source(entry.path())?;
         validate_source_nesting(&source, entry.path())?;
         let relative = entry
@@ -5615,7 +7720,7 @@ fn discover_mutants_detailed(
             .unwrap_or(entry.path())
             .to_path_buf();
         let mut syntax = match syn::parse_file(&source) {
-            Ok(file) => file,
+            Ok(syntax) => syntax,
             Err(_) => {
                 stats.unparsable_files.push(relative);
                 continue;
@@ -5623,36 +7728,147 @@ fn discover_mutants_detailed(
         };
         stats.files_scanned += 1;
 
-        // Resolve only explicit local pub use soroban_sdk re-exports inside
-        // this parsed file. Never consult other modules, crates, or glob imports.
-        sdk_reexports::normalize(&mut syntax);
-        let mut visitor = SemanticVisitor::new(&source, relative);
+        let test_ranges = if options.production_only {
+            test_only_ranges(&source, &syntax)
+        } else {
+            Vec::new()
+        };
+        directives.extend(resolve_directives(&source, &relative, &syntax)?);
+
+        // Resolve explicit SDK re-exports in this file and eligible sibling modules.
+        sdk_reexports::normalize_with_external(&mut syntax, entry.path(), &root, exclusions);
+        let mut visitor =
+            SemanticVisitor::new(&source, relative).with_entrypoints_only(options.entrypoints_only);
         visitor.visit_file(&syntax);
-        mutants.extend(visitor.mutants);
+        mutants.extend(visitor.mutants.into_iter().filter(|m| {
+            !test_ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&m.start_byte))
+        }));
+        stats.skipped.extend(visitor.skipped);
+        if options.follow_includes {
+            if let Ok(canonical) = entry.path().canonicalize() {
+                visited_files.insert(canonical.clone());
+                pending_includes.push((
+                    canonical,
+                    collect_includes(&syntax, options.production_only),
+                ));
+            }
+        }
     }
 
+    if options.follow_includes {
+        // Sorted so warnings and traversal never depend on directory order.
+        pending_includes.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut context = IncludeContext {
+            root: &root,
+            package_dirs,
+            exclusions,
+            entrypoints_only: options.entrypoints_only,
+            production_only: options.production_only,
+            directives: &mut directives,
+            visited: visited_files,
+        };
+        for (includer, references) in pending_includes {
+            let mut stack = vec![includer.clone()];
+            follow_includes(
+                &includer,
+                references,
+                &mut context,
+                &mut stack,
+                &mut mutants,
+                &mut stats,
+            )?;
+        }
+    }
+
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        file_filter,
+        function_filter,
+        &directives,
+        (options.operators, options.excluded_operators),
+    ))
+}
+
+/// Parses one source file and returns its unfiltered candidate mutants.
+fn recognize_source(source: &str, file: &Path) -> syn::Result<Vec<Mutant>> {
+    let mut syntax = syn::parse_file(source)?;
+    // Resolve only explicit local pub use soroban_sdk re-exports inside
+    // this parsed file. Never consult other modules, crates, or glob imports.
+    sdk_reexports::normalize(&mut syntax);
+    let mut visitor = SemanticVisitor::new(source, file.to_path_buf());
+    visitor.visit_file(&syntax);
+    Ok(visitor.mutants)
+}
+
+/// Applies filters, suppression, ordering, and ID assignment.
+fn finish_discovery(
+    mut mutants: Vec<Mutant>,
+    mut stats: DiscoveryStats,
+    operator: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
+    directives: &[(PathBuf, usize, usize, String)],
+    (operators, excluded_operators): (&[String], &[String]),
+) -> Discovery {
     stats.candidates = mutants.len();
+    if !operators.is_empty() {
+        mutants.retain(|m| operators.contains(&m.operator));
+    }
+    mutants.retain(|m| !excluded_operators.contains(&m.operator));
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
     }
-    if let Some(file_filter) = file_filter {
-        let normalized = file_filter.replace('\\', "/");
+    // #369: repeated selectors are a union within their group (`--file a
+    // --file b` keeps mutants in either file) and groups intersect (a mutant
+    // must also match one `--function`). A mutant matching several selectors
+    // is kept once, so overlapping or duplicate selectors never duplicate it.
+    if !file_filter.is_empty() {
+        let normalized: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
         mutants.retain(|m| {
-            m.file
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with(&normalized)
+            let file = m.file.to_string_lossy().replace('\\', "/");
+            normalized
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str()))
         });
     }
-    if let Some(function_filter) = function_filter {
+    if !function_filter.is_empty() {
         mutants.retain(|m| {
-            m.function
-                .as_deref()
-                .is_some_and(|name| function_name_matches(name, function_filter))
+            m.function.as_deref().is_some_and(|name| {
+                function_filter
+                    .iter()
+                    .any(|filter| function_name_matches(name, filter))
+            })
         });
     }
 
-    let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
+    // Skipped candidates honor the same file and function selectors as
+    // mutants; they have no operator, so `--operator` does not apply.
+    let normalized_files: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
+    stats.skipped.retain(|candidate| {
+        let file = candidate.file.to_string_lossy().replace('\\', "/");
+        (normalized_files.is_empty()
+            || normalized_files
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str())))
+            && (function_filter.is_empty()
+                || candidate.function.as_deref().is_some_and(|name| {
+                    function_filter
+                        .iter()
+                        .any(|filter| function_name_matches(name, filter))
+                }))
+    });
+    stats.skipped.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.method, a.reason)
+            .cmp(&(&b.file, b.line, b.column, &b.method, b.reason))
+    });
+
+    let (mutants, mut suppressed) = apply_suppression_directives(mutants, directives);
+    let (mut mutants, equivalent) = suppress_equivalent_mutants(mutants);
+    suppressed.extend(equivalent);
 
     // Total ordering must never inherit WalkDir's filesystem-dependent traversal order.
     // Keep the first four keys stable: IDs and shard assignments depend on them.
@@ -5663,11 +7879,49 @@ fn discover_mutants_detailed(
     }
 
     stats.unparsable_files.sort();
-    Ok(Discovery {
+    Discovery {
         mutants,
         suppressed,
         stats,
-    })
+    }
+}
+
+/// Discovers mutants in Rust source read from `input`.
+///
+/// `filename` only labels the results. No file is opened and no process is run.
+fn discover_stdin_source(
+    input: impl Read,
+    filename: &Path,
+    operator: Option<&str>,
+    function_filter: Option<&str>,
+) -> Result<Discovery> {
+    let source = parser::read_bounded_source(input, filename).map_err(anyhow::Error::msg)?;
+    validate_source_nesting(&source, filename)?;
+    let mutants = recognize_source(&source, filename).map_err(|error| {
+        let position = error.span().start();
+        anyhow::anyhow!(
+            "cannot parse {}:{}:{}: {error}",
+            filename.display(),
+            position.line,
+            position.column + 1
+        )
+    })?;
+    let stats = DiscoveryStats {
+        files_scanned: 1,
+        ..DiscoveryStats::default()
+    };
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        &[],
+        &function_filter
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        &resolve_directives(&source, filename, &syn::parse_file(&source)?)?,
+        (&[], &[]),
+    ))
 }
 
 /// Names bound anywhere in a function body (let, closure, match and loop
@@ -6221,11 +8475,6 @@ fn is_soroban_events_receiver(expr: &Expr, env_params: &[String]) -> bool {
     }
 }
 
-fn source_for_span(source: &str, span: Span) -> Option<&str> {
-    let (start, end, _) = span_to_offsets(source, span)?;
-    source.get(start..end)
-}
-
 fn swapped_transfer_replacement(source: &str, node: &ExprMethodCall) -> Option<String> {
     let receiver = source_for_span(source, node.receiver.span())?;
     let mut args = node.args.iter();
@@ -6252,59 +8501,13 @@ fn receiver_ident(expr: &Expr) -> Option<String> {
             .map(|segment| segment.ident.to_string()),
         Expr::Reference(reference) => receiver_ident(&reference.expr),
         Expr::Paren(paren) => receiver_ident(&paren.expr),
-        _ => None,
-    }
-}
-
-fn span_to_offsets(source: &str, span: Span) -> Option<(usize, usize, SourceSpan)> {
-    let start = span.start();
-    let end = span.end();
-    let start_byte = line_column_to_offset(source, start.line, start.column)?;
-    let end_byte = line_column_to_offset(source, end.line, end.column)?;
-
-    // proc-macro2 line/column positions count Unicode scalar values. The
-    // mutation engine uses UTF-8 byte offsets instead; report byte columns
-    // explicitly so all consumers see one stable, documented convention.
-    source.get(start_byte..end_byte)?;
-    let first_on_start_line = line_column_to_offset(source, start.line, 0)?;
-    let first_on_end_line = line_column_to_offset(source, end.line, 0)?;
-    Some((
-        start_byte,
-        end_byte,
-        SourceSpan {
-            line: start.line,
-            column: start_byte - first_on_start_line + 1,
-            end_line: end.line,
-            end_column: end_byte - first_on_end_line + 1,
-        },
-    ))
-}
-
-fn line_column_to_offset(source: &str, target_line: usize, target_column: usize) -> Option<usize> {
-    if target_line == 0 {
-        return None;
-    }
-
-    let mut offset = 0usize;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let line_number = index + 1;
-        if line_number == target_line {
-            // Span columns count Unicode characters. Convert the character
-            // boundary to its byte index before slicing source.
-            return line
-                .char_indices()
-                .map(|(byte, _)| byte)
-                .chain(std::iter::once(line.len()))
-                .nth(target_column)
-                .map(|byte| offset + byte);
+        // `(*client)` reaches the same binding. The receiver is still matched
+        // by name against known typed bindings, so a deref of an unknown smart
+        // pointer (`*boxed`) is never recognized.
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_ident(&unary.expr)
         }
-        offset += line.len();
-    }
-
-    if target_line == source.lines().count() + 1 && target_column == 0 {
-        Some(source.len())
-    } else {
-        None
+        _ => None,
     }
 }
 
@@ -6462,8 +8665,9 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     let parallel = parallel_target_root(root, target_dir);
     let base = target_dir_base(root, target_dir);
     let progress = base.join("progress.json");
+    let progress_lock = lock_path_for(&progress);
     let identity = base.join("cache-identity.json");
-    let result_cache = result_cache_path(&base);
+    let result_cache = ResultCache::path_in(&base);
     let target_root = baseline.parent().unwrap_or(root);
     reject_cleanup_symlink(&scratch)?;
     reject_cleanup_symlink(target_root)?;
@@ -6487,7 +8691,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     // Determine this without mutating anything, so a dry run is accurate.
     if target_dir.is_none() {
         let default_root = root.join(".soro-mutants-target");
-        if default_root.is_dir() {
+        if default_root.is_dir() && !progress_lock.exists() {
             let entries = fs::read_dir(&default_root)
                 .with_context(|| format!("failed to inspect {}", default_root.display()))?
                 .collect::<std::io::Result<Vec<_>>>()?;
@@ -6499,6 +8703,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
                             | "mutants-shared"
                             | "mutants-parallel"
                             | "progress.json"
+                            | "progress.json.lock"
                             | "cache-identity.json"
                             | "result-cache.json"
                     )
@@ -6517,6 +8722,15 @@ fn clean_generated_state(
     target_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<PathBuf>> {
+    let default_progress = target_dir_base(root, target_dir).join("progress.json");
+    let lock_path = lock_path_for(&default_progress);
+    // Never unlink a Unix lock inode: another process could then acquire a new
+    // inode at the same path while this lock is still held.
+    let _progress_lock = if !dry_run && lock_path.exists() {
+        Some(ProgressLock::acquire(&default_progress)?)
+    } else {
+        None
+    };
     let paths = managed_cleanup_paths(root, target_dir)?;
     if !dry_run {
         for path in &paths {
@@ -6552,6 +8766,9 @@ struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
     test_command: &'a str,
     failure_log_dir: Option<&'a Path>,
+    /// Explicit `--compile-command` override, if any (#320). When `None`,
+    /// each mutant's compile gate is inferred from `test_command` as before.
+    compile_command: Option<&'a str>,
     timeouts: Timeouts,
     /// The user's `--target-dir`, if any; Soro Mutants derives its caches from it.
     target_dir: Option<&'a Path>,
@@ -6559,13 +8776,24 @@ struct ExecutionSettings<'a> {
     scratch_root: &'a Path,
     jobs: usize,
     timing: bool,
+    /// Overall wall-clock budget in seconds for the execution phase (`None`
+    /// runs every mutant to completion).
+    run_budget: Option<u64>,
+    /// `--fail-fast`: stop scheduling after the first surviving mutant.
+    fail_fast: bool,
+    /// Extra test-command attempts allowed per mutant (`--test-retries`).
+    retries: u16,
 }
 
-/// Execute every mutant and return their outcomes in input order.
+/// Execute mutants and return their outcomes in input order.
 ///
 /// `on_result` is called on the calling thread, in input order, as soon as the
 /// next outcome in sequence is available. Output is therefore identical for
 /// serial and parallel runs, independent of worker completion order.
+///
+/// Each slot holds `Some(execution)` for every mutant that ran. With
+/// `fail_fast`, scheduling stops after the first surviving mutant and the
+/// remaining slots stay `None`; without it, a `None` slot is an error.
 ///
 /// With `jobs == 1` the historical serial layout is used: one scratch worktree
 /// at `.soro-mutants-worktree` and the shared `mutants-shared` Cargo cache.
@@ -6573,17 +8801,24 @@ struct ExecutionSettings<'a> {
 /// `.soro-mutants-worktree/worker-N` and its own Cargo target directory under
 /// `mutants-parallel/worker-N`, so concurrent mutants never share source files
 /// or build output, and no worker can write to the baseline cache.
+///
+/// When `--run-budget` elapses, no further mutant is scheduled: in-flight
+/// mutants finish and every already-reported outcome stays checkpointed. The
+/// corresponding slots of unscheduled mutants are returned as `None`.
 fn execute_mutants(
     root: &Path,
     mutants: &[Mutant],
     settings: &ExecutionSettings<'_>,
     on_result: &mut dyn FnMut(&Mutant, &Outcome) -> Result<()>,
-) -> Result<Vec<MutantExecution>> {
+) -> Result<Vec<Option<MutantExecution>>> {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
 
+    let deadline = settings
+        .run_budget
+        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
     let (baseline_target, serial_target) = target_dirs(root, settings.target_dir);
     let mut ignored = soro_target_base(root, settings.target_dir)
         .into_iter()
@@ -6600,23 +8835,39 @@ fn execute_mutants(
 
     if workers <= 1 {
         let scratch = settings.scratch_root.to_path_buf();
-        let mut executions = Vec::with_capacity(mutants.len());
-        for mutant in mutants {
+        let mut executions: Vec<Option<MutantExecution>> = vec![None; mutants.len()];
+        for (index, mutant) in mutants.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             let execution = execute_mutant(
                 root,
                 mutant,
                 settings.test_dir,
                 settings.test_command,
                 settings.failure_log_dir,
+                settings.compile_command,
                 settings.timeouts,
                 &scratch,
                 settings.scratch_root,
                 &serial_target,
                 &ignored,
                 settings.timing,
+                settings.retries,
             )?;
             on_result(mutant, &execution.outcome)?;
-            executions.push(execution);
+            let stop_after_survivor =
+                settings.fail_fast && matches!(execution.outcome, Outcome::Survived);
+            executions[index] = Some(execution);
+            if stop_after_survivor {
+                break;
+            }
+        }
+        if !settings.fail_fast
+            && settings.run_budget.is_none()
+            && executions.iter().any(Option::is_none)
+        {
+            bail!("mutant execution ended without an outcome");
         }
         return Ok(executions);
     }
@@ -6647,6 +8898,9 @@ fn execute_mutants(
             let (next, stop, ignored) = (&next, &stop, &ignored);
             scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::SeqCst);
                     let Some(mutant) = mutants.get(index) else {
                         break;
@@ -6657,15 +8911,19 @@ fn execute_mutants(
                         settings.test_dir,
                         settings.test_command,
                         settings.failure_log_dir,
+                        settings.compile_command,
                         settings.timeouts,
                         scratch,
                         settings.scratch_root,
                         target,
                         ignored,
                         settings.timing,
+                        settings.retries,
                     );
                     let failed = result.is_err();
-                    if failed {
+                    let survivor = settings.fail_fast
+                        && matches!(&result, Ok(execution) if matches!(execution.outcome, Outcome::Survived));
+                    if failed || survivor {
                         stop.store(true, Ordering::SeqCst);
                     }
                     if sender.send((index, result)).is_err() || failed {
@@ -6715,10 +8973,10 @@ fn execute_mutants(
         return Err(error);
     }
     cleanup?;
-    slots
-        .into_iter()
-        .map(|slot| slot.context("parallel mutant execution ended without an outcome"))
-        .collect()
+    if !settings.fail_fast && settings.run_budget.is_none() && slots.iter().any(Option::is_none) {
+        bail!("parallel mutant execution ended without an outcome");
+    }
+    Ok(slots)
 }
 
 /// The Soro Mutants cache base when it lives inside the project root. It is
@@ -6737,12 +8995,14 @@ fn execute_mutant(
     test_dir: Option<&Path>,
     test_command: &str,
     failure_log_dir: Option<&Path>,
+    compile_command: Option<&str>,
     timeouts: Timeouts,
     scratch: &Path,
     scratch_root: &Path,
     target_dir: &Path,
     ignored: &[PathBuf],
     timing: bool,
+    retries: u16,
 ) -> Result<MutantExecution> {
     let total_started = Instant::now();
 
@@ -6755,15 +9015,32 @@ fn execute_mutant(
     copy_project(root, scratch, ignored)?;
     apply_mutant(scratch, mutant)?;
 
-    let result = (|| -> Result<(Outcome, Option<u64>, Option<u64>)> {
+    let result = (|| -> Result<MutantExecution> {
         let scratch_cwd = test_dir
             .map(|dir| scratch.join(dir))
             .unwrap_or_else(|| scratch.to_path_buf());
 
+        let build = |outcome: Outcome,
+                     timeout_phase: Option<TimeoutPhase>,
+                     failure_reason: Option<String>,
+                     retry: Option<RetryMetadata>,
+                     compile_ms: Option<u64>,
+                     test_ms: Option<u64>| MutantExecution {
+            outcome,
+            timing: timing.then(|| MutantTiming {
+                total_ms: duration_ms(total_started.elapsed()),
+                compile_ms,
+                test_ms,
+            }),
+            timeout_phase,
+            failure_reason,
+            retry,
+        };
+
         let mut compile_ms = None;
-        if let Some(compile_command) = compile_command_for(test_command) {
+        if let Some(compile_command) = effective_compile_command(compile_command, test_command) {
             let compile_started = Instant::now();
-            let compile_result = run_process(
+            let (compile_result, compile_kind) = run_process(
                 &scratch_cwd,
                 &compile_command,
                 timeouts.compile,
@@ -6774,27 +9051,122 @@ fn execute_mutant(
                 compile_ms = Some(duration_ms(compile_started.elapsed()));
             }
             match compile_result {
-                ProcessResult::Failed => return Ok((Outcome::Unviable, compile_ms, None)),
-                ProcessResult::Timeout => return Ok((Outcome::Timeout, compile_ms, None)),
+                ProcessResult::Failed => {
+                    // Non-kill outcome: record the structured, non-secret reason.
+                    let reason = compile_kind
+                        .unwrap_or(ProcessFailureKind::Compile)
+                        .label()
+                        .to_owned();
+                    return Ok(build(
+                        Outcome::Unviable,
+                        None,
+                        Some(reason),
+                        None,
+                        compile_ms,
+                        None,
+                    ));
+                }
+                ProcessResult::Timeout => {
+                    return Ok(build(
+                        Outcome::Timeout,
+                        Some(TimeoutPhase::Compile),
+                        None,
+                        None,
+                        compile_ms,
+                        None,
+                    ));
+                }
                 ProcessResult::Passed => {}
             }
         }
 
         let test_started = Instant::now();
-        let test_result = run_process(
-            &scratch_cwd,
-            test_command,
-            timeouts.test,
-            target_dir,
-            failure_log_dir.map(|dir| (dir, mutant.id.as_str(), "test")),
-        )?;
-        let test_ms = timing.then(|| duration_ms(test_started.elapsed()));
-        let outcome = match test_result {
-            ProcessResult::Passed => Outcome::Survived,
-            ProcessResult::Failed => Outcome::Killed,
-            ProcessResult::Timeout => Outcome::Timeout,
-        };
-        Ok((outcome, compile_ms, test_ms))
+        let max_attempts = u32::from(retries) + 1;
+        let mut attempts = 0u32;
+        let mut failed_kinds: Vec<ProcessFailureKind> = Vec::new();
+        loop {
+            attempts += 1;
+            let (test_result, test_kind) = run_process(
+                &scratch_cwd,
+                test_command,
+                timeouts.test,
+                target_dir,
+                failure_log_dir.map(|dir| (dir, mutant.id.as_str(), "test")),
+            )?;
+            match test_result {
+                ProcessResult::Passed => {
+                    let retry = (attempts > 1).then(|| RetryMetadata {
+                        attempts,
+                        flaky: true,
+                        inconsistent: kinds_disagree(&failed_kinds),
+                    });
+                    return Ok(build(
+                        Outcome::Survived,
+                        None,
+                        None,
+                        retry,
+                        compile_ms,
+                        Some(duration_ms(test_started.elapsed())),
+                    ));
+                }
+                ProcessResult::Timeout => {
+                    let retry = (attempts > 1).then(|| RetryMetadata {
+                        attempts,
+                        flaky: false,
+                        inconsistent: kinds_disagree(&failed_kinds),
+                    });
+                    return Ok(build(
+                        Outcome::Timeout,
+                        Some(TimeoutPhase::Test),
+                        None,
+                        retry,
+                        compile_ms,
+                        Some(duration_ms(test_started.elapsed())),
+                    ));
+                }
+                ProcessResult::Failed => {
+                    let kind = test_kind.unwrap_or(ProcessFailureKind::Test);
+                    if kind.is_infrastructure() {
+                        // Never promote launch/signal failures to KILLED and
+                        // never retry them; surface the structured reason.
+                        let retry = (attempts > 1).then(|| {
+                            let mut kinds = failed_kinds.clone();
+                            kinds.push(kind);
+                            RetryMetadata {
+                                attempts,
+                                flaky: false,
+                                inconsistent: kinds_disagree(&kinds),
+                            }
+                        });
+                        return Ok(build(
+                            Outcome::Unviable,
+                            None,
+                            Some(kind.label().to_owned()),
+                            retry,
+                            compile_ms,
+                            Some(duration_ms(test_started.elapsed())),
+                        ));
+                    }
+                    failed_kinds.push(kind);
+                    if attempts >= max_attempts {
+                        let retry = (attempts > 1).then(|| RetryMetadata {
+                            attempts,
+                            flaky: false,
+                            inconsistent: kinds_disagree(&failed_kinds),
+                        });
+                        return Ok(build(
+                            Outcome::Killed,
+                            None,
+                            None,
+                            retry,
+                            compile_ms,
+                            Some(duration_ms(test_started.elapsed())),
+                        ));
+                    }
+                    // Opt-in repeat: run the test command again before deciding.
+                }
+            }
+        }
     })();
 
     let cleanup_result = if scratch.exists() {
@@ -6807,15 +9179,15 @@ fn execute_mutant(
     match (result, cleanup_result) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Ok((outcome, compile_ms, test_ms)), Ok(())) => Ok(MutantExecution {
-            outcome,
-            timing: timing.then(|| MutantTiming {
-                total_ms: duration_ms(total_started.elapsed()),
-                compile_ms,
-                test_ms,
-            }),
-        }),
+        (Ok(execution), Ok(())) => Ok(execution),
     }
+}
+
+/// Whether failed attempts recorded more than one failure classification.
+fn kinds_disagree(kinds: &[ProcessFailureKind]) -> bool {
+    kinds
+        .first()
+        .is_some_and(|first| kinds.iter().any(|kind| kind != first))
 }
 
 /// Preserve the original I/O error while explaining a filesystem path-length failure.
@@ -6919,6 +9291,123 @@ fn copy_wasm_fixtures(root: &Path, destination: &Path, ignored: &[PathBuf]) -> R
     Ok(())
 }
 
+/// Split simple shell commands into words, respecting quotes and separators.
+/// Opaque wrappers remain opaque: only direct Cargo invocations are checked.
+fn package_scope_commands(command: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_some() {
+            word.push(ch);
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') && !words.is_empty() {
+                commands.push(std::mem::take(&mut words));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
+}
+
+fn validate_package_scope(
+    package: &[String],
+    test_command: &str,
+    root: &Path,
+    test_dir: Option<&Path>,
+) -> Result<()> {
+    use std::collections::BTreeSet;
+    let selected: BTreeSet<&str> = package.iter().map(String::as_str).collect();
+    let selected_list = selected.iter().copied().collect::<Vec<_>>().join(", ");
+    let mut changed_dir = false;
+    for words in package_scope_commands(test_command) {
+        let mut index = 0;
+        if words.first().is_some_and(|w| w == "env") {
+            index += 1;
+        }
+        while words
+            .get(index)
+            .is_some_and(|w| w.contains('=') && !w.starts_with('-'))
+        {
+            index += 1;
+        }
+        let Some(program) = words.get(index) else {
+            continue;
+        };
+        if program == "cd" {
+            changed_dir = true;
+            continue;
+        }
+        let executable = Path::new(program)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or(program);
+        if executable != "cargo" && executable != "cargo.exe" {
+            continue;
+        }
+        if changed_dir {
+            bail!("package selection conflict: --test-command changes directory before Cargo, so its package scope cannot be verified");
+        }
+        let mut explicit = BTreeSet::new();
+        let mut manifest = None;
+        let mut args = words[index + 1..].iter();
+        while let Some(word) = args.next() {
+            match word.as_str() {
+                "--" => break,
+                "--workspace" | "--all" | "--exclude" => bail!("package selection conflict: --package selects [{selected_list}] but --test-command widens the Cargo scope"),
+                "-p" | "--package" => {
+                    let value = args.next().ok_or_else(|| anyhow::anyhow!("package selection conflict: missing Cargo package value"))?;
+                    explicit.insert(value.as_str());
+                }
+                "--manifest-path" => {
+                    manifest = Some(args.next().ok_or_else(|| anyhow::anyhow!("package selection conflict: missing Cargo manifest path"))?.as_str());
+                }
+                _ if word.starts_with("--exclude=") => bail!("package selection conflict: --test-command uses --exclude"),
+                _ if word.starts_with("--package=") => { explicit.insert(&word["--package=".len()..]); }
+                _ if word.starts_with("--manifest-path=") => { manifest = Some(&word["--manifest-path=".len()..]); }
+                _ if word.starts_with("-p") && word.len() > 2 => { explicit.insert(&word[2..]); }
+                _ => {}
+            }
+        }
+        if !explicit.is_empty() && explicit != selected {
+            bail!("package selection conflict: --package selects [{selected_list}] but --test-command selects [{}]", explicit.iter().copied().collect::<Vec<_>>().join(", "));
+        }
+        if let Some(manifest) = manifest {
+            if explicit.is_empty() {
+                bail!("package selection conflict: --manifest-path requires the matching Cargo -p selection");
+            }
+            let cwd = test_dir.map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+            let actual = cwd.join(manifest).canonicalize().ok();
+            let expected = root.join("Cargo.toml").canonicalize().ok();
+            if actual.is_none() || actual != expected {
+                bail!("package selection conflict: --manifest-path does not identify the selected workspace manifest");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_runner_command(runner: Runner, test_command: &str) -> Result<String> {
     let resolved = match runner {
         Runner::CargoTest => test_command.to_owned(),
@@ -6949,20 +9438,108 @@ fn ensure_nextest_available() -> Result<()> {
     Ok(())
 }
 
+/// Validate an explicit `--compile-command` override (#320).
+///
+/// The value is evaluated by a shell exactly like `--test-command`, so shell
+/// syntax (pipes, `&&`, environment assignments, wrapper scripts) is a
+/// documented feature. Validation therefore mirrors `--test-command`: the
+/// command must be non-empty, within the shell-command length limit, and
+/// free of NUL/control bytes that could truncate or reinterpret it. A
+/// whitespace-only value is rejected too: it would pass the shell as a
+/// no-op gate and silently classify every mutant by its test result alone.
+fn validate_compile_command(compile_command: Option<&str>) -> Result<Option<String>> {
+    let Some(compile_command) = compile_command else {
+        return Ok(None);
+    };
+    if compile_command.trim().is_empty() {
+        bail!("empty --compile-command; pass a non-empty value");
+    }
+    command::validate_shell_command(compile_command, "--compile-command")?;
+    Ok(Some(compile_command.to_owned()))
+}
+
+/// Resolve the compile gate for one mutant (#320 precedence).
+///
+/// An explicit `--compile-command` always wins, including over a gate that
+/// could have been inferred from a recognizable Cargo test command and
+/// including for shell/wrapper test commands where inference is impossible.
+/// Without an override, the historical inference is used unchanged, which
+/// may still yield no separate gate for a custom wrapper.
+fn effective_compile_command(
+    explicit_compile_command: Option<&str>,
+    test_command: &str,
+) -> Option<String> {
+    explicit_compile_command
+        .map(str::to_owned)
+        .or_else(|| compile_command_for(test_command))
+}
+
+/// Build the baseline-gating error for a failed baseline phase, shared by
+/// the baseline test command and the explicit baseline compile gate (#320)
+/// so both report kind, directory, command, bounded output, and exit code
+/// in the same shape and abort with the baseline exit code.
+fn baseline_execution_failure(
+    phase: &str,
+    cwd: &Path,
+    command: &str,
+    execution: &ProcessExecution,
+) -> BaselineFailure {
+    let kind = execution.failure_kind.unwrap_or(ProcessFailureKind::Test);
+    let mut message = format!(
+        "{phase} failed ({}) in {} using `{}`; mutation results were not created",
+        kind.label(),
+        cwd.display(),
+        redact_environment_secrets(command)
+    );
+    let stdout = one_line_excerpt(&execution.stdout);
+    let stderr = one_line_excerpt(&execution.stderr);
+    if !stdout.is_empty() {
+        message.push_str(&format!("; stdout: {stdout}"));
+    }
+    if !stderr.is_empty() {
+        message.push_str(&format!("; stderr: {stderr}"));
+    }
+    if let Some(code) = execution.exit_code {
+        message.push_str(&format!("; exit code: {code}"));
+    }
+    BaselineFailure::new(message)
+}
+
+/// Derive the compile-viability command for a configured test command.
+///
+/// #321: Cargo feature selections (`--features`/`-F`, `--no-default-features`,
+/// and `--all-features`) must reach the compile gate exactly as configured,
+/// otherwise a mutant that only fails to compile under the selected features
+/// is misclassified as KILLED by the test phase instead of UNVIABLE. The
+/// derivation therefore only inserts `--no-run` immediately after the `test`
+/// subcommand and leaves every following argument, including the feature
+/// selection and any test-harness arguments after `--`, untouched. Commands
+/// without a recognizable `cargo test` invocation decline inference (`None`) unless the legacy `--no-run` marker is present
+/// and run entirely in the test phase, as before.
 fn compile_command_for(test_command: &str) -> Option<String> {
     if let Some(stripped) = test_command.strip_prefix("cargo nextest run") {
+        // Require a word boundary so `cargo nextest runfoo` declines instead
+        // of being rewritten into a different command.
+        if !stripped.is_empty() && !stripped.starts_with(char::is_whitespace) {
+            return None;
+        }
         let tail = stripped.trim();
         if tail.is_empty() {
             return Some("cargo test --no-run".to_string());
         } else {
+            // The tail carries the feature selection verbatim, e.g.
+            // `cargo nextest run --features extra` compiles with the same
+            // features via `cargo test --no-run --features extra`.
             return Some(format!("cargo test --no-run {}", tail));
         }
     }
-    if test_command.contains("--no-run") {
-        return Some(test_command.to_string());
-    }
 
-    let cargo_index = test_command.find("cargo ")?;
+    let Some(cargo_index) = test_command.find("cargo ") else {
+        // Preserve existing custom compile-command markers used by wrappers.
+        return test_command
+            .contains("--no-run")
+            .then(|| test_command.to_owned());
+    };
     let after_cargo = cargo_index + "cargo ".len();
     let tail = &test_command[after_cargo..];
 
@@ -6983,10 +9560,32 @@ fn compile_command_for(test_command: &str) -> Option<String> {
     let test_start = after_cargo + test_offset;
     let test_end = test_start + "test".len();
 
+    // Require a word boundary so `cargo testfoo --features extra` declines
+    // inference instead of becoming `cargo test --no-runfoo ...`.
+    let after_test = &test_command[test_end..];
+    if !after_test.is_empty() && !after_test.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    // An existing Cargo `--no-run` already is a compile-only command, but
+    // only when it appears as a Cargo argument. A `--no-run` after the `--`
+    // separator belongs to the test harness, and one in an earlier shell
+    // segment (for example `echo --no-run && cargo test ...`) says nothing
+    // about this invocation, so neither may suppress the compile gate.
+    let segments = package_scope_commands(after_test);
+    let already_compile_only = segments.first().is_some_and(|args| {
+        args.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--no-run")
+    });
+    if already_compile_only {
+        return Some(test_command.to_string());
+    }
+
     Some(format!(
         "{}test --no-run{}",
         &test_command[..test_start],
-        &test_command[test_end..]
+        after_test
     ))
 }
 
@@ -7005,30 +9604,62 @@ fn apply_mutant(root: &Path, mutant: &Mutant) -> Result<()> {
     Ok(())
 }
 
-fn replace_source_range(
-    source: &str,
-    start_byte: usize,
-    end_byte: usize,
-    expected: &str,
-    replacement: &str,
-) -> Result<String> {
-    if start_byte >= end_byte
-        || end_byte > source.len()
-        || !source.is_char_boundary(start_byte)
-        || !source.is_char_boundary(end_byte)
-    {
-        bail!("invalid UTF-8 source span {start_byte}..{end_byte}");
-    }
+/// Renders `mutant` as a unified diff against `source` (#372).
+///
+/// The diff names the project-relative path (forward slashes) on both sides
+/// and holds a single hunk with only the lines the edit touches: no context
+/// lines, so it shows the edit and nothing else. Every line keeps its exact
+/// bytes, including `\r\n` endings and non-ASCII text, and a final line
+/// without a newline is marked `\ No newline at end of file`. The edit is
+/// applied with the same checked replacement as a real run, so a stale or
+/// non-UTF-8-boundary span is an error rather than a wrong diff.
+fn mutant_unified_diff(source: &str, mutant: &Mutant) -> Result<String> {
+    let mutated = replace_source_range(
+        source,
+        mutant.start_byte,
+        mutant.end_byte,
+        &mutant.original,
+        &mutant.replacement,
+    )
+    .with_context(|| format!("cannot render {} at {}", mutant.id, mutant.file.display()))?;
 
-    if &source[start_byte..end_byte] != expected {
-        bail!("source text does not match the selected mutation range");
-    }
+    let block_start = source[..mutant.start_byte]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let block_end = source[mutant.end_byte..]
+        .find('\n')
+        .map_or(source.len(), |index| mutant.end_byte + index + 1);
+    let old_block = &source[block_start..block_end];
+    let new_end = block_end + mutated.len() - source.len();
+    let new_block = &mutated[block_start..new_end];
 
-    let mut mutated = String::with_capacity(source.len() + replacement.len());
-    mutated.push_str(&source[..start_byte]);
-    mutated.push_str(replacement);
-    mutated.push_str(&source[end_byte..]);
-    Ok(mutated)
+    let old_lines: Vec<&str> = old_block.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_block.split_inclusive('\n').collect();
+    let first_line = source[..block_start].matches('\n').count() + 1;
+    let range = |count: usize| {
+        if count == 0 {
+            format!("{},0", first_line - 1)
+        } else {
+            format!("{first_line},{count}")
+        }
+    };
+
+    let path = normalized_report_path(&mutant.file);
+    let mut diff = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{} +{} @@\n",
+        range(old_lines.len()),
+        range(new_lines.len())
+    );
+    for (prefix, lines) in [('-', &old_lines), ('+', &new_lines)] {
+        for line in lines.iter() {
+            diff.push(prefix);
+            diff.push_str(line);
+            if !line.ends_with('\n') {
+                diff.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(diff)
 }
 
 const PROCESS_EXCERPT_LIMIT: usize = 8 * 1024;
@@ -7061,7 +9692,10 @@ fn one_line_excerpt(value: &str) -> String {
 
 fn classify_failed_process(exit_code: Option<i32>, stderr: &str) -> ProcessFailureKind {
     let lower = stderr.to_ascii_lowercase();
-    if exit_code == Some(127) || lower.contains("command not found") {
+    if exit_code.is_none() {
+        // The process never exited with a status: it was terminated by a signal.
+        ProcessFailureKind::Signal
+    } else if exit_code == Some(127) || lower.contains("command not found") {
         ProcessFailureKind::CommandNotFound
     } else if lower.contains("could not compile") {
         ProcessFailureKind::Compile
@@ -7178,13 +9812,18 @@ fn run_process_detailed(
     })
 }
 
+/// Run one command, mirroring its stderr to this process's stderr.
+///
+/// Returns the process result plus the failure classification so callers can
+/// distinguish test failures from infrastructure failures (launch or signal).
+/// Launch failures stay fatal runner errors rather than mutant outcomes.
 fn run_process(
     cwd: &Path,
     command: &str,
     timeout_seconds: u64,
     target_dir: &Path,
     failure_log: Option<(&Path, &str, &str)>,
-) -> Result<ProcessResult> {
+) -> Result<(ProcessResult, Option<ProcessFailureKind>)> {
     let execution = run_process_detailed(cwd, command, timeout_seconds, target_dir)?;
     if !execution.stderr.is_empty() {
         io::stderr().write_all(redact_environment_secrets(&execution.stderr).as_bytes())?;
@@ -7204,7 +9843,7 @@ fn run_process(
             redact_environment_secrets(command)
         );
     }
-    Ok(execution.result)
+    Ok((execution.result, execution.failure_kind))
 }
 
 /// Resolve and prepare the opt-in `--failure-log-dir`.
@@ -7369,6 +10008,36 @@ fn print_mutants(report: &mut dyn Write, mutants: &[Mutant]) -> Result<()> {
     Ok(())
 }
 
+/// Writes the result of a discovery-only command.
+fn write_list_report(
+    report: &mut dyn Write,
+    mutants: &[Mutant],
+    suppressed: &[SuppressedMutant],
+    metadata: Option<SelectionMetadata>,
+    json: bool,
+    count_only: bool,
+) -> Result<()> {
+    if count_only {
+        writeln!(report, "{}", mutants.len())?;
+    } else if json {
+        writeln!(
+            report,
+            "{}",
+            serde_json::to_string_pretty(&ListReport {
+                suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                    count: suppressed.len(),
+                    details: suppressed,
+                }),
+                ..list_report(mutants, metadata)
+            })?
+        )?;
+    } else {
+        print_mutants(report, mutants)?;
+        print_suppression_summary(report, suppressed)?;
+    }
+    Ok(())
+}
+
 fn print_operators(report: &mut dyn Write) -> Result<()> {
     for (id, description) in BUILTIN_OPERATORS {
         writeln!(report, "{:<10}  {}", id, description)?;
@@ -7417,71 +10086,188 @@ fn print_suppression_summary(
     Ok(())
 }
 
-fn print_summary(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_summary(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     print_report_banner(report)?;
-    let killed = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Killed))
-        .count();
-    let survived = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Survived))
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Unviable))
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Timeout))
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        killed as f64 * 100.0 / viable as f64
-    };
+    let counts = OutcomeCounts::tally(results);
 
     writeln!(report, "\nSummary")?;
-    writeln!(report, "  Generated : {}", results.len())?;
-    writeln!(report, "  Killed    : {}", killed)?;
-    writeln!(report, "  Survived  : {}", survived)?;
-    writeln!(report, "  Unviable  : {}", unviable)?;
-    writeln!(report, "  Timeout   : {}", timeout)?;
-    writeln!(report, "  Score     : {:.1}%", score)?;
+    writeln!(report, "  Generated : {}", counts.generated)?;
+    writeln!(report, "  Killed    : {}", counts.killed)?;
+    writeln!(report, "  Survived  : {}", counts.survived)?;
+    writeln!(report, "  Unviable  : {}", counts.unviable)?;
+    writeln!(report, "  Timeout   : {}", counts.timeout)?;
+    writeln!(report, "  Score     : {:.1}%", counts.score())?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "  Sample    : {}", sampling.summary())?;
+    }
     Ok(())
 }
 
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn mutant_location(mutant: &Mutant) -> String {
+    let path = normalized_report_path(&mutant.file);
+    if mutant.span.line == mutant.span.end_line {
+        format!("{path}:{}", mutant.span.line)
+    } else {
+        format!(
+            "{path}:{}:{}-{}:{}",
+            mutant.span.line, mutant.span.column, mutant.span.end_line, mutant.span.end_column
+        )
+    }
 }
 
-fn print_html_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
-    use std::collections::BTreeMap;
+fn mutant_fingerprint(mutant: &Mutant) -> String {
+    let mut hasher = DeterministicHasher::new();
+    hasher.write_str(&mutant.operator);
+    hasher.write_str(&normalized_report_path(&mutant.file));
+    hasher.write_str(&mutant.span.line.to_string());
+    hasher.write_str(&mutant.span.column.to_string());
+    hasher.write_str(&mutant.span.end_line.to_string());
+    hasher.write_str(&mutant.span.end_column.to_string());
+    hasher.write_str(&mutant.original);
+    hasher.write_str(&mutant.replacement);
+    hasher.hex()
+}
 
-    let mut counts = [0usize; 4];
-    let mut by_operator: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
-    for result in results {
-        let index = match result.outcome {
-            Outcome::Killed => 0,
-            Outcome::Survived => 1,
-            Outcome::Unviable => 2,
-            Outcome::Timeout => 3,
-        };
-        counts[index] += 1;
-        by_operator.entry(&result.mutant.operator).or_default()[index] += 1;
+fn sorted_results(results: &[MutantResult]) -> Vec<&MutantResult> {
+    let mut ordered: Vec<&MutantResult> = results.iter().collect();
+    ordered.sort_by(|a, b| {
+        let ma = &a.mutant;
+        let mb = &b.mutant;
+        (
+            normalized_report_path(&ma.file),
+            ma.span.line,
+            ma.span.column,
+            ma.span.end_line,
+            ma.span.end_column,
+            ma.operator.as_str(),
+            ma.id.as_str(),
+            mutant_fingerprint(ma),
+        )
+            .cmp(&(
+                normalized_report_path(&mb.file),
+                mb.span.line,
+                mb.span.column,
+                mb.span.end_line,
+                mb.span.end_column,
+                mb.operator.as_str(),
+                mb.id.as_str(),
+                mutant_fingerprint(mb),
+            ))
+    });
+    ordered
+}
+
+struct InlineDiff<'a> {
+    prefix: &'a str,
+    removed: &'a str,
+    added: &'a str,
+    suffix: &'a str,
+}
+
+fn compute_inline_diff<'a>(original: &'a str, replacement: &'a str) -> InlineDiff<'a> {
+    let prefix_len = original
+        .chars()
+        .zip(replacement.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let orig_rem = &original[prefix_len..];
+    let repl_rem = &replacement[prefix_len..];
+    let suffix_len = orig_rem
+        .chars()
+        .rev()
+        .zip(repl_rem.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let orig_mid_end = orig_rem.len() - suffix_len;
+    let repl_mid_end = repl_rem.len() - suffix_len;
+    InlineDiff {
+        prefix: &original[..prefix_len],
+        removed: &orig_rem[..orig_mid_end],
+        added: &repl_rem[..repl_mid_end],
+        suffix: &orig_rem[orig_mid_end..],
     }
-    let viable = counts[0] + counts[1];
-    let score = if viable == 0 {
-        0.0
+}
+
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{09}' | '\u{0A}' | '\u{0D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn escape_xml_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+fn escape_csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
     } else {
-        counts[0] as f64 * 100.0 / viable as f64
-    };
+        value.to_owned()
+    }
+}
+
+fn print_html_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let by_operator = summary_by_operator(results);
+    let operator_indices: BTreeMap<&str, usize> = by_operator
+        .keys()
+        .enumerate()
+        .map(|(idx, op)| (op.as_str(), idx))
+        .collect();
     report.write_all(r#"<!doctype html>
 <html lang="en">
 <head>
@@ -7497,93 +10283,276 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: .55rem; border-bottom: 1px solid #dce4e9; text-align: left; }
 th { background: #edf2f5; }
 article { border-top: 1px solid #dce4e9; padding: 1rem 0; }
-pre { overflow-x: auto; padding: .75rem; background: #f1f4f5; border-radius: 6px; }
+pre { overflow-x: auto; padding: .75rem; background: #f1f4f5; border-radius: 6px; margin: .35rem 0 .75rem; }
 small { color: #516577; }
+.filters { display: grid; gap: .75rem; margin: .75rem 0 1rem; }
+.filter-group { border: 1px solid #dce4e9; border-radius: 8px; padding: .6rem .9rem; margin: 0; display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; }
+.filter-group legend { font-weight: 600; padding: 0 .35rem; font-size: .95rem; }
+.filter-option { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; font-size: .92rem; padding: .15rem .3rem; border-radius: 4px; }
+.filter-option input { margin: 0; }
+.filter-option input:focus-visible { outline: 2px solid #0b5cad; outline-offset: 2px; }
+.filter-hint { margin: 0; font-size: .85rem; color: #516577; }
+.mutant-results { display: flex; flex-direction: column; }
+.mutant-results > .filter-status { order: -1; margin: 0 0 .75rem; padding: .5rem .75rem; background: #edf2f5; border-radius: 6px; font-size: .95rem; font-weight: 600; }
+.filtered-count { display: none; }
+.report:has(#filter-outcome-killed:checked) .mutant-list > article.mutant:not([data-outcome="KILLED"]),
+.report:has(#filter-outcome-survived:checked) .mutant-list > article.mutant:not([data-outcome="SURVIVED"]),
+.report:has(#filter-outcome-unviable:checked) .mutant-list > article.mutant:not([data-outcome="UNVIABLE"]),
+.report:has(#filter-outcome-timeout:checked) .mutant-list > article.mutant:not([data-outcome="TIMEOUT"]) { display: none; }
+"#.as_bytes())?;
+    for idx in 0..operator_indices.len() {
+        writeln!(
+            report,
+            ".report:has(#filter-op-{idx}:checked) .mutant-list > article.mutant:not([data-op-idx=\"{idx}\"]) {{ display: none; }}"
+        )?;
+    }
+    for outcome in ["all", "killed", "survived", "unviable", "timeout"] {
+        for op in std::iter::once("all".to_owned())
+            .chain((0..operator_indices.len()).map(|idx| idx.to_string()))
+        {
+            writeln!(report, ".report:has(#filter-outcome-{outcome}:checked):has(#filter-op-{op}:checked) .filtered-count[data-outcome-filter=\"{outcome}\"][data-operator-filter=\"{op}\"] {{ display: inline; }}")?;
+        }
+    }
+    report.write_all(r#"details.mutant-diff { margin-top: .5rem; border: 1px solid #dce4e9; border-radius: 6px; padding: .5rem .75rem; background: #fafbfc; }
+details.mutant-diff > summary { cursor: pointer; font-weight: 600; }
+details.mutant-diff > summary:focus-visible { outline: 2px solid #0b5cad; outline-offset: 2px; border-radius: 4px; }
+.diff-view { margin-top: .5rem; }
+.diff-label { margin: .5rem 0 .2rem; font-size: .9rem; font-weight: 600; }
+.diff-del { background: #fde8e8; color: #7a1c1c; text-decoration: line-through; padding: 0 .15rem; border-radius: 3px; }
+.diff-ins { background: #e6f4ea; color: #13552b; text-decoration: underline; padding: 0 .15rem; border-radius: 3px; }
 </style>
 </head>
 <body>
+<main class="report">
 <h1>Soro Mutants Report</h1>
 <section><h2>Summary</h2>
 <table><thead><tr><th>Metric</th><th>Count</th></tr></thead><tbody>
 "#.as_bytes())?;
     for (name, count) in [
         ("Generated", results.len()),
-        ("Killed", counts[0]),
-        ("Survived", counts[1]),
-        ("Unviable", counts[2]),
-        ("Timeout", counts[3]),
+        ("Killed", counts.killed),
+        ("Survived", counts.survived),
+        ("Unviable", counts.unviable),
+        ("Timeout", counts.timeout),
     ] {
         writeln!(report, "<tr><td>{name}</td><td>{count}</td></tr>")?;
     }
     writeln!(
         report,
         "</tbody></table><p><strong>Semantic score: {score:.1}%</strong> ({}/{viable} viable mutants killed).</p></section>",
-        counts[0]
+        counts.killed
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(
+            report,
+            "<section><h2>Sampled run</h2><p>{}</p></section>",
+            escape_html(&sampling.summary())
+        )?;
+    }
     writeln!(report, "<section><h2>By operator</h2><table><thead><tr><th>Operator</th><th>Killed</th><th>Survived</th><th>Unviable</th><th>Timeout</th></tr></thead><tbody>")?;
-    for (operator, values) in by_operator {
+    for (operator, values) in &by_operator {
         writeln!(
             report,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(operator),
-            values[0],
-            values[1],
-            values[2],
-            values[3]
+            values.killed,
+            values.survived,
+            values.unviable,
+            values.timeout
         )?;
     }
     writeln!(
         report,
-        "</tbody></table></section><section><h2>Mutant details</h2>"
+        "</tbody></table></section><section aria-label=\"Mutant details\"><h2>Mutant details</h2>"
     )?;
     if results.is_empty() {
         writeln!(report, "<p>No matching mutants.</p>")?;
-    }
-    for result in results {
-        let mutant = &result.mutant;
-        let location = if mutant.span.line == mutant.span.end_line {
-            format!("{}:{}", mutant.file.display(), mutant.span.line)
-        } else {
-            format!(
-                "{}:{}:{}-{}:{}",
-                mutant.file.display(),
-                mutant.span.line,
-                mutant.span.column,
-                mutant.span.end_line,
-                mutant.span.end_column
-            )
-        };
+    } else {
         writeln!(
             report,
-            "<article><h3>{} — {} — {}</h3><small>{} (function: {})</small><p>{}</p><p>Original</p><pre><code>{}</code></pre><p>Replacement</p><pre><code>{}</code></pre></article>",
-            escape_html(&mutant.id),
-            escape_html(&mutant.operator),
-            outcome_label(&result.outcome),
-            escape_html(&location),
-            escape_html(mutant.function.as_deref().unwrap_or("unknown")),
-            escape_html(&mutant.description),
-            escape_html(&mutant.original),
-            escape_html(&mutant.replacement)
+            "<form class=\"filters\" aria-label=\"Filter mutants\">"
+        )?;
+        writeln!(
+            report,
+            "<fieldset class=\"filter-group\"><legend>Filter by outcome</legend>"
+        )?;
+        writeln!(
+            report,
+            "<label class=\"filter-option\" for=\"filter-outcome-all\"><input type=\"radio\" id=\"filter-outcome-all\" name=\"outcome\" value=\"ALL\" checked>All outcomes ({})</label>",
+            results.len()
+        )?;
+        for (id_suffix, value, label, count) in [
+            ("killed", "KILLED", "KILLED", counts.killed),
+            ("survived", "SURVIVED", "SURVIVED", counts.survived),
+            ("unviable", "UNVIABLE", "UNVIABLE", counts.unviable),
+            ("timeout", "TIMEOUT", "TIMEOUT", counts.timeout),
+        ] {
+            writeln!(
+                report,
+                "<label class=\"filter-option\" for=\"filter-outcome-{id_suffix}\"><input type=\"radio\" id=\"filter-outcome-{id_suffix}\" name=\"outcome\" value=\"{value}\">{label} ({count})</label>"
+            )?;
+        }
+        writeln!(report, "</fieldset>")?;
+        writeln!(
+            report,
+            "<fieldset class=\"filter-group\"><legend>Filter by operator</legend>"
+        )?;
+        writeln!(
+            report,
+            "<label class=\"filter-option\" for=\"filter-op-all\"><input type=\"radio\" id=\"filter-op-all\" name=\"operator\" value=\"ALL\" checked>All operators ({})</label>",
+            results.len()
+        )?;
+        for (operator, values) in &by_operator {
+            let idx = operator_indices[operator.as_str()];
+            let total = values.generated;
+            let escaped_op = escape_html(operator);
+            writeln!(
+                report,
+                "<label class=\"filter-option\" for=\"filter-op-{idx}\"><input type=\"radio\" id=\"filter-op-{idx}\" name=\"operator\" value=\"{escaped_op}\">{escaped_op} ({total})</label>"
+            )?;
+        }
+        writeln!(report, "</fieldset>")?;
+        writeln!(
+            report,
+            "<p class=\"filter-hint\">Use Tab to switch filter groups and arrow keys to select a filter.</p></form>"
+        )?;
+        writeln!(
+            report,
+            "<div class=\"mutant-results\"><div class=\"mutant-list\">"
+        )?;
+        for result in results {
+            let mutant = &result.mutant;
+            let op_idx = operator_indices[mutant.operator.as_str()];
+            let outcome = outcome_label(&result.outcome);
+            let fingerprint = mutant_fingerprint(mutant);
+            let location = mutant_location(mutant);
+            let diff = compute_inline_diff(&mutant.original, &mutant.replacement);
+            let mut inline_html = String::new();
+            if !diff.prefix.is_empty() {
+                inline_html.push_str("<span class=\"diff-ctx\">");
+                inline_html.push_str(&escape_html(diff.prefix));
+                inline_html.push_str("</span>");
+            }
+            if !diff.removed.is_empty() {
+                inline_html.push_str("<del class=\"diff-del\">");
+                inline_html.push_str(&escape_html(diff.removed));
+                inline_html.push_str("</del>");
+            }
+            if !diff.added.is_empty() {
+                inline_html.push_str("<ins class=\"diff-ins\">");
+                inline_html.push_str(&escape_html(diff.added));
+                inline_html.push_str("</ins>");
+            }
+            if !diff.suffix.is_empty() {
+                inline_html.push_str("<span class=\"diff-ctx\">");
+                inline_html.push_str(&escape_html(diff.suffix));
+                inline_html.push_str("</span>");
+            }
+            writeln!(
+                report,
+                "<article class=\"mutant\" data-fingerprint=\"{fingerprint}\" data-operator=\"{}\" data-op-idx=\"{op_idx}\" data-outcome=\"{outcome}\"><h3>{} — {} — {}</h3><small>{} (function: {})</small><p>{}</p><details class=\"mutant-diff\"><summary>Original vs. mutant diff</summary><div class=\"diff-view\"><p class=\"diff-label\">Inline diff</p><pre class=\"inline-diff\"><code>{inline_html}</code></pre><p class=\"diff-label\">Original</p><pre><code>{}</code></pre><p class=\"diff-label\">Replacement</p><pre><code>{}</code></pre></div></details></article>",
+                escape_html(&mutant.operator),
+                escape_html(&mutant.id),
+                escape_html(&mutant.operator),
+                outcome,
+                escape_html(&location),
+                escape_html(mutant.function.as_deref().unwrap_or("unknown")),
+                escape_html(&mutant.description),
+                escape_html(&mutant.original),
+                escape_html(&mutant.replacement)
+            )?;
+        }
+        writeln!(
+            report,
+            "</div><p class=\"filter-status\" role=\"status\" aria-live=\"polite\">Showing "
+        )?;
+        for outcome_id in ["all", "killed", "survived", "unviable", "timeout"] {
+            let value = |c: &OutcomeCounts| match outcome_id {
+                "killed" => c.killed,
+                "survived" => c.survived,
+                "unviable" => c.unviable,
+                "timeout" => c.timeout,
+                _ => c.generated,
+            };
+            let count = value(&counts);
+            write!(report, "<span class=\"filtered-count\" data-outcome-filter=\"{outcome_id}\" data-operator-filter=\"all\">{count}</span>")?;
+            for (operator, tally) in &by_operator {
+                let idx = operator_indices[operator.as_str()];
+                let count = value(tally);
+                write!(report, "<span class=\"filtered-count\" data-outcome-filter=\"{outcome_id}\" data-operator-filter=\"{idx}\">{count}</span>")?;
+            }
+        }
+        writeln!(
+            report,
+            " of <span class=\"total-count\">{}</span> mutants</p></div>",
+            results.len()
         )?;
     }
-    writeln!(report, "</section></body></html>")?;
+    writeln!(report, "</section></main></body></html>")?;
     Ok(())
 }
 
-fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
-    let killed = results
+fn print_csv_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    partial_run: bool,
+) -> Result<()> {
+    write!(
+        report,
+        "fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement{}\r\n", if partial_run { ",partial_run" } else { "" }
+    )?;
+    for result in sorted_results(results) {
+        let mutant = &result.mutant;
+        let fields = [
+            mutant_fingerprint(mutant),
+            mutant.id.clone(),
+            mutant.operator.clone(),
+            normalized_report_path(&mutant.file),
+            mutant.span.line.to_string(),
+            mutant.span.column.to_string(),
+            mutant.span.end_line.to_string(),
+            mutant.span.end_column.to_string(),
+            mutant_location(mutant),
+            mutant.function.clone().unwrap_or_default(),
+            outcome_label(&result.outcome).to_owned(),
+            mutant.description.clone(),
+            mutant.original.clone(),
+            mutant.replacement.clone(),
+        ];
+        let encoded = fields
+            .iter()
+            .map(|field| escape_csv_field(field))
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(
+            report,
+            "{encoded}{}\r\n",
+            if partial_run { ",true" } else { "" }
+        )?;
+    }
+    Ok(())
+}
+
+fn print_junit_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+    partial_run: bool,
+) -> Result<()> {
+    let ordered = sorted_results(results);
+    let killed = ordered
         .iter()
         .filter(|r| matches!(r.outcome, Outcome::Killed))
         .count();
-    let survived = results
+    let survived = ordered
         .iter()
         .filter(|r| matches!(r.outcome, Outcome::Survived))
         .count();
-    let unviable = results
+    let unviable = ordered
         .iter()
         .filter(|r| matches!(r.outcome, Outcome::Unviable))
         .count();
-    let timeout = results
+    let timeout = ordered
         .iter()
         .filter(|r| matches!(r.outcome, Outcome::Timeout))
         .count();
@@ -7591,8 +10560,175 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
     let score = if viable == 0 {
         0.0
     } else {
-        100.0 * killed as f64 / viable as f64
+        killed as f64 * 100.0 / viable as f64
     };
+
+    writeln!(report, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    writeln!(
+        report,
+        "<testsuites name=\"soro-mutants\" tests=\"{}\" failures=\"{survived}\" errors=\"{timeout}\" skipped=\"{unviable}\">",
+        ordered.len()
+    )?;
+    writeln!(
+        report,
+        "  <testsuite name=\"soro-mutants\" tests=\"{}\" failures=\"{survived}\" errors=\"{timeout}\" skipped=\"{unviable}\">",
+        ordered.len()
+    )?;
+    writeln!(report, "    <properties>")?;
+    if partial_run {
+        writeln!(
+            report,
+            "      <property name=\"partial_run\" value=\"true\"/>"
+        )?;
+    }
+    writeln!(
+        report,
+        "      <property name=\"killed\" value=\"{killed}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"survived\" value=\"{survived}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"unviable\" value=\"{unviable}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"timeout\" value=\"{timeout}\"/>"
+    )?;
+    writeln!(
+        report,
+        "      <property name=\"semantic_score\" value=\"{score:.1}\"/>"
+    )?;
+    if let Some(sampling) = sampling {
+        writeln!(
+            report,
+            "      <property name=\"sampling\" value=\"{}\"/>",
+            escape_xml_attr(&sampling.summary())
+        )?;
+    }
+    writeln!(report, "    </properties>")?;
+
+    for result in ordered {
+        let mutant = &result.mutant;
+        let fingerprint = mutant_fingerprint(mutant);
+        let location = mutant_location(mutant);
+        let function = mutant.function.as_deref().unwrap_or("unknown");
+        let name = format!("{} {} ({})", mutant.id, location, function);
+        let time_attr = result
+            .timing
+            .map(|t| format!(" time=\"{:.3}\"", t.total_ms as f64 / 1000.0))
+            .unwrap_or_default();
+        let file = normalized_report_path(&mutant.file);
+        match result.outcome {
+            Outcome::Killed => {
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}/>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+            }
+            Outcome::Survived => {
+                let message = format!(
+                    "Surviving mutant {} ({}): tests did not detect {}",
+                    mutant.id, mutant.operator, mutant.description
+                );
+                let body = format!(
+                    "outcome=SURVIVED\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=Test-quality signal; does not establish a confirmed security vulnerability.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <failure type=\"SURVIVED\" message=\"{}\">{}</failure>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+            Outcome::Timeout => {
+                let message = format!(
+                    "Infrastructure outcome TIMEOUT for {} ({}); not counted as killed",
+                    mutant.id, mutant.operator
+                );
+                let body = format!(
+                    "outcome=TIMEOUT\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=TIMEOUT is an infrastructure outcome and is not counted as KILLED.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <error type=\"TIMEOUT\" message=\"{}\">{}</error>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+            Outcome::Unviable => {
+                let message = format!(
+                    "Infrastructure outcome UNVIABLE for {} ({}); not counted as killed",
+                    mutant.id, mutant.operator
+                );
+                let body = format!(
+                    "outcome=UNVIABLE\nfingerprint={fingerprint}\noperator={}\nlocation={location}\nfunction={function}\ndescription={}\noriginal={}\nreplacement={}\nnote=UNVIABLE is an infrastructure outcome and is not counted as KILLED.",
+                    mutant.operator, mutant.description, mutant.original, mutant.replacement
+                );
+                writeln!(
+                    report,
+                    "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" line=\"{}\"{time_attr}>",
+                    escape_xml_attr(&mutant.operator),
+                    escape_xml_attr(&name),
+                    escape_xml_attr(&file),
+                    mutant.span.line
+                )?;
+                writeln!(
+                    report,
+                    "      <skipped type=\"UNVIABLE\" message=\"{}\">{}</skipped>",
+                    escape_xml_attr(&message),
+                    escape_xml_text(&body)
+                )?;
+                writeln!(report, "    </testcase>")?;
+            }
+        }
+    }
+    writeln!(report, "  </testsuite>")?;
+    writeln!(report, "</testsuites>")?;
+    Ok(())
+}
+
+fn print_markdown_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+    options: &MarkdownOptions,
+) -> Result<()> {
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let OutcomeCounts {
+        killed,
+        survived,
+        unviable,
+        timeout,
+        ..
+    } = counts;
 
     writeln!(report, "# Soro Mutants Report\n")?;
     writeln!(
@@ -7615,6 +10751,9 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
         report,
         "\n**Semantic score: {score:.1}%** ({killed}/{viable} viable mutants killed).\n"
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "> **Sampled run:** {}\n", sampling.summary())?;
+    }
 
     for (heading, label, count) in [
         ("Survived", "SURVIVED", survived),
@@ -7627,13 +10766,23 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
             writeln!(report, "_None._\n")?;
             continue;
         }
+        let limit = if label == "SURVIVED" {
+            options.survivor_limit.unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
         for result in results
             .iter()
             .filter(|r| outcome_label(&r.outcome) == label)
+            .take(limit)
         {
             let mutant = &result.mutant;
             let path = normalized_report_path(&mutant.file);
-            let target = encode_markdown_link_path(&path);
+            let path_target = encode_markdown_link_path(&path);
+            let target = options
+                .source_link_base
+                .as_ref()
+                .map_or(path_target.clone(), |base| format!("{base}/{path_target}"));
             let link_label = escape_markdown_link_label(&path);
             let description = mutant
                 .description
@@ -7661,6 +10810,9 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
                 "- `{}` **{}** [{}]({}{}) — {}",
                 mutant.id, mutant.operator, location_label, target, fragment, description
             )?;
+        }
+        if label == "SURVIVED" && count > limit {
+            writeln!(report, "_{} surviving mutant(s) omitted._", count - limit)?;
         }
         writeln!(report)?;
     }
@@ -7709,46 +10861,77 @@ fn escape_github_annotation_message(value: &str) -> String {
         .replace('\n', "%0A")
 }
 
-fn print_github_annotations(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_github_annotations(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    level: AnnotationLevel,
+    limit: Option<usize>,
+) -> Result<()> {
     use std::collections::BTreeSet;
-
     let mut seen = BTreeSet::new();
+    let mut emitted = 0usize;
+    let mut omitted = 0usize;
     for result in results {
         if !matches!(result.outcome, Outcome::Survived) {
             continue;
         }
         let mutant = &result.mutant;
-        let path = mutant.file.to_string_lossy().replace('\\', "/");
+        let path = normalized_report_path(&mutant.file);
         let key = (
-            mutant.id.clone(),
             path.clone(),
+            mutant.operator.clone(),
             mutant.span.line,
             mutant.span.column,
+            mutant.span.end_line,
+            mutant.span.end_column,
+            mutant.original.clone(),
+            mutant.replacement.clone(),
         );
         if !seen.insert(key) {
             continue;
         }
-        let message = format!(
-            "{} ({}) in {}: tests did not detect {} (test-quality signal, not a confirmed security issue)",
-            mutant.id,
-            mutant.operator,
-            mutant.function.as_deref().unwrap_or("<unknown function>"),
-            mutant.description
-        );
+        if limit.is_some_and(|maximum| emitted >= maximum) {
+            omitted += 1;
+            continue;
+        }
+        let message = format!("{} ({}) in {}: tests did not detect {} (test-quality signal, not a confirmed security issue)", mutant.id, mutant.operator, mutant.function.as_deref().unwrap_or("<unknown function>"), mutant.description);
         writeln!(
             report,
-            "::warning file={},line={},col={},title={}::{}",
+            "::{} file={},line={},col={},title={}::{}",
+            level.as_str(),
             escape_github_annotation_property(&path),
             mutant.span.line,
             mutant.span.column,
             escape_github_annotation_property(&format!("Surviving mutant {}", mutant.operator)),
             escape_github_annotation_message(&message)
         )?;
+        emitted += 1;
+    }
+    if omitted > 0 {
+        writeln!(report, "note: {omitted} GitHub annotation(s) omitted by the limit; complete results remain in the report")?;
     }
     Ok(())
 }
 
-fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn sarif_path_uri(path: &Path) -> String {
+    let path = normalized_report_path(path);
+    let mut encoded = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    encoded
+}
+
+fn print_sarif_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     use std::collections::BTreeMap;
 
     // Surviving mutants expose test gaps, not confirmed security vulnerabilities.
@@ -7759,11 +10942,8 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
     let mut rules = BTreeMap::new();
     for result in &survivors {
         let operator = result.mutant.operator.as_str();
-        let description = BUILTIN_OPERATORS
-            .iter()
-            .find(|(id, _)| *id == operator)
-            .map(|(_, description)| *description)
-            .unwrap_or(result.mutant.description.as_str());
+        let description =
+            operators::description(operator).unwrap_or(result.mutant.description.as_str());
         rules.insert(
             operator,
             serde_json::json!({
@@ -7779,7 +10959,7 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
         .iter()
         .map(|result| {
             let mutant = &result.mutant;
-            let path = mutant.file.to_string_lossy().replace('\\', "/");
+            let path = sarif_path_uri(&mutant.file);
             let mut region = serde_json::json!({
                 "startLine": mutant.span.line,
                 "startColumn": mutant.span.column
@@ -7790,6 +10970,7 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
             }
             serde_json::json!({
                 "ruleId": mutant.operator,
+                "partialFingerprints": { "soro-mutants/v1": mutant_fingerprint(mutant) },
                 "level": "warning",
                 "message": {
                     "text": format!(
@@ -7816,7 +10997,7 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
         })
         .collect();
 
-    let sarif = serde_json::json!({
+    let mut sarif = serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -7830,17 +11011,15 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
             "results": findings
         }]
     });
+    if let Some(sampling) = sampling {
+        sarif["runs"][0]["properties"] = serde_json::json!({ "sampling": sampling });
+    }
     writeln!(report, "{}", serde_json::to_string_pretty(&sarif)?)?;
     Ok(())
 }
 
 fn outcome_label(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Outcome::Killed => "KILLED",
-        Outcome::Survived => "SURVIVED",
-        Outcome::Unviable => "UNVIABLE",
-        Outcome::Timeout => "TIMEOUT",
-    }
+    outcome.as_str()
 }
 
 #[cfg(test)]
@@ -8112,18 +11291,121 @@ mod tests {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         };
         let killed = MutantResult {
             mutant,
             outcome: Outcome::Killed,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         };
         let mut output = Vec::new();
-        print_github_annotations(&mut output, &[survived.clone(), survived, killed]).unwrap();
+        print_github_annotations(
+            &mut output,
+            &[survived.clone(), survived, killed],
+            AnnotationLevel::Warning,
+            None,
+        )
+        .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("file=outside-pr-diff/src/lib.rs,line=11,col=9"));
         assert!(text.contains("AUTH-001"));
+    }
+
+    #[test]
+    fn sarif_fingerprints_remain_stable_when_ids_change() {
+        let original = report_mutant();
+        let mut renamed = original.clone();
+        renamed.id = "M0100".to_owned();
+        let render = |mutant| {
+            let mut output = Vec::new();
+            print_sarif_report(
+                &mut output,
+                &[MutantResult {
+                    mutant,
+                    outcome: Outcome::Survived,
+                    timing: None,
+                    timeout_phase: None,
+                    failure_reason: None,
+                    retry: None,
+                }],
+                None,
+            )
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            report["runs"][0]["results"][0]["partialFingerprints"]["soro-mutants/v1"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let before = render(original.clone());
+        assert_eq!(before, render(renamed.clone()));
+        let mut unrelated = original;
+        unrelated.operator = "TOKEN-001".to_owned();
+        unrelated.id = "M0001".to_owned();
+        let results = [unrelated, renamed]
+            .into_iter()
+            .map(|mutant| MutantResult {
+                mutant,
+                outcome: Outcome::Survived,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            })
+            .collect::<Vec<_>>();
+        let mut output = Vec::new();
+        print_sarif_report(&mut output, &results, None).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            report["runs"][0]["results"][1]["partialFingerprints"]["soro-mutants/v1"],
+            before
+        );
+    }
+
+    #[test]
+    fn annotation_fingerprint_ignores_ids_but_preserves_distinct_edits() {
+        let first = report_mutant();
+        let mut duplicate = first.clone();
+        duplicate.id = "M9999".into();
+        let mut alternative = first.clone();
+        alternative.id = "M0002".into();
+        alternative.replacement = "different".into();
+        let results: Vec<_> = [first, duplicate, alternative]
+            .into_iter()
+            .map(|mutant| MutantResult {
+                mutant,
+                outcome: Outcome::Survived,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            })
+            .collect();
+        let mut output = Vec::new();
+        print_github_annotations(&mut output, &results, AnnotationLevel::Error, None).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("::error "))
+                .count(),
+            2
+        );
+        let mut output = Vec::new();
+        print_github_annotations(&mut output, &results, AnnotationLevel::Notice, Some(1)).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("::notice "))
+                .count(),
+            1
+        );
+        assert!(text.contains("1 GitHub annotation(s) omitted"));
     }
 
     #[test]
@@ -8204,6 +11486,7 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -8213,6 +11496,7 @@ mod tests {
             &target,
             &[],
             false,
+            0,
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Unviable);
@@ -8234,6 +11518,7 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -8243,6 +11528,7 @@ mod tests {
             &target,
             &[],
             false,
+            0,
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Killed);
@@ -8311,12 +11597,70 @@ mod tests {
             Some((&dir, "M0009", "compile")),
         )
         .unwrap();
-        assert_eq!(result, ProcessResult::Failed);
+        assert_eq!(result.0, ProcessResult::Failed);
         let log = fs::read_to_string(dir.join("M0009-compile.log")).unwrap();
         assert!(log.contains("phase: compile"), "{log}");
         assert!(log.contains("compile-stdout"), "{log}");
         assert!(log.contains("compile-stderr"), "{log}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn package_scope_accepts_matching_and_unscoped_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q",
+            "cargo nextest run",
+            "cargo test -q -p package-a",
+            "cargo test -q --package package-a",
+            "cargo test -q --package=package-a",
+            "cargo test -q -ppackage-a",
+            "cargo test -q --manifest-path Cargo.toml -p package-a",
+            "./scripts/test.sh",
+            "./scripts/test.sh --package custom-script-argument",
+            "env RUST_LOG=info cargo test -p package-a",
+            "echo 'cargo test -p package-b' && cargo test -p package-a",
+            // Package-looking words after `--` belong to the test binary.
+            "cargo test -q -p package-a -- -p package-b",
+        ] {
+            assert!(
+                validate_package_scope(&package, command, Path::new("."), None).is_ok(),
+                "{command}"
+            );
+        }
+        let both = vec!["package-b".to_owned(), "package-a".to_owned()];
+        assert!(validate_package_scope(
+            &both,
+            "cargo test -q -p package-a -p package-b",
+            Path::new("."),
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn package_scope_rejects_contradictory_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q -p package-b",
+            "cargo test -q --package=package-b",
+            "cargo test -q -p package-a -p package-b",
+            "cargo test -q --workspace",
+            "cargo test -q --all",
+            "cargo test -q --manifest-path contracts/Cargo.toml",
+            "cargo test -q --manifest-path=contracts/Cargo.toml",
+            "cargo test -p package-a --manifest-path ../other/Cargo.toml",
+            "cargo test -p package-a -- -p ignored; cargo test -p package-b",
+            "cd ../other && cargo test -p package-a",
+        ] {
+            let error = validate_package_scope(&package, command, Path::new("."), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("package selection conflict"),
+                "{command}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -8403,9 +11747,12 @@ mod tests {
             mutant,
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         }];
         let mut output = Vec::new();
-        print_html_report(&mut output, &results).unwrap();
+        print_html_report(&mut output, &results, None).unwrap();
         let html = String::from_utf8(output).unwrap();
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
@@ -8413,6 +11760,238 @@ mod tests {
             html.contains("&lt;script&gt;alert(&#39;x&#39; &amp; &quot;y&quot;)&lt;/script&gt;")
         );
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn html_report_includes_accessible_filters_and_expandable_inline_diff() {
+        let mut hostile = report_mutant();
+        hostile.id = "M0001".into();
+        hostile.operator = "AUTH<script>\"]".into();
+        hostile.original = "check(\"<script>old</script>\")".into();
+        hostile.replacement = "check(\"<script>new</script>\")".into();
+
+        let mut second = report_mutant();
+        second.id = "M0002".into();
+        second.operator = "TTL-001".into();
+        second.span.line = 10;
+        second.span.end_line = 10;
+        second.original = "env.storage().extend_ttl(10, 20)".into();
+        second.replacement = "()".into();
+
+        let results = [
+            MutantResult {
+                mutant: hostile,
+                outcome: Outcome::Survived,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+            MutantResult {
+                mutant: second,
+                outcome: Outcome::Killed,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+        ];
+
+        let mut output = Vec::new();
+        print_html_report(&mut output, &results, None).unwrap();
+        let html = String::from_utf8(output).unwrap();
+
+        // Offline, script-free, accessible filter controls
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("http://"));
+        assert!(html.contains("<form class=\"filters\" aria-label=\"Filter mutants\">"));
+        assert!(html.contains("<legend>Filter by outcome</legend>"));
+        assert!(html.contains("<legend>Filter by operator</legend>"));
+        assert!(html.contains("type=\"radio\" id=\"filter-outcome-all\" name=\"outcome\""));
+        assert!(html.contains("type=\"radio\" id=\"filter-op-all\" name=\"operator\""));
+        assert!(html.contains("role=\"status\" aria-live=\"polite\""));
+        assert!(html.contains("<span class=\"total-count\">2</span>"));
+        assert!(html.contains("data-outcome-filter=\"all\" data-operator-filter=\"all\">2</span>"));
+        assert!(
+            html.contains("data-outcome-filter=\"survived\" data-operator-filter=\"all\">1</span>")
+        );
+        // Hostile operator escaped in markup and never interpolated into CSS selectors
+        assert!(html.contains("AUTH&lt;script&gt;&quot;]"));
+        assert!(!html.contains("#filter-op-AUTH"));
+        assert!(html.contains("data-op-idx=\"0\""));
+        assert!(html.contains("data-op-idx=\"1\""));
+        // Expandable inline diff emphasizing only the changed span, safely escaped
+        assert!(html.contains(
+            "<details class=\"mutant-diff\"><summary>Original vs. mutant diff</summary>"
+        ));
+        assert!(html.contains("<span class=\"diff-ctx\">check(&quot;&lt;script&gt;</span><del class=\"diff-del\">old</del><ins class=\"diff-ins\">new</ins><span class=\"diff-ctx\">&lt;/script&gt;&quot;)</span>"));
+    }
+
+    #[test]
+    fn inline_diff_handles_utf8_and_empty_changes_without_panicking() {
+        let diff = compute_inline_diff("let msg = \"🦀 hello!\";", "let msg = \"🦀 world!\";");
+        assert_eq!(diff.prefix, "let msg = \"🦀 ");
+        assert_eq!(diff.removed, "hello");
+        assert_eq!(diff.added, "world");
+        assert_eq!(diff.suffix, "!\";");
+        assert_eq!(
+            format!("{}{}{}", diff.prefix, diff.removed, diff.suffix),
+            "let msg = \"🦀 hello!\";"
+        );
+        assert_eq!(
+            format!("{}{}{}", diff.prefix, diff.added, diff.suffix),
+            "let msg = \"🦀 world!\";"
+        );
+        let identical = compute_inline_diff("same", "same");
+        assert_eq!(identical.prefix, "same");
+        assert!(identical.removed.is_empty());
+        assert!(identical.added.is_empty());
+        assert!(identical.suffix.is_empty());
+    }
+
+    #[test]
+    fn csv_report_quotes_multiline_edits_and_orders_deterministically() {
+        let mut a = report_mutant();
+        a.id = "M0001".into();
+        a.file = PathBuf::from("src/a.rs");
+        a.span.line = 2;
+        a.original = "foo(\"x\",\n\"y\")".into();
+        a.replacement = "bar(\r\nbaz)".into();
+        a.description = "multi, \"line\"\nedit".into();
+
+        let mut b = report_mutant();
+        b.id = "M0002".into();
+        b.file = PathBuf::from("src/b.rs");
+        b.span.line = 1;
+        b.function = None;
+
+        let forward = [
+            MutantResult {
+                mutant: b.clone(),
+                outcome: Outcome::Unviable,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+            MutantResult {
+                mutant: a.clone(),
+                outcome: Outcome::Survived,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+        ];
+        let reversed = [
+            MutantResult {
+                mutant: a.clone(),
+                outcome: Outcome::Survived,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+            MutantResult {
+                mutant: b,
+                outcome: Outcome::Unviable,
+                timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
+            },
+        ];
+
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        print_csv_report(&mut out1, &forward, false).unwrap();
+        print_csv_report(&mut out2, &reversed, false).unwrap();
+        assert_eq!(out1, out2);
+
+        let csv = String::from_utf8(out1).unwrap();
+        assert!(csv.starts_with("fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement\r\n"));
+        let fp_a = mutant_fingerprint(&a);
+        assert!(csv.contains(&format!("{fp_a},M0001,AUTH-001,src/a.rs,2,4,2,23,src/a.rs:2,guarded,SURVIVED,\"multi, \"\"line\"\"\nedit\",\"foo(\"\"x\"\",\n\"\"y\"\")\",\"bar(\r\nbaz)\"\r\n")));
+        assert!(csv.contains(",M0002,AUTH-001,src/b.rs,1,4,2,23,src/b.rs:1:4-2:23,,UNVIABLE,"));
+
+        // Fingerprint is stable across mutant IDs
+        let mut renamed = a.clone();
+        renamed.id = "M0099".into();
+        assert_eq!(mutant_fingerprint(&a), mutant_fingerprint(&renamed));
+    }
+
+    #[test]
+    fn junit_report_maps_outcomes_escapes_xml_and_excludes_infra_from_kills() {
+        let make = |id: &str, line: usize, outcome: Outcome, original: &str| MutantResult {
+            mutant: Mutant {
+                id: id.into(),
+                operator: "AUTH-001".into(),
+                file: PathBuf::from("src/lib.rs"),
+                function: Some("check&<\"'>\0".into()),
+                span: SourceSpan {
+                    line,
+                    column: 1,
+                    end_line: line,
+                    end_column: 10,
+                },
+                original: original.into(),
+                replacement: "()".into(),
+                description: "remove <auth> & \"verify\"\t'it'\x0b".into(),
+                start_byte: 0,
+                end_byte: 0,
+            },
+            outcome,
+            timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
+        };
+
+        let results = [
+            make("M0004", 40, Outcome::Timeout, "timeout_call()"),
+            make("M0002", 20, Outcome::Survived, "bad <xml> & \"q\" 's' \0"),
+            make("M0003", 30, Outcome::Unviable, "broken()"),
+            make("M0001", 10, Outcome::Killed, "killed_call()"),
+        ];
+
+        let mut out = Vec::new();
+        print_junit_report(&mut out, &results, None, false).unwrap();
+        let xml = String::from_utf8(out).unwrap();
+
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(xml.contains("tests=\"4\" failures=\"1\" errors=\"1\" skipped=\"1\""));
+        assert!(xml.contains("<property name=\"killed\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"survived\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"unviable\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"timeout\" value=\"1\"/>"));
+        assert!(xml.contains("<property name=\"semantic_score\" value=\"50.0\"/>"));
+        assert!(xml.contains("<failure type=\"SURVIVED\""));
+        assert!(xml.contains("<error type=\"TIMEOUT\""));
+        assert!(xml.contains("<skipped type=\"UNVIABLE\""));
+        // Invalid XML 1.0 control chars replaced and entities escaped
+        assert!(!xml.contains('\0'));
+        assert!(!xml.contains('\x0b'));
+        assert!(xml.contains("&lt;xml&gt; &amp; &quot;q&quot; &apos;s&apos; \u{FFFD}"));
+        assert!(xml.contains("&#9;"));
+        // Deterministic ordering by file/line
+        let pos1 = xml.find("M0001").unwrap();
+        let pos2 = xml.find("M0002").unwrap();
+        let pos3 = xml.find("M0003").unwrap();
+        let pos4 = xml.find("M0004").unwrap();
+        assert!(pos1 < pos2 && pos2 < pos3 && pos3 < pos4);
+
+        // Score-independent outcome semantics: infra-only run has score 0.0 and explicit status
+        let infra_only = [
+            make("M0001", 1, Outcome::Unviable, "a"),
+            make("M0002", 2, Outcome::Timeout, "b"),
+        ];
+        let mut infra_out = Vec::new();
+        print_junit_report(&mut infra_out, &infra_only, None, false).unwrap();
+        let infra_xml = String::from_utf8(infra_out).unwrap();
+        assert!(infra_xml.contains("tests=\"2\" failures=\"0\" errors=\"1\" skipped=\"1\""));
+        assert!(infra_xml.contains("<property name=\"killed\" value=\"0\"/>"));
+        assert!(infra_xml.contains("<property name=\"semantic_score\" value=\"0.0\"/>"));
     }
 
     #[test]
@@ -8439,6 +12018,61 @@ mod tests {
     }
 
     #[test]
+    fn cross_format_outcomes_agree_and_sarif_contains_survivors_only() {
+        let results: Vec<_> = [
+            Outcome::Killed,
+            Outcome::Survived,
+            Outcome::Unviable,
+            Outcome::Timeout,
+        ]
+        .into_iter()
+        .map(|outcome| MutantResult {
+            mutant: report_mutant(),
+            outcome,
+            timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
+        })
+        .collect();
+        let mut text = Vec::new();
+        let mut markdown = Vec::new();
+        let mut html = Vec::new();
+        let mut sarif = Vec::new();
+        print_summary(&mut text, &results, None).unwrap();
+        print_markdown_report(&mut markdown, &results, None, &MarkdownOptions::default()).unwrap();
+        print_html_report(&mut html, &results, None).unwrap();
+        print_sarif_report(&mut sarif, &results, None).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let markdown = String::from_utf8(markdown).unwrap();
+        let html = String::from_utf8(html).unwrap();
+        for name in ["Killed", "Survived", "Unviable", "Timeout"] {
+            assert!(markdown.contains(&format!("| {name} | 1 |")), "{markdown}");
+            assert!(
+                html.contains(&format!("<tr><td>{name}</td><td>1</td></tr>")),
+                "{html}"
+            );
+        }
+        assert!(text.contains("  Score     : 50.0%"));
+        assert!(markdown.contains("Semantic score: 50.0%"));
+        assert!(html.contains("Semantic score: 50.0%"));
+        let json = serde_json::to_value(test_report(&results)).unwrap();
+        for name in ["KILLED", "SURVIVED", "UNVIABLE", "TIMEOUT"] {
+            assert_eq!(
+                json["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v["outcome"] == name)
+                    .count(),
+                1
+            );
+        }
+        let sarif: serde_json::Value = serde_json::from_slice(&sarif).unwrap();
+        assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn semantic_threshold_excludes_unviable_and_timeout_and_passes_exact_boundary() {
         let results = [
             Outcome::Killed,
@@ -8451,6 +12085,9 @@ mod tests {
             mutant: report_mutant(),
             outcome,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .collect::<Vec<_>>();
         assert!(ensure_min_score(&results, Some(50.0)).is_ok());
@@ -8471,6 +12108,9 @@ mod tests {
                 mutant: report_mutant(),
                 outcome,
                 timing: None,
+                timeout_phase: None,
+                failure_reason: None,
+                retry: None,
             }];
             let report = serde_json::to_value(test_report(&results)).unwrap();
             let example: serde_json::Value =
@@ -8508,6 +12148,278 @@ mod tests {
         let mut visitor = SemanticVisitor::new(source, PathBuf::from("src/lib.rs"));
         visitor.visit_file(&syntax);
         visitor.mutants
+    }
+
+    fn mutations_entrypoints_only(source: &str) -> Vec<Mutant> {
+        let syntax = syn::parse_file(source).expect("test source should parse");
+        let mut visitor =
+            SemanticVisitor::new(source, PathBuf::from("src/lib.rs")).with_entrypoints_only(true);
+        visitor.visit_file(&syntax);
+        visitor.mutants
+    }
+
+    fn auth_functions(mutants: &[Mutant]) -> Vec<String> {
+        let mut names: Vec<String> = mutants
+            .iter()
+            .filter(|m| m.operator == "AUTH-001")
+            .filter_map(|m| m.function.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const ENTRYPOINT_SOURCE: &str = r#"
+        use soroban_sdk::{contract, contractimpl, Address, Env};
+        #[contract] pub struct Vault;
+        fn helper(who: Address) { who.require_auth(); }
+        #[contractimpl]
+        impl Vault {
+            pub fn deposit(env: Env, who: Address) { who.require_auth(); }
+            fn private_helper(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[soroban_sdk::contractimpl(crate_path = "soroban_sdk")]
+        impl Vault {
+            pub fn withdraw(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[contractimpl]
+        impl Admin for Vault {
+            fn set_admin(env: Env, who: Address) { who.require_auth(); }
+        }
+        #[my_contractimpl]
+        impl Other { pub fn fake(env: Env, who: Address) { who.require_auth(); } }
+        #[other::contractimpl]
+        impl Other2 { pub fn fake2(env: Env, who: Address) { who.require_auth(); } }
+        impl Plain { pub fn plain(env: Env, who: Address) { who.require_auth(); } }
+    "#;
+
+    #[test]
+    fn entrypoints_only_keeps_exported_contractimpl_methods() {
+        assert_eq!(
+            auth_functions(&mutations_entrypoints_only(ENTRYPOINT_SOURCE)),
+            ["deposit", "set_admin", "withdraw"]
+        );
+    }
+
+    #[test]
+    fn default_discovery_still_covers_helpers_and_lookalike_attributes() {
+        assert_eq!(
+            auth_functions(&mutations_for(ENTRYPOINT_SOURCE)),
+            [
+                "deposit",
+                "fake",
+                "fake2",
+                "helper",
+                "plain",
+                "private_helper",
+                "set_admin",
+                "withdraw"
+            ]
+        );
+    }
+
+    #[test]
+    fn contractclient_generated_declarations_and_impls_are_skipped() {
+        let mutants = mutations_for(
+            r#"
+            use soroban_sdk::{contract, contractclient, contractimpl, Address, Env};
+            #[contractclient(name = "VaultClient")]
+            pub trait VaultInterface { fn bump(env: Env, who: Address) { who.require_auth(); } }
+            impl<'a> VaultClient<'a> { pub fn bump_all(&self, who: Address) { who.require_auth(); } }
+            #[contractclient]
+            pub trait Oracle { fn read(env: Env, who: Address) { who.require_auth(); } }
+            impl OracleClient<'_> { pub fn read_all(&self, who: Address) { who.require_auth(); } }
+            #[contract] pub struct Vault;
+            #[contractimpl]
+            impl Vault { pub fn deposit(env: Env, who: Address) { who.require_auth(); } }
+            "#,
+        );
+        assert_eq!(auth_functions(&mutants), ["deposit"]);
+    }
+
+    #[test]
+    fn user_authored_client_uses_stay_discoverable_next_to_a_generated_client() {
+        let mutants = mutations_for(
+            r#"
+            use soroban_sdk::{contract, contractclient, contractimpl, Address, Env};
+            #[contractclient(name = "OracleClient")]
+            pub trait OracleInterface { fn value(env: Env) -> u32; }
+            #[contract] pub struct Verifier;
+            #[contractimpl]
+            impl Verifier {
+                pub fn verify(env: Env, dependency: Address, expected: u32) -> bool {
+                    let client = OracleClient::new(&env, &dependency);
+                    if client.value() != expected { panic!("unexpected return"); }
+                    true
+                }
+            }
+            "#,
+        );
+        assert!(mutants.iter().any(|m| m.operator == "CALL-003"));
+    }
+
+    fn call_targets(source: &str) -> Vec<String> {
+        mutations_for(source)
+            .into_iter()
+            .filter(|m| m.operator == "CALL-001")
+            .map(|m| m.original)
+            .collect()
+    }
+
+    #[test]
+    fn option_address_binding_is_visible_in_match_guard_and_body() {
+        let guard = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(guard, ["&target"]);
+
+        let body = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) => { env.invoke_contract::<()>(&target, &sym, args.clone()); }
+                    None => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(body, ["&target"]);
+    }
+
+    #[test]
+    fn option_address_binding_does_not_leak_into_other_arms_or_after_the_match() {
+        let targets = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, maybe: Option<Address>, sym: Symbol, args: Vec<Val>) {
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    None => { env.invoke_contract::<()>(&target, &sym, args.clone()); }
+                    _ => {}
+                }
+                env.invoke_contract::<()>(&target, &sym, args.clone());
+            }
+            "#,
+        );
+        assert_eq!(targets, ["&target"]);
+    }
+
+    #[test]
+    fn typed_local_option_address_is_explicit_binding_evidence() {
+        let typed = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, sym: Symbol, args: Vec<Val>) {
+                let maybe: Option<Address> = None;
+                match maybe {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert_eq!(typed, ["&target"]);
+
+        // An unannotated scrutinee is not evidence of an Address payload.
+        let untyped = call_targets(
+            r#"
+            fn f(env: Env, admin: Address, sym: Symbol, args: Vec<Val>) {
+                match lookup(&env) {
+                    Some(target) if env.invoke_contract::<bool>(&target, &sym, args.clone()) => {}
+                    _ => {}
+                }
+            }
+            "#,
+        );
+        assert!(untyped.is_empty());
+    }
+
+    #[test]
+    fn project_config_fills_only_options_the_command_line_leaves_unset() {
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{"version":1,"package":["a","b"],"operator":"AUTH-001","include_path":["src/**"],"runner":"nextest","jobs":3}"#,
+        )
+        .unwrap();
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Nothing set on the command line: every config key applies, in fixed order.
+        assert_eq!(
+            config.as_args(true, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**",
+                "--runner=nextest",
+                "--jobs=3",
+            ])
+        );
+        // Explicit CLI flags (long, `=`, and attached short forms) win.
+        assert_eq!(
+            config.as_args(
+                true,
+                &args(&[
+                    ".",
+                    "--operator",
+                    "TTL-001",
+                    "-pvault",
+                    "--runner=cargo-test",
+                    "-j2"
+                ])
+            ),
+            args(&["--include-path=src/**"])
+        );
+        // `list` has no runner options, so those keys are not injected.
+        assert_eq!(
+            config.as_args(false, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**"
+            ])
+        );
+        // Flags after `--` are not options.
+        assert!(cli_sets_flag(
+            &args(&["--operator", "X"]),
+            "--operator",
+            None
+        ));
+        assert!(!cli_sets_flag(
+            &args(&["--", "--operator"]),
+            "--operator",
+            None
+        ));
+    }
+
+    #[test]
+    fn project_config_rejects_unknown_keys_commands_and_bad_versions() {
+        let dir = std::env::temp_dir().join(format!("soro-config-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let error = |text: &str| {
+            load_project_config(&write("case.json", text))
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert!(load_project_config(&write("ok.json", r#"{"version":1,"package":["a"]}"#)).is_ok());
+        assert!(error(r#"{"version":1,"bogus":true}"#).contains("invalid project config"));
+        assert!(error(r#"{"version":2}"#).contains("unsupported project config version 2"));
+        assert!(error(r#"{"version":1,"test_command":"rm -rf /"}"#)
+            .contains("test_command is not allowed"));
+        assert!(error(r#"{"version":1,"operator":"NOPE-1"}"#).contains("unknown operator"));
+        assert!(error(r#"{"version":1,"runner":"make"}"#).contains("runner must be"));
+        assert!(error("{").contains("invalid project config"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8871,6 +12783,60 @@ mod tests {
         );
 
         assert!(mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn parenthesized_and_dereferenced_known_accessor_gets_ttl_mutant() {
+        let parenthesized = mutations_for(
+            r#"
+            fn keep_alive(env: Env, key: DataKey) {
+                let persistent = env.storage().persistent();
+                (persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert_eq!(
+            parenthesized
+                .iter()
+                .filter(|m| m.operator == "TTL-001")
+                .count(),
+            1
+        );
+
+        let dereferenced = mutations_for(
+            r#"
+            fn keep_alive(persistent: &soroban_sdk::storage::Persistent, key: DataKey) {
+                (*persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        let removal = dereferenced
+            .iter()
+            .find(|m| m.operator == "TTL-001")
+            .expect("deref of a known typed accessor should be recognized");
+        assert!(removal.original.contains("(*persistent)"));
+    }
+
+    #[test]
+    fn dereferenced_unknown_smart_pointer_gets_no_ttl_mutant() {
+        let mutants = mutations_for(
+            r#"
+            fn keep_alive(cache: Box<Cache>, boxed: Box<soroban_sdk::storage::Persistent>, key: DataKey) {
+                (*cache).extend_ttl(&key, 100, 1000);
+                (*boxed).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn deref_receiver_ident_unwraps_only_plain_bindings() {
+        let ident = |source: &str| receiver_ident(&syn::parse_str::<Expr>(source).unwrap());
+        assert_eq!(ident("(*client)").as_deref(), Some("client"));
+        assert_eq!(ident("*&client").as_deref(), Some("client"));
+        assert_eq!(ident("*self.client"), None);
+        assert_eq!(ident("-value"), None);
     }
 
     #[test]
@@ -9833,12 +13799,14 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
             &target,
             &[],
             false,
+            0,
         )
         .expect("mutant execution should succeed");
 
@@ -10009,11 +13977,15 @@ mod tests {
                     test_dir: None,
                     test_command: "cargo test -q",
                     failure_log_dir: None,
+                    compile_command: None,
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
                     jobs,
                     timing: false,
+                    run_budget: None,
+                    fail_fast: false,
+                    retries: 0,
                 },
                 &mut |mutant, outcome| {
                     reported.push((mutant.id.clone(), outcome_label(outcome)));
@@ -10024,7 +13996,14 @@ mod tests {
 
             let labels = outcomes
                 .iter()
-                .map(|execution| outcome_label(&execution.outcome))
+                .map(|execution| {
+                    outcome_label(
+                        &execution
+                            .as_ref()
+                            .expect("every mutant should have an outcome")
+                            .outcome,
+                    )
+                })
                 .collect::<Vec<_>>();
             assert_eq!(labels, ["KILLED", "SURVIVED", "SURVIVED"], "jobs={jobs}");
             assert_eq!(
@@ -10123,6 +14102,9 @@ mod tests {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
             timing: None,
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .unwrap();
         assert!(without.get("timing").is_none());
@@ -10135,6 +14117,9 @@ mod tests {
                 compile_ms: Some(4),
                 test_ms: Some(3),
             }),
+            timeout_phase: None,
+            failure_reason: None,
+            retry: None,
         })
         .unwrap();
         assert_eq!(with["timing"]["total_ms"], 9);
@@ -10175,6 +14160,156 @@ mod tests {
             compile_command_for("cargo nextest run").as_deref(),
             Some("cargo test --no-run")
         );
+        // A wrapper test command has no inferable gate on its own (#320).
+        assert_eq!(compile_command_for("./scripts/test.sh"), None);
+    }
+
+    #[test]
+    fn explicit_compile_command_takes_precedence_over_inference() {
+        // Wrapper: inference is impossible, the override supplies the gate.
+        assert_eq!(
+            effective_compile_command(Some("cargo test --no-run -q"), "./scripts/test.sh")
+                .as_deref(),
+            Some("cargo test --no-run -q")
+        );
+        // Recognizable Cargo command: the override still wins over the
+        // inferred `cargo test --no-run -q` gate.
+        assert_eq!(
+            effective_compile_command(Some("./scripts/build.sh"), "cargo test -q").as_deref(),
+            Some("./scripts/build.sh")
+        );
+        // Nextest: the override wins over the inferred gate as well.
+        assert_eq!(
+            effective_compile_command(Some("cargo check -q"), "cargo nextest run").as_deref(),
+            Some("cargo check -q")
+        );
+        // No override: historical inference is unchanged.
+        assert_eq!(
+            effective_compile_command(None, "cargo test -q").as_deref(),
+            Some("cargo test --no-run -q")
+        );
+        assert_eq!(effective_compile_command(None, "./scripts/test.sh"), None);
+    }
+
+    #[test]
+    fn explicit_compile_command_is_validated_like_the_test_command() {
+        assert_eq!(validate_compile_command(None).unwrap(), None);
+        assert_eq!(
+            validate_compile_command(Some("cd contracts && cargo test --no-run -q"))
+                .unwrap()
+                .as_deref(),
+            Some("cd contracts && cargo test --no-run -q")
+        );
+        for invalid in ["", "   ", "cargo\r test", "cargo\u{0} test"] {
+            let error = validate_compile_command(Some(invalid))
+                .expect_err("invalid compile command must be rejected");
+            assert!(
+                error.to_string().contains("--compile-command"),
+                "{invalid:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_gate_preserves_cargo_feature_selections() {
+        // #321: every feature-selection form must reach the compile gate
+        // unchanged, in its original position relative to other arguments.
+        for (test_command, expected) in [
+            (
+                "cargo test -q --features extra",
+                "cargo test --no-run -q --features extra",
+            ),
+            (
+                "cargo test --features=extra,other -q",
+                "cargo test --no-run --features=extra,other -q",
+            ),
+            (
+                "cargo test --features 'extra other'",
+                "cargo test --no-run --features 'extra other'",
+            ),
+            ("cargo test -F extra", "cargo test --no-run -F extra"),
+            (
+                "cargo test -q --no-default-features",
+                "cargo test --no-run -q --no-default-features",
+            ),
+            (
+                "cargo test --no-default-features --features extra",
+                "cargo test --no-run --no-default-features --features extra",
+            ),
+            (
+                "cargo test -q --all-features",
+                "cargo test --no-run -q --all-features",
+            ),
+            (
+                "RUSTFLAGS='-Dwarnings' cargo +stable test -p pool --all-features auth",
+                "RUSTFLAGS='-Dwarnings' cargo +stable test --no-run -p pool --all-features auth",
+            ),
+            (
+                "cd contracts && cargo test --no-default-features --features extra",
+                "cd contracts && cargo test --no-run --no-default-features --features extra",
+            ),
+            // An existing compile-only command keeps its feature selection
+            // and is not rewritten.
+            (
+                "cargo test --no-run --features extra",
+                "cargo test --no-run --features extra",
+            ),
+            (
+                "cargo test --all-features --no-run -q",
+                "cargo test --all-features --no-run -q",
+            ),
+            // Test-harness arguments after `--` stay after the separator.
+            (
+                "cargo test --features extra -- auth --exact",
+                "cargo test --no-run --features extra -- auth --exact",
+            ),
+            // A harness `--no-run` after `--` is not a Cargo argument, so
+            // the compile gate must still be derived.
+            (
+                "cargo test --features extra -- --no-run",
+                "cargo test --no-run --features extra -- --no-run",
+            ),
+            // A `--no-run` in an earlier shell segment must not suppress
+            // the compile gate for the Cargo invocation.
+            (
+                "echo --no-run && cargo test --all-features",
+                "echo --no-run && cargo test --no-run --all-features",
+            ),
+            // Nextest selections compile through the equivalent Cargo gate.
+            (
+                "cargo nextest run --features extra",
+                "cargo test --no-run --features extra",
+            ),
+            (
+                "cargo nextest run --no-default-features",
+                "cargo test --no-run --no-default-features",
+            ),
+            (
+                "cargo nextest run --all-features",
+                "cargo test --no-run --all-features",
+            ),
+        ] {
+            assert_eq!(
+                compile_command_for(test_command).as_deref(),
+                Some(expected),
+                "{test_command}"
+            );
+        }
+
+        // Unrecognized subcommands decline inference instead of being
+        // rewritten into a different command.
+        assert_eq!(
+            compile_command_for("cargo test --features extra && echo --no-run").as_deref(),
+            Some("cargo test --no-run --features extra && echo --no-run")
+        );
+        assert_eq!(
+            compile_command_for("cargo test --features extra; echo --no-run").as_deref(),
+            Some("cargo test --no-run --features extra; echo --no-run")
+        );
+        assert_eq!(compile_command_for("cargo testfoo --features extra"), None);
+        assert_eq!(compile_command_for("cargo +stable testfoo"), None);
+        assert_eq!(compile_command_for("cargo nextest runfoo"), None);
+        assert_eq!(compile_command_for("cargo check --all-features"), None);
     }
 }
 
@@ -10337,6 +14472,8 @@ mod discovery_quality_regressions {
 
     #[test]
     fn utf8_column_conversion_rejects_mid_character_and_bad_ranges() {
+        use cargo_soro_mutants::span::line_column_to_offset;
+
         assert_eq!(line_column_to_offset("λx\n", 1, 1), Some(2));
         assert_eq!(line_column_to_offset("λx\n", 1, 2), Some(3));
         assert_eq!(line_column_to_offset("🦀\n", 1, 1), Some(4));
@@ -10371,5 +14508,158 @@ mod discovery_quality_regressions {
             );
         }
         assert!(in_memory(unrelated).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod selection_profile_tests {
+    use super::*;
+
+    #[test]
+    fn operator_union_label_is_sorted_and_deduplicated() {
+        let operators = vec![
+            "TOKEN-001".to_owned(),
+            "AUTH-001".to_owned(),
+            "TOKEN-001".to_owned(),
+        ];
+        assert_eq!(
+            selection_identity(&operators, &[], false).as_deref(),
+            Some("AUTH-001,TOKEN-001")
+        );
+        assert_eq!(
+            selection_identity(&["AUTH-001".to_owned()], &[], false).as_deref(),
+            Some("AUTH-001")
+        );
+        assert_eq!(selection_identity(&[], &[], false), None);
+    }
+
+    #[test]
+    fn exclude_operator_conflicting_with_selection_is_rejected() {
+        let operators = vec!["AUTH-001".to_owned()];
+        assert!(validate_operator_selection(&operators, &["AUTH-001".to_owned()]).is_err());
+        assert!(validate_operator_selection(&operators, &["TOKEN-001".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn production_only_skips_test_paths_and_test_items() {
+        assert!(is_test_only_path(Path::new("tests/foo.rs")));
+        assert!(is_test_only_path(Path::new("src/foo_tests.rs")));
+        assert!(!is_test_only_path(Path::new("src/foo.rs")));
+        let source = "pub fn live() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n#[test]\nfn top() {}\n";
+        let file = syn::parse_file(source).expect("fixture should parse");
+        let ranges = test_only_ranges(source, &file);
+        assert_eq!(ranges.len(), 2);
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("live").unwrap())));
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("mod tests").unwrap())));
+    }
+
+    #[test]
+    fn suppression_directives_are_parsed_and_validated() {
+        let source = "fn a() {\n    // soro-mutants: allow(AUTH-001) reason: guard is intentional\n    check();\n}\n";
+        let parsed = parse_suppression_directives(source, Path::new("src/lib.rs"))
+            .expect("valid directive should parse");
+        assert_eq!(parsed, vec![(3, "AUTH-001".to_owned())]);
+
+        let missing_reason = "// soro-mutants: allow(AUTH-001)\nfn a() {}\n";
+        assert!(parse_suppression_directives(missing_reason, Path::new("src/lib.rs")).is_err());
+        let unknown_operator = "// soro-mutants: allow(NOPE-999) reason: x\nfn a() {}\n";
+        assert!(parse_suppression_directives(unknown_operator, Path::new("src/lib.rs")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod maintainer_nested_test_regression {
+    use super::*;
+    #[test]
+    fn production_profile_does_not_follow_includes_in_test_modules() {
+        let file = syn::parse_file(
+            "#[cfg(test)] mod tests { include!(\"only-test.inc\"); } include!(\"live.inc\");",
+        )
+        .unwrap();
+        let all = collect_includes(&file, false);
+        let production = collect_includes(&file, true);
+        assert_eq!(all.len(), 2);
+        assert_eq!(production.len(), 1);
+        assert!(matches!(&production[0], IncludeRef::Literal(path) if path == "live.inc"));
+    }
+
+    #[test]
+    fn same_line_production_code_is_not_excluded() {
+        let source = "#[cfg(test)] mod tests { fn helper() {} } fn production() {}";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_ranges(source, &syntax);
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("helper").unwrap())));
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("production").unwrap())));
+    }
+
+    #[test]
+    fn nested_cfg_test_modules_are_excluded() {
+        let source = "mod outer {\n #[cfg(test)]\n mod tests {\n  fn test_only() {}\n }\n}\n";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_ranges(source, &syntax);
+        assert!(
+            ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&source.find("fn test_only").unwrap())),
+            "nested test module not detected: {ranges:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_raw_string_regression {
+    use super::*;
+    #[test]
+    fn raw_string_is_not_a_directive() {
+        let source = "const EXAMPLE: &str = r#\"\n// soro-mutants: allow(AUTH-001) reason: example\n\"#;\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_block_comment_regression {
+    use super::*;
+    #[test]
+    fn block_comment_content_is_not_a_directive() {
+        let source = "/*\n// soro-mutants: allow(AUTH-001) reason: example\n*/\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn real_directive_skips_nested_block_comments_and_string_delimiters() {
+        let source = "const S: &str = \"/* 🦀\";\n// soro-mutants: allow(AUTH-001) reason: intended\n/* nested /* comment */ still comment */\nfn actual() {}\n";
+        assert_eq!(
+            parse_suppression_directives(source, Path::new("src/lib.rs")).unwrap(),
+            vec![(4, "AUTH-001".to_owned())]
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_type_alias_regression {
+    use super::*;
+    #[test]
+    fn resolves_only_finite_nongeneric_explicit_sdk_chains() {
+        let f = syn::parse_file("type First = soroban_sdk::Address; type Second = First; type Generic<T> = soroban_sdk::Address; type A = B; type B = A; type Other = something::Address;").unwrap();
+        let aliases = soroban_aliases(&f.items);
+        assert_eq!(aliases.get("Second"), Some(&SorobanAlias::Address));
+        for name in ["Generic", "A", "B", "Other"] {
+            assert!(!aliases.contains_key(name));
+        }
     }
 }
