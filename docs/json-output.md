@@ -154,3 +154,18 @@ When `complete` is `false`, outcome counts and any score computed from them desc
 ## Timing fields
 
 When `test --timing` is set, `metadata.timing` holds run-level phase durations in milliseconds: `discovery_ms`, `baseline_ms`, `mutant_wall_ms`, `compile_ms`, and `test_ms`. Each result then has `timing` with `total_ms`, and `compile_ms` and `test_ms` when those gates ran. Both fields are absent without the flag, so existing consumers are unaffected. The values vary between runs.
+
+
+### Viable mutation scores
+
+The additive score_summary object and operator_scores map report
+viable (killed plus survived) and the unrounded score percentage.
+Unviable and timed-out mutants are excluded. A group with no viable
+mutants has a null score; existing outcome counts remain unchanged.
+
+### Package summaries and outcome source
+
+Each result identifies its containing workspace package when discoverable and
+its outcome source as executed, cache, or resume. Test metadata aggregates
+source_counts, by_package outcome counts, and package_scores. Files that
+cannot be associated with a discovered package have no package field.

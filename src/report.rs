@@ -155,6 +155,31 @@ impl OutcomeCounts {
     }
 }
 
+/// Viable mutants are killed or survived; timeouts and unviable mutants
+/// never contribute to the score denominator.
+#[derive(Clone, Debug, Serialize)]
+pub struct ScoreSummary {
+    pub viable: usize,
+    pub score: Option<f64>,
+}
+
+impl From<OutcomeCounts> for ScoreSummary {
+    fn from(counts: OutcomeCounts) -> Self {
+        let viable = counts.viable();
+        Self {
+            viable,
+            score: (viable > 0).then(|| counts.score()),
+        }
+    }
+}
+
+pub fn operator_scores<R: ReportRecord>(results: &[R]) -> BTreeMap<String, ScoreSummary> {
+    summary_by_operator(results)
+        .into_iter()
+        .map(|(operator, counts)| (operator, counts.into()))
+        .collect()
+}
+
 /// The view of a result that report summaries need.
 ///
 /// The CLI implements this for its internal result type, which carries byte
@@ -236,6 +261,8 @@ pub struct JsonListReport<'a, Mutant, Metadata, Suppressed> {
 pub struct JsonTestReport<'a, Record = ReportResult, Metadata = ReportMetadata, Suppressed = ()> {
     pub schema_version: u32,
     pub results: &'a [Record],
+    pub score_summary: ScoreSummary,
+    pub operator_scores: BTreeMap<String, ScoreSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<&'a Metadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,6 +317,8 @@ pub fn serialize_json(
     let report: JsonTestReport<'_> = JsonTestReport {
         schema_version: REPORT_SCHEMA_VERSION,
         results,
+        score_summary: OutcomeCounts::tally(results).into(),
+        operator_scores: operator_scores(results),
         metadata,
         suppression: None,
         by_operator: None,
@@ -306,6 +335,8 @@ pub fn serialize_json_with_breakdowns(
     let report: JsonTestReport<'_> = JsonTestReport {
         schema_version: REPORT_SCHEMA_VERSION,
         results,
+        score_summary: OutcomeCounts::tally(results).into(),
+        operator_scores: operator_scores(results),
         metadata,
         suppression: None,
         by_operator: Some(summary_by_operator(results)),
@@ -470,6 +501,20 @@ mod scalability_tests {
         assert_eq!(counts.viable(), 4);
         assert_eq!(counts.score(), 50.0);
         assert_eq!(OutcomeCounts::default().score(), 0.0);
+    }
+
+    #[test]
+    fn scores_exclude_nonviable_outcomes_and_are_null_for_empty_groups() {
+        let records = synthetic_results(4);
+        let scores = operator_scores(&records);
+        assert_eq!(scores["AUTH-001"].viable, 2);
+        assert_eq!(scores["AUTH-001"].score, Some(50.0));
+        let empty: ScoreSummary = OutcomeCounts::default().into();
+        assert_eq!(empty.viable, 0);
+        assert_eq!(empty.score, None);
+        let mut nonviable = OutcomeCounts::default();
+        nonviable.record(ReportOutcome::Timeout);
+        assert_eq!(ScoreSummary::from(nonviable).score, None);
     }
 
     #[test]
