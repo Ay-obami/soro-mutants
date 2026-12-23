@@ -132,3 +132,42 @@ fn no_build_script_no_diagnostic() {
         "unexpected build-script diagnostic for a project without build.rs; got:\n{err}"
     );
 }
+
+#[test]
+fn build_script_with_external_input_disables_result_reuse() {
+    let temp = TempDir::new("external-input");
+    let root = temp.path().join("project");
+    let target = temp.path().join("target");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let input = temp.path().join("external.txt");
+    fs::write(&input, "first").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='cache-build-input'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub struct Address; impl Address { pub fn require_auth(&self) {} } pub fn run(a: Address) { a.require_auth(); }").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        format!(
+            "fn main() {{ let _ = std::fs::read({:?}).unwrap(); }}",
+            input
+        ),
+    )
+    .unwrap();
+    let first = run(&root, &target);
+    assert!(first.status.success(), "{}", stderr(&first));
+    fs::write(input, "second").unwrap();
+    let second = run(&root, &target);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("cache disabled"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(
+        !stderr(&second).contains("cache hit"),
+        "{}",
+        stderr(&second)
+    );
+}

@@ -21,6 +21,9 @@
           "message": {
             "text": "Surviving mutant M0001 (AUTH-001): tests did not detect remove current_admin.require_auth(). This is a test-quality signal; it does not establish a security flaw."
           },
+          "partialFingerprints": {
+            "soro-mutants/v1": "5d2213d545c7ce1c"
+          },
           "properties": {
             "description": "remove current_admin.require_auth()",
             "function": "change_admin",

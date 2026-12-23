@@ -66,14 +66,13 @@ fn setup_project_with_outside_path_dep(base: &TempDir) -> (PathBuf, PathBuf) {
     fs::write(project_dir.join("src/lib.rs"), src).unwrap();
 
     // Write a Cargo.toml that references the sibling ext-lib via a path dep.
-    let manifest = format!(
+    let manifest =
         "[package]\nname = \"project\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\
          [lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\
          [dependencies]\nsoroban-sdk = \"=25.3.0\"\n\
-         ext-lib = {{ path = \"../ext-lib\" }}\n\
-         [dev-dependencies]\nsoroban-sdk = {{ version = \"=25.3.0\", features = [\"testutils\"] }}\n\
-         [workspace]\n"
-    );
+         ext-lib = { path = \"../ext-lib\" }\n\
+         [dev-dependencies]\nsoroban-sdk = { version = \"=25.3.0\", features = [\"testutils\"] }\n\
+         [workspace]\n";
     fs::write(project_dir.join("Cargo.toml"), manifest).unwrap();
 
     let target = base.path().join("target");
@@ -111,7 +110,11 @@ fn outside_path_dep_change_invalidates_cache() {
 
     let first = run(&project, &target, &["--cache"]);
     assert!(first.status.success(), "{}", stderr(&first));
-    assert!(target.join("result-cache.json").exists());
+    assert!(
+        stderr(&first).contains("result cache disabled"),
+        "{}",
+        stderr(&first)
+    );
 
     // Mutate the external dependency source.
     let ext_lib = base.path().join("ext-lib/src/lib.rs");
@@ -124,14 +127,14 @@ fn outside_path_dep_change_invalidates_cache() {
     // Cache must miss because the outside dep changed.
     let combined = format!("{}{}", stdout(&second), stderr(&second));
     assert!(
-        combined.contains("cache miss") || combined.contains("cache identity"),
+        combined.contains("result cache disabled"),
         "expected a cache miss after mutating an outside path dep; got:\n{combined}"
     );
 }
 
 /// When nothing changes, the cache should hit on the second run.
 #[test]
-fn outside_path_dep_unchanged_gives_cache_hit() {
+fn outside_path_dep_unchanged_still_disables_cache() {
     let base = TempDir::new("path-dep-hit");
     let (project, target) = setup_project_with_outside_path_dep(&base);
 
@@ -142,8 +145,9 @@ fn outside_path_dep_unchanged_gives_cache_hit() {
     let second = run(&project, &target, &["--cache"]);
     assert!(second.status.success(), "{}", stderr(&second));
     assert!(
-        stdout(&second).contains("(cache hit)"),
-        "expected cache hit on second identical run; got:\n{}",
-        stdout(&second)
+        stderr(&second).contains("result cache disabled"),
+        "{}",
+        stderr(&second)
     );
+    assert!(!stdout(&second).contains("(cache hit)"));
 }

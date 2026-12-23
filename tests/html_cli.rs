@@ -37,6 +37,17 @@ fn html_report_is_portable_deterministic_and_contains_mutant_details() {
     assert!(html.contains("Survived"));
     assert!(html.contains("src/lib.rs"));
     assert!(html.contains("require_auth()"));
+    assert!(html.contains("<form class=\"filters\" aria-label=\"Filter mutants\">"));
+    assert!(html.contains("<legend>Filter by outcome</legend>"));
+    assert!(html.contains("<legend>Filter by operator</legend>"));
+    assert!(html.contains("role=\"status\" aria-live=\"polite\""));
+    assert!(html.contains("<span class=\"total-count\">1</span>"));
+    assert!(
+        html.contains("<details class=\"mutant-diff\"><summary>Original vs. mutant diff</summary>")
+    );
+    assert!(html.contains("<del class=\"diff-del\">"));
+    assert!(html.contains("data-fingerprint=\""));
+    assert!(html.contains("data-outcome=\"SURVIVED\""));
 }
 
 #[test]

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://soro-mutants.dev/schemas/v1/operators.schema.json",
+  "title": "Soro Mutants operators report v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "operators"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "operators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "description"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "suppression": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}

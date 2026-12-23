@@ -74,7 +74,7 @@ pub struct ReportMutant {
     pub description: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReportTiming {
     pub total_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,7 +91,7 @@ pub struct ReportResult {
     pub timing: Option<ReportTiming>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReportRunTiming {
     pub discovery_ms: u64,
     pub baseline_ms: u64,
@@ -130,44 +130,116 @@ impl OutcomeCounts {
             ReportOutcome::Timeout => self.timeout += 1,
         }
     }
+
+    /// Counts every outcome in `results`.
+    pub fn tally<R: ReportRecord>(results: &[R]) -> Self {
+        let mut counts = Self::default();
+        for result in results {
+            counts.record(result.outcome());
+        }
+        counts
+    }
+
+    /// Mutants that contribute to the score: killed plus survived.
+    pub fn viable(&self) -> usize {
+        self.killed + self.survived
+    }
+
+    /// Unrounded semantic score in percent, or 0 without viable mutants.
+    pub fn score(&self) -> f64 {
+        if self.viable() == 0 {
+            0.0
+        } else {
+            100.0 * self.killed as f64 / self.viable() as f64
+        }
+    }
 }
 
-pub fn summary_by_operator(results: &[ReportResult]) -> BTreeMap<String, OutcomeCounts> {
+/// The view of a result that report summaries need.
+///
+/// The CLI implements this for its internal result type, which carries byte
+/// offsets that are never serialized, so both share one set of summaries.
+pub trait ReportRecord {
+    fn operator(&self) -> &str;
+    /// Project-relative path, as it should appear in the report.
+    fn file(&self) -> String;
+    fn function(&self) -> Option<&str>;
+    fn outcome(&self) -> ReportOutcome;
+}
+
+impl ReportRecord for ReportResult {
+    fn operator(&self) -> &str {
+        &self.mutant.operator
+    }
+
+    fn file(&self) -> String {
+        self.mutant.file.clone()
+    }
+
+    fn function(&self) -> Option<&str> {
+        self.mutant.function.as_deref()
+    }
+
+    fn outcome(&self) -> ReportOutcome {
+        self.outcome
+    }
+}
+
+pub fn summary_by_operator<R: ReportRecord>(results: &[R]) -> BTreeMap<String, OutcomeCounts> {
     let mut map: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
     for r in results {
-        map.entry(r.mutant.operator.clone())
+        map.entry(r.operator().to_owned())
             .or_default()
-            .record(r.outcome);
+            .record(r.outcome());
     }
     map
 }
 
-pub fn summary_by_file(results: &[ReportResult]) -> BTreeMap<String, OutcomeCounts> {
+pub fn summary_by_file<R: ReportRecord>(results: &[R]) -> BTreeMap<String, OutcomeCounts> {
     let mut map: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
     for r in results {
-        map.entry(r.mutant.file.clone())
-            .or_default()
-            .record(r.outcome);
+        map.entry(r.file()).or_default().record(r.outcome());
     }
     map
 }
 
-pub fn summary_by_function(results: &[ReportResult]) -> BTreeMap<String, OutcomeCounts> {
+pub fn summary_by_function<R: ReportRecord>(results: &[R]) -> BTreeMap<String, OutcomeCounts> {
     let mut map: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
     for r in results {
-        if let Some(ref func) = r.mutant.function {
-            map.entry(func.clone()).or_default().record(r.outcome);
+        if let Some(func) = r.function() {
+            map.entry(func.to_owned()).or_default().record(r.outcome());
         }
     }
     map
 }
 
+/// Equivalence-suppression block shared by the list and test envelopes.
 #[derive(Serialize)]
-pub struct JsonTestReport<'a> {
+pub struct JsonSuppression<'a, D> {
+    pub count: usize,
+    pub details: &'a [D],
+}
+
+/// The `list --json` envelope.
+#[derive(Serialize)]
+pub struct JsonListReport<'a, Mutant, Metadata, Suppressed> {
     pub schema_version: u32,
-    pub results: &'a [ReportResult],
+    pub mutants: &'a [Mutant],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<&'a ReportMetadata>,
+    pub metadata: Option<Metadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppression: Option<JsonSuppression<'a, Suppressed>>,
+}
+
+/// The `test --json` envelope. Field order is the serialized order.
+#[derive(Serialize)]
+pub struct JsonTestReport<'a, Record = ReportResult, Metadata = ReportMetadata, Suppressed = ()> {
+    pub schema_version: u32,
+    pub results: &'a [Record],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<&'a Metadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppression: Option<JsonSuppression<'a, Suppressed>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_operator: Option<BTreeMap<String, OutcomeCounts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -215,10 +287,11 @@ pub fn serialize_json(
     results: &[ReportResult],
     metadata: Option<&ReportMetadata>,
 ) -> Result<String, String> {
-    let report = JsonTestReport {
+    let report: JsonTestReport<'_> = JsonTestReport {
         schema_version: REPORT_SCHEMA_VERSION,
         results,
         metadata,
+        suppression: None,
         by_operator: None,
         by_file: None,
         by_function: None,
@@ -230,10 +303,11 @@ pub fn serialize_json_with_breakdowns(
     results: &[ReportResult],
     metadata: Option<&ReportMetadata>,
 ) -> Result<String, String> {
-    let report = JsonTestReport {
+    let report: JsonTestReport<'_> = JsonTestReport {
         schema_version: REPORT_SCHEMA_VERSION,
         results,
         metadata,
+        suppression: None,
         by_operator: Some(summary_by_operator(results)),
         by_file: Some(summary_by_file(results)),
         by_function: Some(summary_by_function(results)),
@@ -243,28 +317,15 @@ pub fn serialize_json_with_breakdowns(
 
 pub fn serialize_markdown(results: &[ReportResult]) -> Result<String, String> {
     let mut out = String::new();
-    let killed = results
-        .iter()
-        .filter(|r| r.outcome == ReportOutcome::Killed)
-        .count();
-    let survived = results
-        .iter()
-        .filter(|r| r.outcome == ReportOutcome::Survived)
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|r| r.outcome == ReportOutcome::Unviable)
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|r| r.outcome == ReportOutcome::Timeout)
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        100.0 * (killed as f64) / (viable as f64)
-    };
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let OutcomeCounts {
+        killed,
+        survived,
+        unviable,
+        timeout,
+        ..
+    } = counts;
 
     writeln!(out, "# Soro Mutants Report\n").map_err(|e| e.to_string())?;
     writeln!(out, "| Metric | Count |").map_err(|e| e.to_string())?;
@@ -323,26 +384,7 @@ pub fn serialize_markdown(results: &[ReportResult]) -> Result<String, String> {
 
 pub fn serialize_html(results: &[ReportResult]) -> Result<String, String> {
     let mut out = String::new();
-    let mut counts = [0usize; 4];
-    let mut by_operator: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
-
-    for r in results {
-        let idx = match r.outcome {
-            ReportOutcome::Killed => 0,
-            ReportOutcome::Survived => 1,
-            ReportOutcome::Unviable => 2,
-            ReportOutcome::Timeout => 3,
-        };
-        counts[idx] += 1;
-        by_operator.entry(&r.mutant.operator).or_default()[idx] += 1;
-    }
-
-    let viable = counts[0] + counts[1];
-    let score = if viable == 0 {
-        0.0
-    } else {
-        counts[0] as f64 * 100.0 / viable as f64
-    };
+    let score = OutcomeCounts::tally(results).score();
 
     writeln!(
         out,
@@ -419,6 +461,15 @@ mod scalability_tests {
                 timing: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn tally_scores_viable_outcomes_only() {
+        let counts = OutcomeCounts::tally(&synthetic_results(8));
+        assert_eq!(counts.generated, 8);
+        assert_eq!(counts.viable(), 4);
+        assert_eq!(counts.score(), 50.0);
+        assert_eq!(OutcomeCounts::default().score(), 0.0);
     }
 
     #[test]
