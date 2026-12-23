@@ -7762,6 +7762,18 @@ fn is_soroban_storage_accessor(expr: &Expr, env_params: &[String]) -> bool {
     }
 }
 
+fn is_storage_has_predicate(expr: &Expr, known_accessors: &[String], env_params: &[String]) -> bool {
+    match expr {
+        Expr::MethodCall(call) if ident_eq(&call.method, "has") && call.args.len() == 1 => {
+            is_soroban_storage_accessor(&call.receiver, env_params)
+                || receiver_ident(&call.receiver)
+                    .is_some_and(|name| contains_ident(known_accessors, &name))
+        }
+        Expr::Paren(paren) => is_storage_has_predicate(&paren.expr, known_accessors, env_params),
+        _ => false,
+    }
+}
+
 fn is_ttl_receiver(expr: &Expr, known_accessors: &[String], env_params: &[String]) -> bool {
     if is_soroban_storage_accessor(expr, env_params) {
         return true;
@@ -11256,6 +11268,39 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "STORAGE-001"));
+    }
+
+    #[test]
+    fn storage_has_predicate_mutates_both_polarities() {
+        let mutants = mutations_for(
+            r#"
+            fn check(env: Env, key: u32) -> bool {
+                if env.storage().persistent().has(&key) { true } else { false }
+            }
+            fn check_typed(store: soroban_sdk::storage::Persistent, key: u32) -> bool {
+                if store.has(&key) { true } else { false }
+            }
+            "#,
+        );
+        let found: Vec<_> = mutants.iter().filter(|m| m.operator == "STORAGE-002").collect();
+        assert_eq!(found.len(), 4);
+        assert_eq!(found.iter().filter(|m| m.replacement == "true").count(), 2);
+        assert_eq!(found.iter().filter(|m| m.replacement == "false").count(), 2);
+    }
+
+    #[test]
+    fn storage_has_predicate_ignores_custom_has() {
+        let mutants = mutations_for(
+            r#"
+            fn check(cache: Cache, key: u32) -> bool {
+                if cache.has(&key) { true } else { false }
+            }
+            fn bare(env: Env, key: u32) -> bool {
+                env.storage().instance().has(&key)
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "STORAGE-002"));
     }
 
     #[test]

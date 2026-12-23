@@ -63,6 +63,10 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
         "replace a direct Soroban storage class accessor with another storage class",
     ),
     (
+        "STORAGE-002",
+        "replace a storage has() branch predicate with true or false",
+    ),
+    (
         "TOKEN-001",
         "swap the sender and recipient arguments of a token transfer",
     ),
