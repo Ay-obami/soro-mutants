@@ -35,6 +35,7 @@ match the current run. These are the complete inputs to the key:
 | `lockfile_hash` | Direct hash of `Cargo.lock`; dependency resolution must be identical |
 | `toolchain_file_hash` | Hash of `rust-toolchain.toml` or `rust-toolchain`, if present |
 | `test_command` | Resolved runner command (after `--runner` and `--package` normalization), including all arguments |
+| `compile_command` | Explicit `--compile-command` gate, or absent when the gate is inferred from `test_command`; it decides `UNVIABLE` versus `KILLED` |
 | `rustc_version` | Toolchain identity reported by `rustc --version` |
 | `cargo_version` | Cargo identity reported by `cargo --version` |
 | `packages` | `--package` selection |
@@ -84,7 +85,7 @@ Any change to an identity input above invalidates the cache. In particular:
 
 - source code, `Cargo.lock`, a `rust-toolchain*` file, or a path dependency
   changes;
-- the test command, runner, package, operator, file/function filter,
+- the test command, explicit compile command, runner, package, operator, file/function filter,
   exclusion, shard, changed-selection setting, or `test_dir` changes;
 - the rustc/cargo version or relevant execution environment variables change;
 - compile/test timeouts or concurrency change;

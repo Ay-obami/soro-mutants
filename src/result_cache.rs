@@ -26,6 +26,8 @@ pub(crate) struct ResultCacheIdentity {
     #[serde(default)]
     pub(crate) cargo_config_hash: String,
     pub(crate) test_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compile_command: Option<String>,
     pub(crate) rustc_version: Option<String>,
     pub(crate) cargo_version: Option<String>,
     pub(crate) packages: Vec<String>,

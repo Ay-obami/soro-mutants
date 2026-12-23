@@ -63,3 +63,20 @@ fn matching_package_in_test_command_runs_without_double_scoping() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Survived  : 1"), "{stdout}");
 }
+
+#[test]
+fn conflicting_explicit_compile_package_is_rejected_before_baseline() {
+    let output = run(&[
+        "-p",
+        "package-a",
+        "--operator",
+        "AUTH-001",
+        "--test-command",
+        "true",
+        "--compile-command",
+        "cargo test --no-run -p package-b",
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("package selection conflict"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Baseline"));
+}
