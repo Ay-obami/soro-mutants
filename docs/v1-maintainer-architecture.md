@@ -25,19 +25,44 @@ CLI inputs (list/test) -- source selection and config
 | Boundary | Where it lives | Contract and failure behavior |
 | --- | --- | --- |
 | CLI and validation | `src/main.rs` Clap `Cli`/`Commands`, `run` | Validate selectors, timeouts, runner selection; invalid input returns an error |
+| Stdin preview | `preview-stdin` in `src/main.rs`, input limits in `src/parser.rs` | Discovery only; never runs Cargo or opens files |
+| Source spans and edits | `src/span.rs` | Byte-offset conversion and checked replacement; a rejected range produces no edit |
+| Result cache | `src/result_cache.rs` | File format, integrity, and atomic writes; reuse policy stays in the runner |
+| Standard output | `src/output.rs` | A closed pipe discards output; other write failures are errors |
 | Source parsing | `src/main.rs` discovery helpers, `syn` | Only parse source within selected crates; never execute input during discovery |
-| Operator registry | `BUILTIN_OPERATORS` in `src/main.rs` | Stable IDs and descriptions, surfaced by `operators` |
+| Workspace discovery | `src/workspace.rs` | Resolve `--package` names for single crates and workspaces; unknown names are typed errors |
+| Operator registry | `BUILTIN_OPERATORS` in `src/operators.rs` | Single source of IDs and descriptions for validation, completions, `operators`, SARIF, and filters |
 | Semantic recognition | `src/main.rs` AST visitors and matcher helpers | Require Soroban-specific evidence; ambiguous lookalikes are suppressed |
-| Candidate selection | `src/main.rs` filtering and shard logic | Deterministic IDs/order for the same sources and configuration |
+| Candidate selection | `src/main.rs` filtering and shard logic, `src/sampling.rs` | Deterministic IDs/order for the same sources and configuration; sampling is opt-in and seeded |
 | Runner | `run_process`, `execute_mutant(s)` in `src/main.rs` | Baseline must pass; compile-invalid mutants are `UNVIABLE`; timeouts remain separate |
 | Isolation | Scratch and cache helpers in `src/main.rs` | Original project unchanged; baseline and mutants have separate `CARGO_TARGET_DIR` roots |
-| Reporting | `ListReport`, `TestReport`, report writers in `src/main.rs` | JSON v1 envelopes, text, Markdown, HTML, SARIF and GitHub annotations |
+| Reporting | Outcomes, counts, score, timing, and JSON envelopes in `src/report.rs`; text, Markdown, HTML, SARIF, and annotation writers in `src/main.rs` | JSON v1 envelopes, text, Markdown, HTML, SARIF and GitHub annotations |
 | Security boundary | `src/redaction.rs` and stderr capture | Environment credential values removed from diagnostics and metadata, not from explicitly supplied source excerpts |
 | Extension prototype | `src/lib.rs` `extension::v1` | Embedder-provided Rust code; no dynamic loading and no automatic CLI registration |
 
 The implementation still has a large `src/main.rs`; these are **logical**
 boundaries, not separate crates. Avoid assuming a public plugin registration
 interface: `extension::v1` is a compile-time prototype.
+
+### Report module migration
+
+The migration of reporting into `src/report.rs` is staged:
+
+1. **Done:** one outcome enum, one set of counts and score arithmetic, one set
+   of timing models, and one JSON list/test envelope. The CLI implements
+   `ReportRecord` for its internal result type, which also carries byte offsets.
+2. **Remaining:** the CLI's text, Markdown, HTML, SARIF, and annotation writers.
+   `serialize_markdown` and `serialize_html` in the library produce a simpler
+   layout than the CLI, so merging them would change one of the two outputs.
+
+Check the JSON and human-readable contracts with:
+
+```bash
+cargo test --test json_cli --test report_schema_compatibility_cli \
+  --test json_summary_counts_cli --test markdown_cli --test html_cli --test sarif_cli
+```
+
+All tests should pass without updating expected output.
 
 ## Runnable commands
 

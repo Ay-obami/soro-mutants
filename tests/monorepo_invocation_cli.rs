@@ -177,7 +177,14 @@ fn independent_projects_keep_separate_state_and_reports() {
     // Cleaning one project leaves the other's state alone.
     let clean = cli(&["clean", root.join("tools/oracle").to_str().unwrap()]);
     assert_eq!(clean.status.code(), Some(0));
-    assert!(!root.join("tools/oracle/.soro-mutants-target").exists());
+    let cleaned = root.join("tools/oracle/.soro-mutants-target");
+    if cfg!(unix) {
+        assert!(cleaned.join("progress.json.lock").exists());
+        assert!(!cleaned.join("progress.json").exists());
+        assert!(!cleaned.join("cache-identity.json").exists());
+    } else {
+        assert!(!cleaned.exists());
+    }
     assert!(root.join("tools/vesting/.soro-mutants-target").exists());
     let _ = fs::remove_dir_all(&root);
 }

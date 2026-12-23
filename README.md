@@ -88,7 +88,7 @@ The installed binary follows Cargo's subcommand convention, so it can be invoked
 
 ### Shell completions
 
-Generate completions directly from the CLI's Clap command definition (Bash, Zsh, and Fish):
+Generate completions directly from the CLI's Clap command definition (Bash, Zsh, Fish, and PowerShell):
 
 ```bash
 # Bash: load for the current session
@@ -104,6 +104,19 @@ cargo soro-mutants completions fish > ~/.config/fish/completions/cargo-soro-muta
 ```
 
 Create the Fish completions directory first if it does not exist. The generated scripts complete the executable `cargo-soro-mutants` (which Cargo invokes through `cargo soro-mutants`). They are not checked into the repository.
+
+PowerShell (Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Load for the current session
+cargo soro-mutants completions powershell | Out-String | Invoke-Expression
+
+# Persist: append to your profile (create it first if needed)
+New-Item -ItemType File -Force -Path $PROFILE | Out-Null
+cargo soro-mutants completions powershell >> $PROFILE
+```
+
+The PowerShell script is produced by the same `clap_complete` generator as the other shells and registers a native `Register-ArgumentCompleter` for `cargo-soro-mutants`. Limitations: like the other generated scripts it completes the `cargo-soro-mutants` executable name, not the `cargo soro-mutants` subcommand form; values such as operator IDs are offered, but file-path arguments fall back to PowerShell's default path completion. The shell name is case-sensitive on the command line (`powershell`).
 
 Set `NO_COLOR` (for example, `NO_COLOR=1 cargo soro-mutants --help`) to disable
 ANSI color in Soro Mutants output, including help and argument errors. Any value,
@@ -130,6 +143,42 @@ cargo soro-mutants list /path/to/project \
   --file contracts/pool/src/contract.rs \
   --function propose_admin
 ```
+
+`--file` and `--function` are repeatable. Repeats of the same flag are a
+union (a mutant in any of the listed files, or in any of the listed functions);
+the two groups intersect, so a mutant must match one `--file` **and** one
+`--function` when both are given. Duplicate or overlapping selectors select
+each mutant once, and their order on the command line does not change IDs,
+ordering, or reports:
+
+```bash
+cargo soro-mutants list /path/to/project \
+  --file contracts/pool/src/contract.rs --file contracts/pool/src/admin.rs \
+  --function propose_admin --function accept_admin
+```
+
+To see why a call that looks like a Soroban sink was not mutated, add
+`--explain-skipped` to `list`. It counts skipped calls by reason (unsupported
+receiver, missing type evidence, unsupported shape) and lists their locations
+without any source text. See
+[troubleshooting](docs/troubleshooting.md#why-was-this-call-not-mutated).
+
+Preview one mutant as a unified diff, without building or running anything:
+
+```bash
+cargo soro-mutants diff /path/to/project --id M0003
+```
+
+IDs come from `list` and depend on its selection flags, so pass the same
+`--package`, `--operator`, `--file`, `--function`, `--exclude-path`,
+changed-selection, and `--shard` flags to `diff` as to `list`. An ID that is not
+in that selection fails with exit 1 and prints nothing on stdout. The output
+names the project-relative path on both sides (`--- a/src/lib.rs`,
+`+++ b/src/lib.rs`) and holds one hunk with only the lines the edit touches, no
+context lines. Lines keep their exact bytes, including UTF-8 text and CRLF
+endings, and a missing final newline is marked the standard way. It can be
+applied with `git apply --unidiff-zero` (or `patch`). The source is only read,
+never written. Use `--output FILE` to write the diff to a file.
 
 Execute matching mutants:
 
@@ -192,8 +241,36 @@ cargo soro-mutants test /path/to/project \
 - **Precedence:** an explicit `--compile-command` always wins, including over a gate that could have been inferred from `cargo test` or `--runner nextest`. Without it, inference and existing default behavior are unchanged.
 - **Baseline parity:** the explicit gate runs first on the clean baseline, in the same working directory as the baseline test command (`--test-dir` when set), with the baseline Cargo cache and the compile timeout. If it fails or times out there, the run aborts as a baseline failure (exit code 3) and no mutation results are created, so a broken gate cannot mark every mutant `UNVIABLE`. Each mutant then runs the same gate in its scratch worktree with its own mutant cache before its test command; a gate failure is `UNVIABLE` and the test command is not run for that mutant.
 - **Validation:** like `--test-command`, the value is evaluated by a shell, so pipes, `&&`, environment assignments, and wrapper scripts are supported. It must be non-empty (whitespace-only is rejected) and free of NUL/control bytes; invalid values are rejected before any baseline or mutant command runs.
-- **Scope:** the command is used exactly as given. `--package` flags are not appended to it, so include any `-p <package>` selection the gate needs.
+- **Scope:** the command is used exactly as given, with no package flags appended. Direct Cargo package selections must agree with `--package`; opaque wrappers cannot be inspected.
 - **Reproducibility:** the explicit command is recorded as `metadata.compile_command` in `--json` reports (omitted when unset) and is part of the result-cache and `--resume` identity, so outcomes are never reused across different compile gates.
+
+### Fail-fast and flaky-test retries
+
+Pass `--fail-fast` to `test` to stop scheduling mutants after the first surviving mutant. Completed results and local progress are preserved, and the run is reported explicitly as partial: text output prints a `Partial run:` line before the summary, and `--json` adds `"partial": true` at the report root. The score always covers only the mutants that actually executed, so a partial run never presents itself as a full-run score. Without the flag, every selected mutant executes as before.
+
+```bash
+cargo soro-mutants test /path/to/project --fail-fast
+```
+
+Pass `--test-retries N` to repeat a failed mutant test command up to N extra times before recording the outcome. A retry that passes marks the result `SURVIVED` with `retry.flaky: true`; retries that all fail keep the `KILLED` outcome with `retry.flaky: false`, and `retry.inconsistent` records failed attempts that disagreed on their failure classification. Infrastructure failures are never retried and never promoted to `KILLED`: launch failures stay fatal runner errors, and a signal-killed test process becomes `UNVIABLE` with `failure_reason: "signal"`. Non-kill outcomes may carry a fixed, non-secret `failure_reason` label such as `compile_failure` or `signal` — never raw command output. Retries are off by default.
+
+```bash
+cargo soro-mutants test /path/to/project --test-retries 2
+```
+
+Both options are opt-in: baseline gating, original checkout integrity, and default behavior are unchanged.
+
+### Overall run budget
+
+`--run-budget DURATION` sets a wall-clock ceiling for mutant execution that is independent of the per-phase timeouts (the baseline always runs first and is not counted):
+
+```bash
+cargo soro-mutants test /path/to/project \
+  --test-timeout 60 \
+  --run-budget 1h
+```
+
+When the budget elapses, no new mutants are scheduled (mutants already in flight finish), every completed outcome stays checkpointed in the progress file, and the run reports the unfinished count separately: on stderr as `run budget reached: N mutant(s) were not executed` and in the text summary as `Unfinished: N (run budget reached)`. The exit status stays 0; rerun with `--resume` to execute the remainder.
 
 ### Parallel mutant execution
 
@@ -223,7 +300,7 @@ Use `--html` to generate one self-contained HTML file with inline CSS, no script
 cargo soro-mutants test /path/to/project --html --output mutation-report.html
 ```
 
-The report includes outcome counts, semantic score, a per-operator breakdown, and each mutant's status, location, description, original code, and replacement code. Source and descriptions are HTML-escaped. `--html`, `--markdown`, and `--json` are mutually exclusive. With no `--output`, the HTML is written to stdout; empty successful runs still produce a valid HTML page.
+The report includes outcome counts, semantic score, a per-operator breakdown, accessible script-free operator and outcome filters with visible total and filtered counts, and each mutant's status, location, description, and expandable inline original-versus-mutant diff. Source and descriptions are HTML-escaped so hostile HTML renders strictly as text. `--html`, `--markdown`, `--json`, `--sarif`, `--csv`, and `--junit` are mutually exclusive. With no `--output`, the HTML is written to stdout; empty successful runs still produce a valid HTML page. See [HTML report contract](docs/html-report.md).
 
 To retain reports from GitHub Actions, run `cargo soro-mutants test . --html --output mutation-report.html`, then add an artifact upload step (set `if: always()` if you need reports from failed score thresholds):
 
@@ -236,6 +313,26 @@ To retain reports from GitHub Actions, run `cargo soro-mutants test . --html --o
 ```
 
 Download and open the artifact locally in a browser; no dashboard or web server is necessary.
+
+### CSV result tables
+
+Use `--csv` to emit an RFC 4180 CSV result table with deterministic ordering, stable mutant fingerprints, source locations, outcomes, and quoted multi-line edits:
+
+```bash
+cargo soro-mutants test /path/to/project --csv --output mutation-results.csv
+```
+
+See [CSV report contract](docs/csv-report.md).
+
+### JUnit XML reports
+
+Use `--junit` to emit a JUnit XML report for CI dashboards. Surviving mutants map to `<failure>`, `TIMEOUT` maps to `<error>`, and `UNVIABLE` maps to `<skipped>` so infrastructure outcomes are never counted as kills:
+
+```bash
+cargo soro-mutants test /path/to/project --junit --output mutation-results.xml
+```
+
+See [JUnit XML report contract](docs/junit-report.md).
 
 ### GitHub Actions job summary
 
@@ -281,6 +378,7 @@ During test execution:
 - When using the default test command (`cargo test -q`), `-p <package>` is automatically appended for each selected package for both baseline and mutant test execution.
 - When using `cargo nextest` (`--runner nextest`), `-p <package>` is similarly passed to `cargo nextest run`.
 - When an explicit custom `--test-command` is provided, Soro Mutants executes the user's custom command as specified, while mutation discovery remains scoped strictly to the selected packages.
+- Direct Cargo commands in a custom `--test-command` are checked against `--package`: explicit selections must match, workspace-wide selections are rejected, and `--manifest-path` must identify the selected workspace manifest with a matching `-p`. A command that changes directory before Cargo is rejected because its scope cannot be verified. Matching selections are not appended twice. Opaque scripts are run as written; their internal package selection cannot be inspected.
 
 ### Cache isolation and invalidation
 
@@ -307,7 +405,21 @@ cargo soro-mutants test . --operator AUTH-001 --cache
 # Disable reads/writes, or delete stored results before a run.
 cargo soro-mutants test . --no-cache
 cargo soro-mutants test . --cache --clear-cache
+
+# Bound the cache (opt-in): keep at most 500 outcomes, or drop outcomes
+# whose cache file was last written more than 7 days ago.
+cargo soro-mutants test . --cache --cache-max-entries 500
+cargo soro-mutants test . --cache --cache-max-age 7d
+
+# Preview what retention would remove without touching the cache or running mutants.
+cargo soro-mutants test . --cache --cache-max-entries 500 --cache-prune-dry-run
 ```
+
+Retention bounds are off by default. Pruning rewrites only the stored
+`entries`: the cache identity, `cache-identity.json`, and the Cargo build
+caches are never touched, and the oldest entries are evicted first so
+eviction is deterministic. Each action is reported on stderr
+(`result cache pruned: ...` or `result cache expired: ...`).
 
 The key includes source identity, the full workspace, lockfile and toolchain
 files, the resolved test command, rustc/cargo versions, all selection filters,
@@ -332,7 +444,8 @@ cargo soro-mutants test /path/to/project --resume --progress-file /path/to/progr
 - Only mutants with valid completed results are skipped upon resume; interrupted or partially completed mutants are re-executed.
 - Resuming is refused with a clear diagnostic if the source code, toolchain, test command, operator configuration, or workspace changes between runs.
 - Malformed or incompatible progress files are rejected safely.
-- The progress file is automatically cleaned up when running `cargo soro-mutants clean`.
+- Concurrent runs sharing one progress file are refused with `another run is already using progress file ...`: each run holds an exclusive `<progress-file>.lock` (an advisory OS lock on Unix, removed with the run on Windows) for its whole lifetime, so two runs can never silently overwrite each other's checkpoint.
+- `cargo soro-mutants clean` removes the progress file and refuses to run while its default progress path is locked. On Unix the empty lock file is retained so its lock remains safe across runs.
 
 ### Versioned mutation corpus manifest
 
@@ -401,6 +514,34 @@ Pass `--no-progress` to `test` to omit the `Baseline` lines and the per-mutant p
 
 Diagnostics go to stderr with a lowercase `error: `, `warning: `, or `note: ` prefix, and reports go to stdout or `--output`. When a selection is empty, stderr lists the active filters and says whether the result is a valid empty selection or a possible discovery problem (no Rust sources, or files that failed to parse). Releases before this one printed fatal errors as `Error: ...`. See [troubleshooting](docs/troubleshooting.md#message-format).
 
+### Preview source from stdin
+
+`preview-stdin` shows what the parser and recognizers find in one piece of Rust source:
+
+```bash
+cargo soro-mutants preview-stdin --filename src/lib.rs < src/lib.rs
+git show HEAD~1:src/lib.rs | cargo soro-mutants preview-stdin --operator AUTH-001 --json
+```
+
+It is for debugging discovery only: it never runs Cargo, opens a project file, or
+writes anything except its report on stdout. `--filename` is a label and is never
+opened; it must be a relative `.rs` path without `.` or `..`, and defaults to
+`stdin.rs`. `--operator`, `--function`, `--json`, and `--count-only` work as in `list`,
+and the JSON has the same shape.
+
+Input must be UTF-8 and is subject to the same 16 MiB and 256-level nesting limits as
+project files. Unlike `list`, which skips files that do not parse, `preview-stdin`
+exits 1 and prints the error location. IDs are numbered within the previewed source,
+so they can differ from the IDs of a project-wide `list`.
+
+### Piping output
+
+Closing the pipe early, as in `cargo soro-mutants list . | head`, is not an error. The
+command discards the remaining output and runs to completion, so its exit code still
+reflects the result, including `--min-score`. A long `test` run therefore continues
+after the reader exits; press Ctrl-C to stop it. Other write failures, such as a full
+disk, still exit 1.
+
 ### Exit codes for CI
 
 | Code | Meaning |
@@ -411,13 +552,21 @@ Diagnostics go to stderr with a lowercase `error: `, `warning: `, or `note: ` pr
 | `3` | Clean baseline test command failed or timed out; mutation outcomes cannot be trusted. |
 | `4` | Opt-in `--min-score` threshold failed; actual semantic score is below the requested minimum. |
 
-Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work.
+Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work. A `--run-budget` stop is not an error: it exits `0` and reports the unfinished count separately.
 
 ### Discovery filters and CI shards
 
 Both `list` and `test` validate `--operator` before accessing the project. IDs are
 case-sensitive: `AUTH-001`, `AUTH-002`, `EVENT-001`, `TOKEN-001`, and `TTL-001`.
-Unknown IDs exit with code 2 and list valid IDs; a valid ID with no matches succeeds.
+Unknown IDs exit with code 2. Close typos such as `AUTH-009` include nearest
+registry IDs; otherwise the error lists the stable valid ID set. Run
+`cargo soro-mutants operators` to discover the current IDs. A valid ID with no
+matches succeeds.
+
+`list --diagnostics json` writes a versioned diagnostic document to stderr while
+keeping the default human-readable notes and warnings unchanged. Each diagnostic
+has a stable `code`, a `message`, and a `path` when a project-relative file is
+relevant. See [JSON output compatibility](docs/json-output.md#discovery-diagnostics).
 
 Exclude generated or vendored sources from discovery with repeatable globs:
 
@@ -518,6 +667,29 @@ Results are classified as:
 - `TIMEOUT`: compile or test execution exceeded the configured timeout.
 
 A surviving mutant is **not automatically a vulnerability**. It means the configured tests did not distinguish the mutant from the original program and needs human review.
+
+### Sample mutants for exploratory runs
+
+Use `--sample COUNT` with `--sample-seed SEED` to try a fixed number of mutants
+from a large project:
+
+```bash
+cargo soro-mutants list /path/to/project --sample 20 --sample-seed 42
+cargo soro-mutants test /path/to/project --sample 20 --sample-seed 42 --json
+```
+
+Sampling is off by default and the two options must be used together; `COUNT` must
+be at least 1 and `SEED` is an unsigned 64-bit integer. Identical source, filters,
+count, and seed always select the same mutants. They keep their original IDs and
+order. If fewer than `COUNT` mutants match, all of them are selected.
+
+Sampling runs after every filter and before `--shard`, so the shards of a sampled
+run together cover exactly one sample. Use the same count and seed in every shard.
+
+**A sampled score is not full coverage.** It describes only the sampled mutants, and
+`--min-score` checks only that score. Every run prints the sample size on stderr, and
+text, Markdown, HTML, SARIF, and JSON reports record it. Changing the source or
+filters can change the sample. Do not use sampling as a release gate.
 
 ## Proof-of-concept result
 

@@ -8,7 +8,7 @@ underlying test command from that project subdirectory.
 
 | Symptom | Check | Next step |
 | --- | --- | --- |
-| Invalid argument (exit 2) | Run `cargo soro-mutants test --help`. | Check operator IDs, glob syntax, mutually exclusive output modes, and one-based shard numbers. |
+| Invalid argument (exit 2) | Run `cargo soro-mutants test --help`. | Check operator IDs, glob syntax, mutually exclusive output modes, and one-based shard numbers. Close `--operator` typos include nearest registry IDs; otherwise the error lists valid IDs. `cargo soro-mutants operators` prints the catalog. |
 | Project path cannot be resolved (exit 1) | Check the path from the shell's working directory and confirm it points to the intended Cargo project or workspace. | Use an absolute path if the caller's working directory varies. Check that the project and test subdirectory are readable. |
 | Filesystem path too long (exit 1) | Check the path printed in the copy or directory creation diagnostic. | Move the checkout nearer the filesystem root or choose a shorter `--target-dir` (where applicable); keep directory nesting and filenames short. |
 | No matching mutants (usually exit 0) | Read the `note:` and `warning:` lines on stderr, then run `cargo soro-mutants list . --count-only` and add your filters one at a time. | See [empty selections](#empty-selections). An empty selection skips the baseline. A positive score threshold on an empty selection exits 4. |
@@ -18,6 +18,8 @@ underlying test command from that project subdirectory.
 | A mutant is `UNVIABLE` | Check whether the clean baseline passed and the separate mutant compile gate failed. | Review compiler diagnostics and the mutation location. Unviable outcomes are excluded from the score. With a custom command that lacks a compile gate, a compiler failure can be classified as `KILLED`. |
 | A mutant is `TIMEOUT` | Compare cold-build and test timings against the two configured budgets. | Increase the budget for the affected phase and rerun with the same filters. Custom commands without a separate compile gate use the test budget. |
 | Report is missing, empty, or unwritable | Check the exit status, output parent, write permissions, and free disk space. For a job summary, also check `GITHUB_STEP_SUMMARY`. | Create the output parent and retry. A failed baseline can leave an empty report. Exit 4 means the threshold failed after the report was written. |
+| `test` keeps running after `\| head` exits | Closing the pipe discards output but does not cancel the run. | Press Ctrl-C, or write the report with `--output`. See [piping output](../README.md#piping-output). |
+| Expected mutants are missing from one file | Run `cargo soro-mutants preview-stdin --filename src/lib.rs < src/lib.rs`. | A parse error is printed with its location. See [stdin preview](../README.md#preview-source-from-stdin). |
 | Score threshold failed (exit 4) | Read the report's killed and survived counts and confirm which shard or filters were used. | Inspect survivors and check for a zero viable count. See the [score calculation](report-consumer.md#reproduce-the-cli-score). |
 | A run unexpectedly reuses cached outcomes | The invocation passed `--cache` and the full identity matched. | Compare stderr's cache diagnostics, then use `--no-cache` or `--clear-cache`. See [result cache](result-cache.md#invalidation-rules). |
 | `check-platform` reports `unsupported` | Read the failing check id and `remediation` in the JSON report. | Follow the [platform troubleshooting table](supported-platforms.md#troubleshooting). |
@@ -56,7 +58,9 @@ A run whose selection is empty exits 0, skips the baseline, and prints the
 usual empty report on stdout (`No matching Soroban semantic mutants found.`,
 `Discovered 0 semantic mutants`, `0` for `--count-only`, or an empty JSON,
 Markdown, HTML, or SARIF report). Stderr then explains why, and distinguishes a
-valid empty result from a discovery problem:
+valid empty result from a discovery problem. Scripts that should not parse this
+prose can pass `list --diagnostics json` and read the versioned diagnostic
+document described in [JSON output compatibility](json-output.md#discovery-diagnostics):
 
 | Stderr line | Meaning |
 | --- | --- |
@@ -80,6 +84,40 @@ $ cargo soro-mutants list . --operator TTL-001 --count-only
 note: 4 candidate mutant(s) were discovered but none matched the discovery filters: --operator TTL-001
 note: active selection filters: --operator TTL-001
 ```
+
+## Why was this call not mutated?
+
+`list --explain-skipped` reports every call whose method name matches a
+supported Soroban sink (`require_auth`, `require_auth_for_args`, `transfer`,
+`approve`, `allowance`, `transfer_from`, `burn_from`, `invoke_contract`,
+`publish`, `extend_ttl`) but that produced no mutant, with one reason each:
+
+| Reason | Meaning | Example |
+| --- | --- | --- |
+| `unsupported receiver` | The receiver is not a simple binding or a recognized `env`/client chain. | `self.admin.require_auth()`, `get_admin(&env).require_auth()` |
+| `missing type evidence` | The receiver is a simple binding, but nothing in the function proves its Soroban type. Lookalike methods on your own types land here. | `wallet.transfer(1, 2, 3)` on a custom `Wallet` |
+| `unsupported shape` | The argument count is not a supported shape for that method. | `to.require_auth_for_args()` with no arguments |
+
+```bash
+$ cargo soro-mutants list . --explain-skipped
+...
+Skipped candidates: 2 (unsupported receiver: 1, missing type evidence: 1, unsupported shape: 0)
+  src/lib.rs:17:5 require_auth in set_admin: unsupported receiver
+  src/lib.rs:19:5 transfer in pay: missing type evidence
+```
+
+The flag is opt-in, only on `list`, and never changes the mutants, their IDs,
+or their order. It reports file, line, column, enclosing function, method name,
+and reason, never source text. Results are sorted by file, line, column, and
+method, and honor `--file`, `--function`, `--package`, and `--exclude-path`.
+`--operator` does not apply, because a skipped call has no operator. With
+`--json` the report gains an additive `skipped` object (see
+[JSON output](json-output.md)). It conflicts with `--count-only`.
+
+Limitations: only those method names are explained, so a sink reached through
+a helper or a differently named wrapper is not listed. A call that contains a
+mutated sub-expression (for example a recognized call in an argument) counts as
+recognized and is not listed.
 
 ## Quiet CI output
 
