@@ -41,7 +41,7 @@ Soro Mutants targets those semantics.
 | `STORAGE-001` | Replace a direct Soroban storage class accessor with another storage class |
 | `TOKEN-001` | Swap the sender and recipient arguments of a token transfer |
 | `TOKEN-002` | Swap the owner and spender Address arguments of a token allowance call |
-| `TOKEN-003` | Replace a typed token transfer amount with zero or one |
+| `TOKEN-003` | Replace a typed token transfer or burn amount with zero or one |
 | `TOKEN-004` | Replace a recognized token client receiver with another in-scope token client |
 | `TTL-001` | Remove an extend_ttl() call on a Soroban storage accessor |
 | `TTL-002` | Renew storage TTL even when remaining lifetime exceeds threshold |

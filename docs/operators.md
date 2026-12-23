@@ -414,11 +414,11 @@ The normal `list` and `test` text output gives the total suppressed count and th
 
 **These conservative heuristics are not a proof of general program equivalence.** Many context-dependent equivalent mutants remain intentionally unsuppressed rather than risk hiding a meaningful test gap.
 
-## TOKEN-003 — substitute the token transfer amount
+## TOKEN-003 — substitute the token transfer or burn amount
 
-For a recognized Soroban token-client `transfer(&from, &to, &amount)` call, this operator is emitted only when the third argument is a reference to a simple function parameter with a primitive integer type. It generates two deterministic replacements: `&0` and `&1`.
+For a recognized Soroban token-client `transfer(&from, &to, &amount)`, `burn(&from, &amount)`, or `burn_from(&spender, &from, &amount)` call, this operator is emitted only when the amount argument (the last argument of each supported signature) is a reference to a simple function parameter with a primitive integer type. It generates two deterministic replacements, in stable order: `&0` and `&1`. Only the amount span is replaced; all other source bytes, including the receiver and the `Address` role arguments, are preserved.
 
-The narrow shape keeps mutations type-inferred by the token API and avoids arithmetic that could overflow or underflow. Computed expressions, aliases, generic number wrappers, and non-token `.transfer(...)` calls are ignored. A zero mutant asks whether tests reject no value movement; a one mutant asks whether they enforce the exact amount rather than merely some movement.
+The narrow shape keeps mutations type-inferred by the token API and avoids arithmetic that could overflow or underflow. Computed expressions, aliases, generic number wrappers, unsupported argument counts, and arbitrary `.transfer(...)`, `.burn(...)`, or `.burn_from(...)` methods on receivers without explicit token-client evidence are ignored. A zero mutant asks whether tests reject no value movement or no tokens destroyed; a one mutant asks whether they enforce the exact amount — for burns, with strong balance assertions on both the `burn` and `burn_from` signatures — rather than merely some movement. A surviving mutant is a test gap, not proof of vulnerability.
 
 ## TOKEN-004 — substitute a recognized token client
 

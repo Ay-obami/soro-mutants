@@ -2577,6 +2577,41 @@ impl<'a> SemanticVisitor<'a> {
         });
     }
 
+    /// TOKEN-003: replace the amount argument at `amount_index` of a
+    /// recognized token-client call (`transfer`, `burn`, or `burn_from`)
+    /// with the boundary values `&0` and `&1`, in that stable order.
+    ///
+    /// Emitted only when the amount is a reference to a simple function
+    /// parameter with a primitive integer type; computed expressions,
+    /// aliases, and untyped amounts are ignored. Only the amount span is
+    /// replaced, preserving all source bytes outside the edit.
+    fn push_token_amount_mutants(&mut self, node: &ExprMethodCall, amount_index: usize) {
+        let Some(amount_arg) = node.args.iter().nth(amount_index) else {
+            return;
+        };
+        let Expr::Reference(reference) = amount_arg else {
+            return;
+        };
+        if reference.mutability.is_some() {
+            return;
+        }
+        let Some(amount_name) = receiver_ident(&reference.expr) else {
+            return;
+        };
+        if !contains_ident(&self.numeric_params, &amount_name) {
+            return;
+        }
+        let method = ident_unraw(&node.method);
+        for (replacement, label) in [("&0", "zero"), ("&1", "one")] {
+            self.push_mutant(
+                "TOKEN-003",
+                amount_arg.span(),
+                replacement.to_owned(),
+                format!("{method} {label} instead of {amount_name}"),
+            );
+        }
+    }
+
     /// TOKEN-002: swap the two leading `Address` role arguments of a supported
     /// allowance-related token-client call (owner/spender or spender/owner).
     ///
@@ -3418,22 +3453,21 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 }
             }
 
-            if let Some(amount_arg) = node.args.iter().nth(2) {
-                if let Expr::Reference(reference) = amount_arg {
-                    if let Some(amount_name) = receiver_ident(&reference.expr) {
-                        if contains_ident(&self.numeric_params, &amount_name) {
-                            for (replacement, label) in [("&0", "zero"), ("&1", "one")] {
-                                self.push_mutant(
-                                    "TOKEN-003",
-                                    amount_arg.span(),
-                                    replacement.to_owned(),
-                                    format!("transfer {label} instead of {amount_name}"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            self.push_token_amount_mutants(node, 2);
+        }
+
+        // TOKEN-003 (burn): boundary mutations for the amount argument of
+        // explicit SDK `burn(&from, &amount)` and
+        // `burn_from(&spender, &from, &amount)` token-client calls. The
+        // receiver must carry the same explicit token-client evidence as a
+        // transfer; arbitrary `burn` methods on other receivers are skipped.
+        if matches!(
+            (method_name.as_str(), node.args.len()),
+            ("burn", 2) | ("burn_from", 3)
+        ) && (is_token_transfer_receiver(&node.receiver, &self.token_client_vars)
+            || is_aliased_token_constructor(&node.receiver, &self.sdk_aliases))
+        {
+            self.push_token_amount_mutants(node, node.args.len() - 1);
         }
 
         if let Some((role_a, role_b)) = allowance_role_labels(&method_name, node.args.len()) {
@@ -7652,6 +7686,7 @@ fn supported_sink_arities(method: &str) -> Option<&'static [usize]> {
         "transfer" | "invoke_contract" => Some(&[3]),
         "approve" | "transfer_from" => Some(&[4]),
         "allowance" => Some(&[2]),
+        "burn" => Some(&[2]),
         "burn_from" => Some(&[3]),
         // Typed events take `&env`; `env.events().publish(topics, data)` two.
         "publish" => Some(&[1, 2]),
@@ -13766,6 +13801,67 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "TOKEN-003"));
+    }
+
+    #[test]
+    fn token_burn_amount_mutants_cover_burn_and_burn_from_signatures() {
+        let source = r#"
+            fn burn_tokens(env: Env, token: TokenClient, token_address: Address, owner: Address, spender: Address, amount: i128) {
+                token.burn(&owner, &amount);
+                token::Client::new(&env, &token_address).burn_from(&spender, &owner, &amount);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let amounts = mutants
+            .iter()
+            .filter(|m| m.operator == "TOKEN-003")
+            .map(|m| {
+                (
+                    m.original.as_str(),
+                    m.replacement.as_str(),
+                    m.description.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            amounts,
+            vec![
+                ("&amount", "&0", "burn zero instead of amount"),
+                ("&amount", "&1", "burn one instead of amount"),
+                ("&amount", "&0", "burn_from zero instead of amount"),
+                ("&amount", "&1", "burn_from one instead of amount"),
+            ]
+        );
+        // Only the amount span is replaced; surrounding bytes are preserved.
+        for mutant in mutants.iter().filter(|m| m.operator == "TOKEN-003") {
+            assert_eq!(&source[mutant.start_byte..mutant.end_byte], "&amount");
+        }
+    }
+
+    #[test]
+    fn token_burn_amount_mutation_skips_arbitrary_burn_methods() {
+        let mutants = mutations_for(
+            r#"
+            fn not_token(env: Env, registry: Registry, owner: Address, spender: Address, amount: i128) {
+                registry.burn(&owner, &amount);
+                registry.burn_from(&spender, &owner, &amount);
+                TokenUtils::new(&env).events().burn(&owner, &amount);
+            }
+
+            fn unsupported(env: Env, token: TokenClient, owner: Address, spender: Address, amount: Amount, count: i128) {
+                token.burn(&owner, &amount);
+                token.burn(&owner, &(count + 1));
+                token.burn(&owner);
+                token.burn(&owner, &count, &count);
+                token.burn_from(&spender, &owner);
+                token.burn_from(&spender, &owner, &amount);
+            }
+            "#,
+        );
+        assert!(
+            !mutants.iter().any(|m| m.operator == "TOKEN-003"),
+            "{mutants:#?}"
+        );
     }
 
     #[test]

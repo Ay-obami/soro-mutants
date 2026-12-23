@@ -72,7 +72,7 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     ),
     (
         "TOKEN-003",
-        "replace a typed token transfer amount with zero or one",
+        "replace a typed token transfer or burn amount with zero or one",
     ),
     (
         "TOKEN-004",

@@ -34,7 +34,7 @@ Coverage dimensions tracked:
 | **STORAGE-001** | Replace direct storage class accessor with another storage class | `fixtures/weak-storage-class` | Non-storage instance calls | `fixtures/weak-storage-class` | `fixtures/strong-storage-class` | Viable | Yes |
 | **TOKEN-001** | Swap sender and recipient of token transfer | `fixtures/equivalence-negative` | `fixtures/equivalence-positive` | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
 | **TOKEN-002** | Swap owner and spender Address of token allowance call | `fixtures/weak-token-allowance` | Identical owner/spender | `fixtures/weak-token-allowance` | `fixtures/strong-token-allowance` | Viable | Yes |
-| **TOKEN-003** | Replace typed token transfer amount with zero or one | `fixtures/weak-token-amount` | Non-transfer amount calls | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
+| **TOKEN-003** | Replace typed token transfer or burn amount with zero or one | `fixtures/weak-token-amount` | Non-transfer amount calls | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
 | **TOKEN-004** | Replace token client receiver with another in-scope token client | `fixtures/weak-token-client` | Single-client scopes | `fixtures/weak-token-client` | `fixtures/strong-token-client` | Viable | Yes |
 | **TTL-001** | Remove an `extend_ttl()` call on storage accessor | `fixtures/weak-ttl-lifecycle` | Generic non-Soroban methods | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
 | **TTL-002** | Renew storage TTL even when remaining lifetime exceeds threshold | `fixtures/weak-ttl-lifecycle` | Unrelated numeric bounds | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
