@@ -33,6 +33,7 @@ Soro Mutants targets those semantics.
 | `CALL-001` | Replace direct Env::invoke_contract dependency address with another typed Address parameter |
 | `CALL-002` | Replace a generated contract-client call argument with another compatible typed parameter |
 | `CALL-003` | Remove a supported generated contract-client return mismatch check |
+| `CALL-005` | Replace an explicitly constructed `Env::invoke_contract` argument-vector Address with another typed Address parameter |
 | `EVENT-001` | Remove a Soroban event publication (env.events().publish(...)) |
 | `EVENT-002` | Remove a standalone #[contractevent] typed event publication |
 | `EVENT-003` | Replace an Address field in a typed Soroban event with another Address parameter |
