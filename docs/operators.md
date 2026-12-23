@@ -392,6 +392,48 @@ This is not generic method-argument permutation: only the owner/spender roles of
 
 A survivor means the configured tests did not distinguish *which* address owns the allowance from *which* address may spend it — for example, a test that only checks a function's return value. Tests that assert `allowance(&owner, &spender)` state, or that the spender can actually `transfer_from` the owner's balance, should kill it. A survivor is not by itself a vulnerability claim. Equivalent behavior is possible, for example when a test passes the same address as owner and spender, or when the mutated allowance is never read or spent.
 
+## EVENT-006 — substitute a typed event topic symbol literal
+
+For a standalone typed `#[contractevent]` struct literal published directly with `.publish(&env)`, Soro Mutants substitutes the symbol literal of a field that is declared in the same file with both `#[topic]` and an explicit `Symbol` type.
+
+Supported literal shapes:
+
+- `symbol_short!("transfer")` — replaced by `symbol_short!("mutated")` (or `symbol_short!("changed")` when the original is already `"mutated"`), so the replacement stays within the 9-character `symbol_short!` limit and uses only ASCII letters, digits, and underscores;
+- `Symbol::new(&env, "transfer")` rooted at an explicit `Env` parameter — only the string literal is replaced, preserving the `Symbol::new(&env, ..)` call; the supported original symbol must be at most 32 characters and use only ASCII letters, digits, and underscores.
+
+Only the string literal token is edited; all surrounding bytes, including the macro or constructor, are preserved. The mutation is emitted only for a field that the typed event schema marks as `#[topic]` and types as `Symbol`. Ordinary string literals, non-topic symbol fields, symbol-like values in payload fields, structs without `#[contractevent]`, non-`Symbol` topic fields, wrong argument shapes, non-`Env` constructors, invalid symbol text, and event publications that are not standalone statements are ignored.
+
+Fixture coverage: `fixtures/weak-event-topic-symbol` (expected `SURVIVED`), `fixtures/strong-event-topic-symbol` (expected `KILLED`), and the compile-only event fixture in `fixtures/compile-only/event`.
+
+## EVENT-007 — invert a boolean field in a typed event
+
+For a standalone typed `#[contractevent]` struct literal published directly with `.publish(&env)`, Soro Mutants inverts a field that the same typed event struct declares as `bool`.
+
+Supported field values:
+
+- a boolean literal `true` or `false` is replaced by the opposite literal;
+- a simple identifier that refers to an explicit `bool` parameter of the enclosing function is negated with `!`. Shorthand fields are expanded (`active` becomes `active: !active`) to keep the event schema intact.
+
+The struct must carry `#[contractevent]` in the same file, the field must be declared `bool`, and publication must target an explicit `Env` parameter in a standalone statement. Booleans in arbitrary structs, non-contractevent structs, incompatible or non-boolean event fields, non-boolean expressions, locals, other `Env` references, and publications embedded in expressions are ignored.
+
+Fixture coverage: `fixtures/weak-event-boolean` (expected `SURVIVED`), `fixtures/strong-event-boolean` (expected `KILLED`), and the compile-only event fixture in `fixtures/compile-only/event`.
+
+## TOKEN-005 — omit a standalone token approve statement
+
+Recognizes a standalone `client.approve(from, spender, amount, expiration_ledger);` statement when `client` is a recognized Soroban token client using the same recognizer as `TOKEN-001`/`TOKEN-002` (an explicit `TokenClient` / `token::Client` parameter, a simple local initialized directly from a token-client constructor, or a direct constructor chain) and the call has the four-argument `approve` signature.
+
+The complete statement expression and its terminating semicolon are replaced with an empty edit, preserving all bytes outside that span. This tests whether the suite verifies that an allowance was actually created. Arbitrary methods named `approve` on unrelated receivers, trait methods on non-token types, calls with an unsupported argument count, `approve` calls embedded in larger expressions or `let` bindings, and token helper event APIs are ignored.
+
+Fixture coverage: `fixtures/weak-token-allowance` (expected `SURVIVED`), `fixtures/strong-token-allowance` (expected `KILLED`), and the compile-only token fixture in `fixtures/compile-only/token`.
+
+## TOKEN-006 — mutate an allowance expiration ledger value
+
+For a recognized Soroban token-client `approve(from, spender, amount, expiration_ledger)` call with exactly four arguments, this operator replaces only the fourth argument when it is a simple immutable reference `&expiration_ledger` to an enclosing function parameter explicitly typed `u32`. The replacement is `&0`.
+
+The owner, spender, and amount arguments are not changed, so this mutation is distinct from the role swaps of `TOKEN-002` and the transfer amount substitutions of `TOKEN-003`. Zero is a deterministic `u32`-compatible boundary value: on a ledger above zero the approval is already expired. Only the expiration argument span is edited. Arbitrary non-token `approve` calls, calls with a different argument count, expiration arguments that are literals, locals, clones, or computed expressions, and parameters not explicitly typed `u32` (including other integer widths) are ignored.
+
+A survivor means the configured tests did not distinguish the requested expiration ledger. Fixture coverage: `fixtures/weak-token-allowance` (expected `SURVIVED`), `fixtures/strong-token-allowance` (expected `KILLED`), and the compile-only token fixture in `fixtures/compile-only/token`. The strong allowance fixture includes SDK-backed tests that assert allowance state, spendability, and expiration timing while keeping the approved amount unchanged.
+
 ## Classification
 
 - `KILLED`: configured tests failed after applying the viable mutant.

@@ -59,6 +59,14 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
         "replace a typed Soroban event topic Address with another Address parameter",
     ),
     (
+        "EVENT-006",
+        "replace a typed Soroban event topic symbol literal with another valid symbol",
+    ),
+    (
+        "EVENT-007",
+        "invert a boolean field in a typed Soroban event at publication",
+    ),
+    (
         "STORAGE-001",
         "replace a direct Soroban storage class accessor with another storage class",
     ),
@@ -77,6 +85,14 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     (
         "TOKEN-004",
         "replace a recognized token client receiver with another in-scope token client",
+    ),
+    (
+        "TOKEN-005",
+        "remove a standalone typed token-client approve statement",
+    ),
+    (
+        "TOKEN-006",
+        "replace a typed token approve expiration ledger with zero",
     ),
     (
         "TTL-001",

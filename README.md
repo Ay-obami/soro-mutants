@@ -38,11 +38,15 @@ Soro Mutants targets those semantics.
 | `EVENT-003` | Replace an Address field in a typed Soroban event with another Address parameter |
 | `EVENT-004` | Replace a numeric field in a typed Soroban event with zero |
 | `EVENT-005` | Replace a typed Soroban event topic Address with another Address parameter |
+| `EVENT-006` | Replace a typed Soroban event topic symbol literal with another valid symbol |
+| `EVENT-007` | Invert a boolean field in a typed Soroban event at publication |
 | `STORAGE-001` | Replace a direct Soroban storage class accessor with another storage class |
 | `TOKEN-001` | Swap the sender and recipient arguments of a token transfer |
 | `TOKEN-002` | Swap the owner and spender Address arguments of a token allowance call |
 | `TOKEN-003` | Replace a typed token transfer amount with zero or one |
 | `TOKEN-004` | Replace a recognized token client receiver with another in-scope token client |
+| `TOKEN-005` | Remove a standalone typed token-client approve statement |
+| `TOKEN-006` | Replace a typed token approve expiration ledger with zero |
 | `TTL-001` | Remove an extend_ttl() call on a Soroban storage accessor |
 | `TTL-002` | Renew storage TTL even when remaining lifetime exceeds threshold |
 | `TTL-003` | Shorten storage TTL extension target to its threshold |

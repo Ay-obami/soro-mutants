@@ -1381,6 +1381,8 @@ struct FunctionState {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bool_params: Vec<String>,
+    u32_params: Vec<String>,
     env_params: Vec<String>,
     local_bindings: std::collections::HashSet<String>,
 }
@@ -1403,6 +1405,8 @@ struct LexicalScope {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bool_params: Vec<String>,
+    u32_params: Vec<String>,
     env_params: Vec<String>,
 }
 
@@ -1726,9 +1730,14 @@ struct SemanticVisitor<'a> {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bool_params: Vec<String>,
+    u32_params: Vec<String>,
     env_params: Vec<String>,
     typed_event_structs: std::collections::HashSet<String>,
     typed_event_topic_fields: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    typed_event_bool_fields: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    typed_event_symbol_topic_fields:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
     auth_helpers: std::collections::HashMap<String, AuthHelper>,
     module_depth: usize,
     module_path: Vec<String>,
@@ -1764,9 +1773,13 @@ impl<'a> SemanticVisitor<'a> {
             contract_client_vars: Vec::new(),
             storage_accessor_vars: Vec::new(),
             numeric_params: Vec::new(),
+            bool_params: Vec::new(),
+            u32_params: Vec::new(),
             env_params: Vec::new(),
             typed_event_structs: std::collections::HashSet::new(),
             typed_event_topic_fields: std::collections::HashMap::new(),
+            typed_event_bool_fields: std::collections::HashMap::new(),
+            typed_event_symbol_topic_fields: std::collections::HashMap::new(),
             auth_helpers: std::collections::HashMap::new(),
             module_depth: 0,
             module_path: Vec::new(),
@@ -1841,6 +1854,8 @@ impl<'a> SemanticVisitor<'a> {
             contract_client_vars: self.contract_client_vars.clone(),
             storage_accessor_vars: self.storage_accessor_vars.clone(),
             numeric_params: self.numeric_params.clone(),
+            bool_params: self.bool_params.clone(),
+            u32_params: self.u32_params.clone(),
             env_params: self.env_params.clone(),
         }
     }
@@ -1853,6 +1868,8 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars = scope.contract_client_vars;
         self.storage_accessor_vars = scope.storage_accessor_vars;
         self.numeric_params = scope.numeric_params;
+        self.bool_params = scope.bool_params;
+        self.u32_params = scope.u32_params;
         self.env_params = scope.env_params;
     }
 
@@ -1864,6 +1881,8 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars.retain(|value| value != name);
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
+        self.bool_params.retain(|value| value != name);
+        self.u32_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
     }
 
@@ -1965,6 +1984,8 @@ impl<'a> SemanticVisitor<'a> {
                 &mut self.numeric_params,
                 numeric_params(&normalized),
             ),
+            bool_params: std::mem::replace(&mut self.bool_params, bool_params(&normalized)),
+            u32_params: std::mem::replace(&mut self.u32_params, u32_params(&normalized)),
             env_params: std::mem::replace(&mut self.env_params, env_params(&normalized)),
         }
     }
@@ -1979,6 +2000,8 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars = previous.contract_client_vars;
         self.storage_accessor_vars = previous.storage_accessor_vars;
         self.numeric_params = previous.numeric_params;
+        self.bool_params = previous.bool_params;
+        self.u32_params = previous.u32_params;
         self.env_params = previous.env_params;
         self.local_bindings = previous.local_bindings;
     }
@@ -2104,6 +2127,47 @@ impl<'a> SemanticVisitor<'a> {
             file: self.file.clone(),
             function: self.current_function.clone(),
             span: source_span,
+            original: self.source[start..end].to_string(),
+            replacement,
+            description,
+            start_byte: start,
+            end_byte: end,
+        });
+    }
+
+    /// Pushes a mutant whose source span runs from `start_span` to the end of
+    /// `end_span` (for example, a statement expression through its semicolon).
+    fn push_mutant_between(
+        &mut self,
+        operator: &str,
+        start_span: Span,
+        end_span: Span,
+        replacement: String,
+        description: String,
+    ) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
+        let Some((start, _, start_location)) = span_to_offsets(self.source, start_span) else {
+            return;
+        };
+        let Some((_, end, end_location)) = span_to_offsets(self.source, end_span) else {
+            return;
+        };
+        if start >= end || end > self.source.len() {
+            return;
+        }
+        self.mutants.push(Mutant {
+            id: String::new(),
+            operator: operator.to_string(),
+            file: self.file.clone(),
+            function: self.current_function.clone(),
+            span: SourceSpan {
+                line: start_location.line,
+                column: start_location.column,
+                end_line: end_location.end_line,
+                end_column: end_location.end_column,
+            },
             original: self.source[start..end].to_string(),
             replacement,
             description,
@@ -2373,6 +2437,45 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                     _ => None,
                 })
                 .collect();
+        let mut bool_fields = std::collections::HashMap::new();
+        let mut symbol_topic_fields = std::collections::HashMap::new();
+        for item in &node.items {
+            let Item::Struct(item) = item else {
+                continue;
+            };
+            let name = ident_unraw(&item.ident);
+            if !self.typed_event_structs.contains(&name) {
+                continue;
+            }
+            let syn::Fields::Named(fields) = &item.fields else {
+                continue;
+            };
+            let mut bool_names = std::collections::HashSet::new();
+            let mut symbol_topics = std::collections::HashSet::new();
+            for field in &fields.named {
+                let Some(field_ident) = field.ident.as_ref() else {
+                    continue;
+                };
+                let field_name = ident_unraw(field_ident);
+                if type_is_bool(&field.ty) {
+                    bool_names.insert(field_name.clone());
+                }
+                let is_topic = field.attrs.iter().any(|attribute| {
+                    attribute
+                        .path()
+                        .segments
+                        .last()
+                        .is_some_and(|segment| ident_eq(&segment.ident, "topic"))
+                });
+                if is_topic && type_is_symbol(&field.ty) {
+                    symbol_topics.insert(field_name);
+                }
+            }
+            bool_fields.insert(name.clone(), bool_names);
+            symbol_topic_fields.insert(name, symbol_topics);
+        }
+        self.typed_event_bool_fields = bool_fields;
+        self.typed_event_symbol_topic_fields = symbol_topic_fields;
         self.auth_helpers =
             node.items
                 .iter()
@@ -2408,7 +2511,20 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
         if let Stmt::Expr(Expr::Call(call), Some(_)) = node {
             self.push_auth_helper_mutants(call);
         }
-        if let Stmt::Expr(Expr::MethodCall(call), Some(_)) = node {
+        if let Stmt::Expr(Expr::MethodCall(call), Some(semi)) = node {
+            if ident_eq(&call.method, "approve")
+                && call.args.len() == 4
+                && (is_token_transfer_receiver(&call.receiver, &self.token_client_vars)
+                    || is_aliased_token_constructor(&call.receiver, &self.sdk_aliases))
+            {
+                self.push_mutant_between(
+                    "TOKEN-005",
+                    call.span(),
+                    semi.span(),
+                    String::new(),
+                    "remove standalone token approve statement".to_owned(),
+                );
+            }
             if ident_eq(&call.method, "publish") && call.args.len() == 1 {
                 let is_typed_event = match call.receiver.as_ref() {
                     Expr::Struct(event) => event
@@ -2435,6 +2551,16 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                         let topic_fields = event_name
                             .as_ref()
                             .and_then(|name| self.typed_event_topic_fields.get(name))
+                            .cloned()
+                            .unwrap_or_default();
+                        let bool_fields = event_name
+                            .as_ref()
+                            .and_then(|name| self.typed_event_bool_fields.get(name))
+                            .cloned()
+                            .unwrap_or_default();
+                        let symbol_topic_fields = event_name
+                            .as_ref()
+                            .and_then(|name| self.typed_event_symbol_topic_fields.get(name))
                             .cloned()
                             .unwrap_or_default();
                         for field in &event.fields {
@@ -2512,6 +2638,53 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                                                 ),
                                             );
                                         }
+                                    }
+                                }
+                            }
+
+                            if symbol_topic_fields.contains(field_key) {
+                                if let Some((literal_span, original_symbol, max_len)) =
+                                    supported_symbol_literal(&field.expr, &self.env_params)
+                                {
+                                    if valid_symbol_text(&original_symbol, max_len) {
+                                        let alternate = alternate_symbol_text(&original_symbol);
+                                        self.push_mutant(
+                                            "EVENT-006",
+                                            literal_span,
+                                            format!("\"{alternate}\""),
+                                            format!(
+                                                "replace event topic symbol {original_symbol} with {alternate} in field {field_name}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+
+                            if bool_fields.contains(field_key) {
+                                if let Expr::Lit(literal) = &field.expr {
+                                    if let syn::Lit::Bool(value) = &literal.lit {
+                                        let replacement =
+                                            if value.value { "false" } else { "true" };
+                                        self.push_mutant(
+                                            "EVENT-007",
+                                            field.expr.span(),
+                                            replacement.to_owned(),
+                                            format!("invert boolean event field {field_name}"),
+                                        );
+                                    }
+                                } else if let Some(original_bool) = receiver_ident(&field.expr) {
+                                    if contains_ident(&self.bool_params, &original_bool) {
+                                        let replacement = if field.colon_token.is_none() {
+                                            format!("{field_name}: !{original_bool}")
+                                        } else {
+                                            format!("!{original_bool}")
+                                        };
+                                        self.push_mutant(
+                                            "EVENT-007",
+                                            field.expr.span(),
+                                            replacement,
+                                            format!("invert boolean event field {field_name}"),
+                                        );
                                     }
                                 }
                             }
@@ -2976,6 +3149,29 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 || is_aliased_token_constructor(&node.receiver, &self.sdk_aliases)
             {
                 self.push_allowance_role_swap(node, role_a, role_b);
+            }
+        }
+
+        if method_name == "approve"
+            && node.args.len() == 4
+            && (is_token_transfer_receiver(&node.receiver, &self.token_client_vars)
+                || is_aliased_token_constructor(&node.receiver, &self.sdk_aliases))
+        {
+            if let Some(Expr::Reference(reference)) = node.args.iter().nth(3) {
+                if reference.mutability.is_none() {
+                    if let Some(expiration_name) = receiver_ident(&reference.expr) {
+                        if contains_ident(&self.u32_params, &expiration_name) {
+                            self.push_mutant(
+                                "TOKEN-006",
+                                node.args.iter().nth(3).unwrap().span(),
+                                "&0".to_owned(),
+                                format!(
+                                    "set allowance expiration ledger to 0 instead of {expiration_name}"
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -7486,6 +7682,130 @@ fn type_is_address(ty: &Type) -> bool {
             .unwrap_or(false),
         Type::Reference(reference) => type_is_address(&reference.elem),
         _ => false,
+    }
+}
+
+fn bool_params(sig: &Signature) -> Vec<String> {
+    sig.inputs
+        .iter()
+        .filter_map(|input| match input {
+            FnArg::Typed(pat_type) if type_is_bool(&pat_type.ty) => match pat_type.pat.as_ref() {
+                Pat::Ident(ident) => Some(ident.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn u32_params(sig: &Signature) -> Vec<String> {
+    sig.inputs
+        .iter()
+        .filter_map(|input| match input {
+            FnArg::Typed(pat_type) if type_is_u32(&pat_type.ty) => match pat_type.pat.as_ref() {
+                Pat::Ident(ident) => Some(ident.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn type_is_bool(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+            ident_eq(&path.path.segments[0].ident, "bool")
+        }
+        Type::Reference(reference) => type_is_bool(&reference.elem),
+        _ => false,
+    }
+}
+
+fn type_is_u32(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+            ident_eq(&path.path.segments[0].ident, "u32")
+        }
+        Type::Reference(reference) => type_is_u32(&reference.elem),
+        _ => false,
+    }
+}
+
+fn type_is_symbol(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .map(|segment| ident_eq(&segment.ident, "Symbol"))
+            .unwrap_or(false),
+        Type::Reference(reference) => type_is_symbol(&reference.elem),
+        _ => false,
+    }
+}
+
+/// Recognizes a supported symbol literal expression inside a typed event topic:
+/// `symbol_short!("name")` or `Symbol::new(&env, "name")` rooted at an explicit
+/// `Env` parameter. Returns the string literal span, its value, and the SDK
+/// length limit for that literal form.
+fn supported_symbol_literal(expr: &Expr, env_params: &[String]) -> Option<(Span, String, usize)> {
+    if let Expr::Macro(macro_expr) = expr {
+        let path = &macro_expr.mac.path;
+        if path.segments.len() == 1 && ident_eq(&path.segments[0].ident, "symbol_short") {
+            let literal: syn::LitStr = syn::parse2(macro_expr.mac.tokens.clone()).ok()?;
+            return Some((literal.span(), literal.value(), 9));
+        }
+    }
+    if let Expr::Call(call) = expr {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let Expr::Path(func) = call.func.as_ref() else {
+            return None;
+        };
+        if func.qself.is_some() || func.path.segments.len() < 2 {
+            return None;
+        }
+        let last = func.path.segments.last()?;
+        let owner = &func.path.segments[func.path.segments.len() - 2];
+        if !ident_eq(&last.ident, "new") || !ident_eq(&owner.ident, "Symbol") {
+            return None;
+        }
+        let first = call.args.first()?;
+        let env_name = match first {
+            Expr::Reference(reference) if reference.mutability.is_none() => {
+                receiver_ident(&reference.expr)
+            }
+            _ => None,
+        }?;
+        if !contains_ident(env_params, &env_name) {
+            return None;
+        }
+        let second = call.args.iter().nth(1)?;
+        let Expr::Lit(literal) = second else {
+            return None;
+        };
+        let syn::Lit::Str(value) = &literal.lit else {
+            return None;
+        };
+        return Some((value.span(), value.value(), 32));
+    }
+    None
+}
+
+fn valid_symbol_text(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn alternate_symbol_text(original: &str) -> &'static str {
+    if original == "mutated" {
+        "changed"
+    } else {
+        "mutated"
     }
 }
 
@@ -12164,6 +12484,225 @@ mod tests {
         );
 
         assert!(!mutants.iter().any(|m| m.operator == "TOKEN-001"));
+    }
+
+    #[test]
+    fn typed_event_symbol_topic_replaces_only_the_symbol_literal() {
+        let source = r#"
+            #[contractevent]
+            struct StatusNotice { #[topic] kind: Symbol, amount: i128 }
+            fn record(env: Env, amount: i128) {
+                StatusNotice { kind: symbol_short!("transfer"), amount }.publish(&env);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let topics: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "EVENT-006")
+            .collect();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].original, "\"transfer\"");
+        assert_eq!(topics[0].replacement, "\"mutated\"");
+        let mutant = topics[0];
+        let transformed = format!(
+            "{}{}{}",
+            &source[..mutant.start_byte],
+            mutant.replacement,
+            &source[mutant.end_byte..]
+        );
+        assert!(transformed.contains("symbol_short!(\"mutated\")"));
+        assert!(syn::parse_file(&transformed).is_ok());
+    }
+
+    #[test]
+    fn typed_event_symbol_topic_supports_symbol_new_with_explicit_env() {
+        let source = r#"
+            #[contractevent]
+            struct StatusNotice { #[topic] kind: Symbol }
+            fn record(env: Env) {
+                StatusNotice { kind: Symbol::new(&env, "longer_symbol") }.publish(&env);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let topics: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "EVENT-006")
+            .collect();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].original, "\"longer_symbol\"");
+        assert_eq!(topics[0].replacement, "\"mutated\"");
+    }
+
+    #[test]
+    fn event_symbol_topic_ignores_non_topic_non_symbol_and_lookalike_shapes() {
+        let mutants = mutations_for(
+            r#"
+            struct FakeEvent { #[topic] kind: Symbol }
+            #[contractevent]
+            struct NonTopic { kind: Symbol, #[topic] label: String }
+            #[contractevent]
+            struct ValidTopic { #[topic] kind: Symbol }
+            fn dispatch(env: Env, other: Logger) {
+                FakeEvent { kind: symbol_short!("transfer") }.publish(&env);
+                NonTopic { kind: symbol_short!("transfer"), label: symbol_short!("label") }.publish(&env);
+                ValidTopic { kind: symbol_short!("transfer") }.publish(&other);
+                let _ = ValidTopic { kind: symbol_short!("transfer") }.publish(&env);
+                ValidTopic { kind: symbol_short!("too_long_symbol") }.publish(&env);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "EVENT-006"));
+    }
+
+    #[test]
+    fn typed_event_boolean_field_inverts_parameter_and_literal_values() {
+        let source = r#"
+            #[contractevent]
+            struct FlagNotice { active: bool }
+            fn set(env: Env, active: bool) {
+                FlagNotice { active }.publish(&env);
+                FlagNotice { active: true }.publish(&env);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let flips: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "EVENT-007")
+            .collect();
+        assert_eq!(flips.len(), 2);
+        assert_eq!(flips[0].original, "active");
+        assert_eq!(flips[0].replacement, "active: !active");
+        assert_eq!(flips[1].original, "true");
+        assert_eq!(flips[1].replacement, "false");
+        for mutant in flips {
+            let transformed = format!(
+                "{}{}{}",
+                &source[..mutant.start_byte],
+                mutant.replacement,
+                &source[mutant.end_byte..]
+            );
+            assert!(syn::parse_file(&transformed).is_ok());
+        }
+    }
+
+    #[test]
+    fn event_boolean_inversion_ignores_non_event_incompatible_and_unsupported_shapes() {
+        let mutants = mutations_for(
+            r#"
+            struct FakeEvent { active: bool }
+            #[contractevent]
+            struct WrongFieldType { active: i128 }
+            #[contractevent]
+            struct BoolEvent { active: bool }
+            fn dispatch(env: Env, other: Logger, active: bool, count: i128) {
+                FakeEvent { active }.publish(&env);
+                WrongFieldType { active: count }.publish(&env);
+                BoolEvent { active: count }.publish(&env);
+                BoolEvent { active }.publish(&other);
+                let _ = BoolEvent { active: true }.publish(&env);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "EVENT-007"));
+    }
+
+    #[test]
+    fn standalone_token_approve_statement_is_removed_with_its_semicolon() {
+        let source = r#"
+            fn grant(env: Env, token: Address, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                let client = token::Client::new(&env, &token);
+                client.approve(&owner, &spender, &amount, &expiration_ledger);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let removals: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "TOKEN-005")
+            .collect();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(
+            removals[0].original,
+            "client.approve(&owner, &spender, &amount, &expiration_ledger);"
+        );
+        assert_eq!(removals[0].replacement, "");
+        let mutant = removals[0];
+        let transformed = format!(
+            "{}{}{}",
+            &source[..mutant.start_byte],
+            mutant.replacement,
+            &source[mutant.end_byte..]
+        );
+        assert!(!transformed.contains("approve"));
+        assert!(syn::parse_file(&transformed).is_ok());
+    }
+
+    #[test]
+    fn token_approve_removal_ignores_unrelated_embedded_and_unsupported_calls() {
+        let mutants = mutations_for(
+            r#"
+            fn unrelated(env: Env, registry: Registry, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                registry.approve(&owner, &spender, &amount, &expiration_ledger);
+            }
+            fn embedded(env: Env, token: Address, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                let client = token::Client::new(&env, &token);
+                let _ = client.approve(&owner, &spender, &amount, &expiration_ledger);
+                client.approve(&owner, &spender, &amount);
+            }
+            fn arbitrary(env: Env, client: Registry, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                client.approve(&owner, &spender, &amount, &expiration_ledger);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "TOKEN-005"));
+    }
+
+    #[test]
+    fn token_allowance_expiration_mutation_changes_only_the_expiration_argument() {
+        let source = r#"
+            fn grant(env: Env, token: Address, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                let client = token::Client::new(&env, &token);
+                client.approve(&owner, &spender, &amount, &expiration_ledger);
+            }
+            "#;
+        let mutants = mutations_for(source);
+        let expirations: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "TOKEN-006")
+            .collect();
+        assert_eq!(expirations.len(), 1);
+        assert_eq!(expirations[0].original, "&expiration_ledger");
+        assert_eq!(expirations[0].replacement, "&0");
+        let mutant = expirations[0];
+        let transformed = format!(
+            "{}{}{}",
+            &source[..mutant.start_byte],
+            mutant.replacement,
+            &source[mutant.end_byte..]
+        );
+        assert!(transformed.contains("client.approve(&owner, &spender, &amount, &0);"));
+        assert!(syn::parse_file(&transformed).is_ok());
+    }
+
+    #[test]
+    fn token_allowance_expiration_mutation_rejects_unsupported_shapes() {
+        let mutants = mutations_for(
+            r#"
+            fn unsupported(env: Env, token: Address, owner: Address, spender: Address, amount: i128, expiration_ledger: i64, other: u32) {
+                let client = token::Client::new(&env, &token);
+                client.approve(&owner, &spender, &amount, &expiration_ledger);
+                client.approve(&owner, &spender, &amount, &1_000);
+                client.approve(&owner, &spender, &amount);
+                let _ = other;
+            }
+            fn unrelated(env: Env, registry: Registry, owner: Address, spender: Address, amount: i128, expiration_ledger: u32) {
+                registry.approve(&owner, &spender, &amount, &expiration_ledger);
+            }
+            "#,
+        );
+        assert!(
+            mutants.iter().all(|m| m.operator != "TOKEN-006"),
+            "{mutants:#?}"
+        );
     }
 
     #[test]

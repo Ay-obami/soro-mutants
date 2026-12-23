@@ -43,7 +43,7 @@ it does not edit that file or execute mutants. Its JSON discovery report
 (`format_version: 1`) is a distinct extension format, not the stock CLI
 execution-report schema, and contains no outcome classifications.
 
-The stock `cargo soro-mutants` executable, its 23 built-in operators,
+The stock `cargo soro-mutants` executable, its 27 built-in operators,
 filters, mutation semantics, and report schemas are unchanged. The example
 is not a production Soroban semantic operator.
 
