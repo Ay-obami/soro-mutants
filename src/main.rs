@@ -27,6 +27,7 @@ use clap::builder::{PossibleValue, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
+use command::TestCommand;
 use globset::{GlobSet, GlobSetBuilder};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
@@ -369,6 +370,17 @@ enum Commands {
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
+        /// Run this program directly, without Bash, for the baseline and each mutant (instead of --test-command).
+        #[arg(long, value_name = "PROGRAM", conflicts_with_all = ["test_command", "runner"])]
+        test_program: Option<String>,
+        /// One literal argument for --test-program (repeatable, in order); never split or expanded.
+        #[arg(
+            long,
+            value_name = "ARG",
+            requires = "test_program",
+            allow_hyphen_values = true
+        )]
+        test_arg: Vec<String>,
         /// Run tests using cargo test (default) or an installed cargo-nextest.
         #[arg(long, value_enum, default_value_t = Runner::CargoTest)]
         runner: Runner,
@@ -878,7 +890,7 @@ impl RunMetadata {
         Self {
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
-            test_command: redact_environment_secrets(test_command),
+            test_command: test_command.to_owned(),
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
@@ -3415,6 +3427,8 @@ fn run() -> Result<()> {
             target_dir,
             scratch_dir,
             test_command,
+            test_program,
+            test_arg,
             runner,
             timeout,
             compile_timeout,
@@ -3461,18 +3475,24 @@ fn run() -> Result<()> {
                 "--timeout"
             };
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
-            let mut test_command = resolve_runner_command(runner, &test_command)?;
-            if !package.is_empty() {
-                // #183: validate package names before they become shell words.
-                let package_words = command::package_words(&package)?;
-                if runner == Runner::Nextest && test_command == "cargo nextest run" {
-                    test_command = format!("cargo nextest run {package_words}");
-                } else if runner == Runner::CargoTest && test_command == "cargo test -q" {
-                    test_command = format!("cargo test -q {package_words}");
+            let test_command = if let Some(program) = test_program {
+                TestCommand::argv(program, test_arg)?
+            } else {
+                let mut test_command = resolve_runner_command(runner, &test_command)?;
+                if !package.is_empty() {
+                    // #183: validate package names before they become shell words.
+                    let package_words = command::package_words(&package)?;
+                    if runner == Runner::Nextest && test_command == "cargo nextest run" {
+                        test_command = format!("cargo nextest run {package_words}");
+                    } else if runner == Runner::CargoTest && test_command == "cargo test -q" {
+                        test_command = format!("cargo test -q {package_words}");
+                    }
                 }
-            }
+                TestCommand::Shell(test_command)
+            };
+            let shown_command = test_command.render(redact_environment_secrets);
             let mut metadata = RunMetadata::capture(
-                &test_command,
+                &shown_command,
                 timeouts,
                 operator.as_deref(),
                 &file,
@@ -3629,7 +3649,7 @@ fn run() -> Result<()> {
             let current_identity = CacheIdentity {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
-                test_command: test_command.clone(),
+                test_command: test_command.identity(),
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
@@ -3641,7 +3661,7 @@ fn run() -> Result<()> {
                 workspace_source_hash,
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
-                test_command: test_command.clone(),
+                test_command: test_command.identity(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
@@ -3724,11 +3744,7 @@ fn run() -> Result<()> {
             let text_progress =
                 !json && !markdown && !html && !sarif && !csv && !junit && !no_progress;
             if text_progress {
-                writeln!(
-                    report,
-                    "Baseline: {}",
-                    redact_environment_secrets(&test_command)
-                )?;
+                writeln!(report, "Baseline: {}", shown_command)?;
             }
             let baseline_started = Instant::now();
             let baseline_execution = run_process_detailed(
@@ -3752,7 +3768,7 @@ fn run() -> Result<()> {
                         "baseline tests failed ({}) in {} using `{}`; mutation results were not created",
                         kind.label(),
                         test_cwd.display(),
-                        redact_environment_secrets(&test_command)
+                        shown_command
                     );
                     let stdout = one_line_excerpt(&baseline_execution.stdout);
                     let stderr = one_line_excerpt(&baseline_execution.stderr);
@@ -3773,7 +3789,7 @@ fn run() -> Result<()> {
                         timeouts.test,
                         baseline_timeout_source,
                         test_cwd.display(),
-                        redact_environment_secrets(&test_command)
+                        shown_command
                     ))
                     .into());
                 }
@@ -5466,10 +5482,16 @@ fn load_project_config(path: &Path) -> Result<ProjectConfig> {
 /// True when the command line already sets one of these flags (long form,
 /// `--flag=value`, or a short flag with an attached value). Stops at `--`.
 fn cli_sets_flag(args: &[OsString], long: &str, short: Option<char>) -> bool {
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let arg = arg.to_string_lossy();
         if arg == "--" {
             break;
+        }
+        if arg == "--test-arg" {
+            // The next word is a literal argument for the test program.
+            args.next();
+            continue;
         }
         if arg == long || arg.starts_with(&format!("{long}=")) {
             return true;
@@ -5528,11 +5550,14 @@ impl ProjectConfig {
             self.function.iter().map(String::as_str).collect(),
         );
         if is_test {
-            add(
-                "--runner",
-                None,
-                self.runner.iter().map(String::as_str).collect(),
-            );
+            // A direct --test-program replaces the runner, as any explicit flag would.
+            if !cli_sets_flag(cli_args, "--test-program", None) {
+                add(
+                    "--runner",
+                    None,
+                    self.runner.iter().map(String::as_str).collect(),
+                );
+            }
             add(
                 "--timeout",
                 None,
@@ -7519,7 +7544,7 @@ fn clean_generated_state(
 
 struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
-    test_command: &'a str,
+    test_command: &'a TestCommand,
     timeouts: Timeouts,
     /// The user's `--target-dir`, if any; Soro Mutants derives its caches from it.
     target_dir: Option<&'a Path>,
@@ -7696,7 +7721,7 @@ fn execute_mutant(
     root: &Path,
     mutant: &Mutant,
     test_dir: Option<&Path>,
-    test_command: &str,
+    test_command: &TestCommand,
     timeouts: Timeouts,
     scratch: &Path,
     scratch_root: &Path,
@@ -7721,7 +7746,7 @@ fn execute_mutant(
             .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut compile_ms = None;
-        if let Some(compile_command) = compile_command_for(test_command) {
+        if let Some(compile_command) = compile_gate_for(test_command) {
             let compile_started = Instant::now();
             let compile_result =
                 run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
@@ -7896,6 +7921,17 @@ fn ensure_nextest_available() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The command that builds the tests without running them, when it is known.
+fn compile_gate_for(test_command: &TestCommand) -> Option<TestCommand> {
+    match test_command {
+        TestCommand::Shell(line) => compile_command_for(line).map(TestCommand::Shell),
+        TestCommand::Argv { program, args } => Some(TestCommand::Argv {
+            program: program.clone(),
+            args: command::cargo_no_run_args(program, args)?,
+        }),
+    }
 }
 
 fn compile_command_for(test_command: &str) -> Option<String> {
@@ -8085,17 +8121,14 @@ fn terminate_process_tree(child: &mut Child) -> io::Result<()> {
 
 fn run_process_detailed(
     cwd: &Path,
-    command: &str,
+    command: &TestCommand,
     timeout_seconds: u64,
     target_dir: &Path,
 ) -> Result<ProcessExecution> {
-    command::validate_shell_command(command, "test command")?;
+    let mut command_builder = command.process(cwd)?;
     fs::create_dir_all(target_dir)?;
 
-    let mut command_builder = Command::new("bash");
     command_builder
-        .arg("-lc")
-        .arg(command)
         .current_dir(cwd)
         .env("CARGO_TARGET_DIR", target_dir)
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -8161,7 +8194,7 @@ fn run_process_detailed(
 
 fn run_process(
     cwd: &Path,
-    command: &str,
+    command: &TestCommand,
     timeout_seconds: u64,
     target_dir: &Path,
 ) -> Result<ProcessResult> {
@@ -8176,7 +8209,7 @@ fn run_process(
             "test process launch failed ({}) in {} for `{}`",
             kind.label(),
             cwd.display(),
-            redact_environment_secrets(command)
+            command.render(redact_environment_secrets)
         );
     }
     Ok(execution.result)
@@ -9623,7 +9656,7 @@ mod tests {
             &root,
             &mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -9652,7 +9685,7 @@ mod tests {
             &root,
             &mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -11721,7 +11754,7 @@ mod tests {
             &root,
             mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
@@ -11896,7 +11929,7 @@ mod tests {
                 &mutants,
                 &ExecutionSettings {
                     test_dir: None,
-                    test_command: "cargo test -q",
+                    test_command: &TestCommand::Shell("cargo test -q".to_owned()),
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),

@@ -24,6 +24,36 @@ cargo soro-mutants test ./contract \
 Both the clean baseline and each mutant read
 `integration/config.txt` from their respective project copies.
 
+## Direct execution without Bash
+
+`--test-command` is evaluated by `bash -lc`. To start a program directly, name it
+with `--test-program` and pass each argument with its own `--test-arg`:
+
+```bash
+cargo soro-mutants test . \
+  --test-program cargo \
+  --test-arg=test --test-arg=-q --test-arg=--features --test-arg='testutils extra'
+```
+
+- Every value is one literal argument. Nothing is split, expanded, or
+  interpreted, so spaces, quotes, `$`, `*`, and `;` reach the program unchanged.
+  (Your own shell still processes the line you type.)
+- Bash is not needed, and its login profile is not read. `PATH` is the one Soro
+  Mutants was started with.
+- A program path with a separator, such as `./scripts/check`, is resolved against
+  the working directory described above: the project for the baseline, the
+  scratch copy for a mutant. A bare name is looked up on `PATH`.
+- `cargo test` and `cargo nextest run`, with an optional `+toolchain`, get the same
+  separate compile gate as shell commands. Any other program has no compile gate,
+  so a mutant that does not compile is reported as `KILLED` when the program fails.
+- `--package` limits discovery only. Add `--test-arg=-p --test-arg=NAME` to limit the tests.
+- `--test-program` cannot be combined with `--test-command` or `--runner`. A
+  `runner` in the project config is ignored for that run.
+- Reports show the command as `argv ["cargo","test",...]`, after redaction.
+- On Windows, name batch files with their extension (`check.cmd`).
+
+Without `--test-program`, behavior is unchanged.
+
 ## Failure classification
 
 A failed baseline is classified before any mutant executes:
@@ -31,7 +61,7 @@ A failed baseline is classified before any mutant executes:
 - `compile_failure`: Cargo reported that the target could not compile.
 - `test_failure`: the command ran but returned a non-zero test/command status.
 - `command_not_found`: the shell could not find the requested command.
-- `spawn_failure`: Soro Mutants could not start the command shell itself.
+- `spawn_failure`: Soro Mutants could not start the command shell itself, or the `--test-program`.
 - `timeout`: the baseline exceeded the effective test timeout.
 
 Baseline failures continue to use exit code **3**. The diagnostic includes the

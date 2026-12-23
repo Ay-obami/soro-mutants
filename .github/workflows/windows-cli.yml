@@ -33,6 +33,8 @@ jobs:
         run: cargo build --locked
       - name: Windows-native path and JSON report regressions
         run: cargo test --locked --test windows_cli_portability -- --nocapture
+      - name: Direct test program execution without Bash
+        run: cargo test --locked --test test_program_cli -- --nocapture
       - name: CLI help and list commands
         shell: pwsh
         run: |
