@@ -1500,6 +1500,56 @@ fn soroban_aliases(items: &[Item]) -> std::collections::HashMap<String, SorobanA
             walk(&import.tree, &mut Vec::new(), &mut out);
         }
     }
+    // Resolve only finite, nongeneric type-alias chains rooted in an explicit
+    // SDK path. Unknown names and cycles remain unrecognized.
+    let mut resolved = std::collections::HashMap::new();
+    for _ in 0..items.len() {
+        let mut changed = false;
+        for item in items {
+            let Item::Type(alias) = item else { continue };
+            if !alias.generics.params.is_empty() || alias.generics.where_clause.is_some() {
+                continue;
+            }
+            let Type::Path(path) = alias.ty.as_ref() else {
+                continue;
+            };
+            if path.qself.is_some()
+                || path.path.leading_colon.is_some()
+                || path.path.segments.iter().any(|s| !s.arguments.is_none())
+            {
+                continue;
+            }
+            let parts: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let kind = match parts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["soroban_sdk", "Address"] => Some(SorobanAlias::Address),
+                ["soroban_sdk", "Env"] => Some(SorobanAlias::Env),
+                ["soroban_sdk", "token", "Client"] => Some(SorobanAlias::TokenClient),
+                [name] => resolved.get(*name).copied(),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let name = alias.ident.to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = resolved.entry(name) {
+                    entry.insert(kind);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out.extend(resolved);
     out
 }
 
@@ -1551,6 +1601,43 @@ fn normalize_soroban_type(
         }
         _ => {}
     }
+}
+
+fn local_type_names(
+    items: &[Item],
+    aliases: &std::collections::HashMap<String, SorobanAlias>,
+) -> std::collections::HashSet<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(v) => Some(v.ident.to_string()),
+            Item::Enum(v) => Some(v.ident.to_string()),
+            Item::Union(v) => Some(v.ident.to_string()),
+            Item::Type(v) if !aliases.contains_key(&v.ident.to_string()) => {
+                Some(v.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn mask_shadowed_types(ty: &mut Type, names: &std::collections::HashSet<String>) {
+    use syn::visit_mut::{self, VisitMut};
+    struct Mask<'a>(&'a std::collections::HashSet<String>);
+    impl VisitMut for Mask<'_> {
+        fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
+            if path.qself.is_none()
+                && path.path.leading_colon.is_none()
+                && path.path.segments.len() == 1
+                && self.0.contains(&path.path.segments[0].ident.to_string())
+            {
+                path.path.segments[0].ident =
+                    syn::Ident::new("__soro_shadowed_type", path.path.segments[0].ident.span());
+            }
+            visit_mut::visit_type_path_mut(self, path);
+        }
+    }
+    Mask(names).visit_type_mut(ty);
 }
 
 fn normalized_soroban_signature(
@@ -1629,6 +1716,7 @@ struct SemanticVisitor<'a> {
     source: &'a str,
     file: PathBuf,
     sdk_aliases: std::collections::HashMap<String, SorobanAlias>,
+    local_type_names: std::collections::HashSet<String>,
     current_function: Option<String>,
     lifecycle: Option<LifecycleKind>,
     address_params: Vec<String>,
@@ -1666,6 +1754,7 @@ impl<'a> SemanticVisitor<'a> {
             source,
             file,
             sdk_aliases: std::collections::HashMap::new(),
+            local_type_names: std::collections::HashSet::new(),
             current_function: None,
             lifecycle: None,
             address_params: Vec::new(),
@@ -1808,11 +1897,17 @@ impl<'a> SemanticVisitor<'a> {
     fn normalized_type(&self, ty: &Type) -> Type {
         let mut normalized = ty.clone();
         normalize_soroban_type(&mut normalized, &self.sdk_aliases);
+        mask_shadowed_types(&mut normalized, &self.local_type_names);
         normalized
     }
 
     fn enter_signature(&mut self, sig: &Signature, body: &syn::Block) -> FunctionState {
-        let normalized = normalized_soroban_signature(sig, &self.sdk_aliases);
+        let mut normalized = normalized_soroban_signature(sig, &self.sdk_aliases);
+        for arg in &mut normalized.inputs {
+            if let FnArg::Typed(typed) = arg {
+                mask_shadowed_types(&mut typed.ty, &self.local_type_names);
+            }
+        }
         let mut bindings = BindingNames::default();
         bindings.visit_block(body);
         FunctionState {
@@ -2293,13 +2388,16 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.module_depth += 1;
         let previous_aliases = self.sdk_aliases.clone();
+        let previous_local_types = self.local_type_names.clone();
         if let Some((_, items)) = &node.content {
             self.module_path.push(node.ident.to_string());
             // An inline module has its own direct import scope.
             self.sdk_aliases = soroban_aliases(items);
+            self.local_type_names = local_type_names(items, &self.sdk_aliases);
         }
         visit::visit_item_mod(self, node);
         self.sdk_aliases = previous_aliases;
+        self.local_type_names = previous_local_types;
         if node.content.is_some() {
             self.module_path.pop();
         }
@@ -6326,7 +6424,7 @@ fn follow_includes(
         };
         ctx.directives
             .extend(resolve_directives(&source, &relative, &syntax)?);
-        sdk_reexports::normalize(&mut syntax);
+        sdk_reexports::normalize_with_external(&mut syntax, &target, ctx.root, ctx.exclusions);
         let nested = collect_includes(&syntax, ctx.production_only);
         let mut visitor =
             SemanticVisitor::new(&source, relative).with_entrypoints_only(ctx.entrypoints_only);
@@ -6906,9 +7004,8 @@ fn discover_mutants_with_options(
         };
         directives.extend(resolve_directives(&source, &relative, &syntax)?);
 
-        // Resolve only explicit local pub use soroban_sdk re-exports inside
-        // this parsed file. Never consult other modules, crates, or glob imports.
-        sdk_reexports::normalize(&mut syntax);
+        // Resolve explicit SDK re-exports in this file and eligible sibling modules.
+        sdk_reexports::normalize_with_external(&mut syntax, entry.path(), &root, exclusions);
         let mut visitor =
             SemanticVisitor::new(&source, relative).with_entrypoints_only(options.entrypoints_only);
         visitor.visit_file(&syntax);
@@ -10385,6 +10482,58 @@ mod tests {
     }
 
     #[test]
+    fn cross_format_outcomes_agree_and_sarif_contains_survivors_only() {
+        let results: Vec<_> = [
+            Outcome::Killed,
+            Outcome::Survived,
+            Outcome::Unviable,
+            Outcome::Timeout,
+        ]
+        .into_iter()
+        .map(|outcome| MutantResult {
+            mutant: report_mutant(),
+            outcome,
+            timing: None,
+        })
+        .collect();
+        let mut text = Vec::new();
+        let mut markdown = Vec::new();
+        let mut html = Vec::new();
+        let mut sarif = Vec::new();
+        print_summary(&mut text, &results, None).unwrap();
+        print_markdown_report(&mut markdown, &results, None, &MarkdownOptions::default()).unwrap();
+        print_html_report(&mut html, &results, None).unwrap();
+        print_sarif_report(&mut sarif, &results, None).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let markdown = String::from_utf8(markdown).unwrap();
+        let html = String::from_utf8(html).unwrap();
+        for name in ["Killed", "Survived", "Unviable", "Timeout"] {
+            assert!(markdown.contains(&format!("| {name} | 1 |")), "{markdown}");
+            assert!(
+                html.contains(&format!("<tr><td>{name}</td><td>1</td></tr>")),
+                "{html}"
+            );
+        }
+        assert!(text.contains("  Score     : 50.0%"));
+        assert!(markdown.contains("Semantic score: 50.0%"));
+        assert!(html.contains("Semantic score: 50.0%"));
+        let json = serde_json::to_value(test_report(&results)).unwrap();
+        for name in ["KILLED", "SURVIVED", "UNVIABLE", "TIMEOUT"] {
+            assert_eq!(
+                json["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v["outcome"] == name)
+                    .count(),
+                1
+            );
+        }
+        let sarif: serde_json::Value = serde_json::from_slice(&sarif).unwrap();
+        assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn semantic_threshold_excludes_unviable_and_timeout_and_passes_exact_boundary() {
         let results = [
             Outcome::Killed,
@@ -12782,5 +12931,19 @@ mod maintainer_block_comment_regression {
             parse_suppression_directives(source, Path::new("src/lib.rs")).unwrap(),
             vec![(4, "AUTH-001".to_owned())]
         );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_type_alias_regression {
+    use super::*;
+    #[test]
+    fn resolves_only_finite_nongeneric_explicit_sdk_chains() {
+        let f = syn::parse_file("type First = soroban_sdk::Address; type Second = First; type Generic<T> = soroban_sdk::Address; type A = B; type B = A; type Other = something::Address;").unwrap();
+        let aliases = soroban_aliases(&f.items);
+        assert_eq!(aliases.get("Second"), Some(&SorobanAlias::Address));
+        for name in ["Generic", "A", "B", "Other"] {
+            assert!(!aliases.contains_key(name));
+        }
     }
 }

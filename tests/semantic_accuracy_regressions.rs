@@ -434,3 +434,148 @@ fn multiline_event_token_and_ttl_mutations_retain_original_byte_ranges() {
         assert!(mutated.contains("// ttl tail"));
     }
 }
+
+#[test]
+fn explicit_sdk_type_alias_chains_are_discovered_conservatively() {
+    let root = project(
+        r#"
+        type Owner = soroban_sdk::Address;
+        type Account = Owner;
+        type Generic<T> = soroban_sdk::Address;
+        type Cyclic = OtherCycle;
+        type OtherCycle = Cyclic;
+        type Foreign = external::Address;
+        fn live(owner: Account) { owner.require_auth(); }
+        fn generic(owner: Generic<u8>) { owner.require_auth(); }
+        fn cycle(owner: Cyclic) { owner.require_auth(); }
+        fn unrelated(owner: Foreign) { owner.require_auth(); }
+    "#,
+    );
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "AUTH-001"), 1, "{mutants:#?}");
+    assert!(mutants.iter().any(|m| m["function"] == "live"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_address_type_does_not_become_sdk_address() {
+    let root = project(
+        r#"
+        mod fake {
+            struct Address;
+            impl Address { fn require_auth(&self) {} }
+            fn local(a: Address) { a.require_auth(); }
+            fn qualified(a: soroban_sdk::Address) { a.require_auth(); }
+        }
+    "#,
+    );
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "AUTH-001"), 1, "{mutants:#?}");
+    assert!(mutants
+        .iter()
+        .any(|m| m["function"].as_str().unwrap_or("").ends_with("qualified")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_reexport_in_declared_module_is_recognized() {
+    let root = project(
+        r#"
+        mod sdk_types;
+        fn live(owner: crate::sdk_types::Account) { owner.require_auth(); }
+    "#,
+    );
+    fs::write(
+        root.join("src/sdk_types.rs"),
+        "pub use soroban_sdk::Address as Account;\n",
+    )
+    .unwrap();
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "AUTH-001"), 1, "{mutants:#?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cross_file_reexports_reject_ambiguous_and_unproven_names() {
+    for (module_source, ambiguous_file) in [
+        ("pub use soroban_sdk::*;", false),
+        (
+            "pub use soroban_sdk::Address as Account; pub struct Account;",
+            false,
+        ),
+        ("pub use crate::other::Account;", false),
+        ("pub use soroban_sdk::Address as Account;", true),
+    ] {
+        let root = project(
+            "mod sdk_types; fn live(owner: crate::sdk_types::Account) { owner.require_auth(); }",
+        );
+        fs::write(root.join("src/sdk_types.rs"), module_source).unwrap();
+        if ambiguous_file {
+            fs::create_dir_all(root.join("src/sdk_types")).unwrap();
+            fs::write(root.join("src/sdk_types/mod.rs"), module_source).unwrap();
+        }
+        let mutants = list(&root);
+        assert_eq!(
+            count(&mutants, "AUTH-001"),
+            0,
+            "{module_source}: {mutants:#?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn cross_file_reexport_cycle_is_not_inferred_as_sdk_type() {
+    let root = project("mod a; mod b; fn live(owner: crate::a::Account) { owner.require_auth(); }");
+    fs::write(root.join("src/a.rs"), "pub use crate::b::Account;\n").unwrap();
+    fs::write(root.join("src/b.rs"), "pub use crate::a::Account;\n").unwrap();
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "AUTH-001"), 0, "{mutants:#?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cross_file_reexport_respects_exclusions_and_conflicting_imports() {
+    let root = project(
+        "mod sdk_types; fn live(owner: crate::sdk_types::Account) { owner.require_auth(); }",
+    );
+    fs::write(
+        root.join("src/sdk_types.rs"),
+        "pub use soroban_sdk::Address as Account;",
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&run(
+        &root,
+        "list",
+        &["--json", "--exclude-path", "src/sdk_types.rs"],
+    ))
+    .unwrap();
+    assert_eq!(count(report["mutants"].as_array().unwrap(), "AUTH-001"), 0);
+    fs::write(
+        root.join("src/sdk_types.rs"),
+        "pub use soroban_sdk::{Address as Account, Env as Account};",
+    )
+    .unwrap();
+    assert_eq!(count(&list(&root), "AUTH-001"), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reexport_modules_resolve_relative_to_the_declaring_file() {
+    let root = project("mod outer;");
+    fs::create_dir_all(root.join("src/outer")).unwrap();
+    fs::write(
+        root.join("src/outer.rs"),
+        "mod sdk; fn live(owner: self::sdk::Account) { owner.require_auth(); }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/outer/sdk.rs"),
+        "pub use soroban_sdk::Address as Account;",
+    )
+    .unwrap();
+    fs::write(root.join("src/sdk.rs"), "pub struct Account;").unwrap();
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "AUTH-001"), 1, "{mutants:#?}");
+    fs::remove_dir_all(root).unwrap();
+}
