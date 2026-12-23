@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const RESULT_CACHE_VERSION: u32 = 1;
+const RESULT_CACHE_VERSION: u32 = 2;
 
 /// Every input that may change a mutation outcome is part of this identity.
 /// `docs/result-cache.md` documents each field and the reason it is included.
@@ -28,8 +28,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) cargo_version: Option<String>,
     pub(crate) packages: Vec<String>,
     pub(crate) operator: Option<String>,
-    pub(crate) file: Option<String>,
-    pub(crate) function: Option<String>,
+    pub(crate) file: Vec<String>,
+    pub(crate) function: Vec<String>,
     pub(crate) test_dir: Option<String>,
     pub(crate) exclude_globs: Vec<String>,
     #[serde(default)]
@@ -270,7 +270,7 @@ mod tests {
             "workspace_source_hash": "w", "lockfile_hash": "absent",
             "toolchain_file_hash": "absent", "test_command": "cargo test -q",
             "rustc_version": null, "cargo_version": null, "packages": [],
-            "operator": null, "file": null, "function": null, "test_dir": null,
+            "operator": null, "file": [], "function": [], "test_dir": null,
             "exclude_globs": [], "shard": null, "changed_file": [],
             "diff_base": null, "changed_functions": false, "jobs": 1,
             "execution_env_hash": "e", "compile_timeout_seconds": 120,
@@ -328,7 +328,7 @@ mod tests {
         let content = fs::read_to_string(temp.path()).unwrap();
         let file: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(file.as_object().unwrap().len(), 4);
-        assert_eq!(file["version"], 1);
+        assert_eq!(file["version"], 2);
         assert_eq!(file["identity"]["source_hash"], "s");
         assert!(file["entries_hash"].is_string());
         assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
                 CacheRejection::Malformed { path: path.clone() },
             ),
             (
-                valid.replace("\"version\": 1", "\"version\": 9"),
+                valid.replace("\"version\": 2", "\"version\": 9"),
                 CacheRejection::UnsupportedVersion {
                     version: 9,
                     path: path.clone(),

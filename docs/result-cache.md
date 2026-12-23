@@ -39,7 +39,7 @@ match the current run. These are the complete inputs to the key:
 | `cargo_version` | Cargo identity reported by `cargo --version` |
 | `packages` | `--package` selection |
 | `operator` | `--operator` filter |
-| `file`, `function` | Source filters |
+| `file`, `function` | Source filters: the sorted, de-duplicated `--file` and `--function` selectors (each may be repeated) |
 | `test_dir` | Working directory for the test command |
 | `exclude_globs` | `--exclude-path` patterns |
 | `shard` | `--shard INDEX/TOTAL` selection |
@@ -48,7 +48,7 @@ match the current run. These are the complete inputs to the key:
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |
-| format `version` | Cache schema version; unknown versions are discarded |
+| format `version` | Cache schema version (currently `2`; version 1 stored single `file`/`function` strings); unknown versions are discarded |
 
 Within a matching identity, an individual mutant is matched by
 `operator + file + line + original + replacement`. The displayed `id` is

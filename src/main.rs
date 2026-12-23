@@ -9,8 +9,8 @@ mod sdk_reexports;
 use anyhow::{bail, Context, Result};
 use cargo_soro_mutants::{
     filters::{
-        parse_exclude_glob, parse_file_filter, parse_function_filter, parse_include_glob,
-        parse_operator, Shard,
+        normalize_selectors, parse_exclude_glob, parse_file_filter, parse_function_filter,
+        parse_include_glob, parse_operator, Shard,
     },
     operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
     parser::{self, MAX_RUST_SOURCE_BYTES, MAX_RUST_SYNTAX_NESTING},
@@ -149,12 +149,12 @@ enum Commands {
         /// Unsigned integer seed that determines the --sample selection.
         #[arg(long, value_name = "SEED", requires = "sample")]
         sample_seed: Option<u64>,
-        /// Only list mutants in source files ending with this path.
+        /// Only list mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only list mutants inside this function.
+        file: Vec<String>,
+        /// Only list mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -170,6 +170,11 @@ enum Commands {
         /// Print only the number of matching semantic mutants.
         #[arg(long, conflicts_with = "json")]
         count_only: bool,
+        /// Also report calls that look like a supported Soroban sink but were
+        /// skipped, with a reason (unsupported receiver, missing type
+        /// evidence, unsupported shape). Locations only, never source text.
+        #[arg(long, conflicts_with = "count_only")]
+        explain_skipped: bool,
         /// Write the selected text, count, or JSON report to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -194,6 +199,63 @@ enum Commands {
         /// Print only the number of matching semantic mutants.
         #[arg(long, conflicts_with = "json")]
         count_only: bool,
+    },
+    /// Print one discovered mutant as a unified diff without running any tests.
+    ///
+    /// Mutant IDs depend on the selection, so pass the same selection flags
+    /// that were given to `list`. The project is never modified.
+    Diff {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Mutant ID from `list` with the same selection flags, such as M0003.
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Only consider mutants in the specified Cargo workspace package (repeatable).
+        #[arg(short = 'p', long = "package", value_name = "SPEC")]
+        package: Vec<String>,
+        /// Only consider mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Option<String>,
+        /// Exclude a project-relative file or directory glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
+        exclude_path: Vec<globset::Glob>,
+        /// Also discover files reached by literal include! items.
+        #[arg(long)]
+        follow_includes: bool,
+        /// Limit discovery to contract entrypoints.
+        #[arg(long)]
+        entrypoints_only: bool,
+        /// Select project-relative source paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
+        /// Select a reproducible sample before sharding.
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Seed used for reproducible sampling.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
+        /// Select shard INDEX/TOTAL (one-based), after discovery filters.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<Shard>,
+        /// Only consider mutants in source files ending with this path (repeatable: any of them).
+        #[arg(long, value_parser = parse_file_filter)]
+        file: Vec<String>,
+        /// Only consider mutants inside this function (repeatable: any of them).
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Vec<String>,
+        /// Restrict selection to these project-relative paths (repeatable).
+        #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
+        changed_file: Vec<PathBuf>,
+        /// Restrict selection to files changed against this Git revision.
+        #[arg(long, value_name = "REV", conflicts_with = "changed_file")]
+        diff_base: Option<String>,
+        /// With --diff-base, select only functions intersecting changed lines.
+        #[arg(long, requires = "diff_base")]
+        changed_functions: bool,
+        /// Write the diff to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Execute semantic mutants against a Cargo test suite.
     Test {
@@ -227,12 +289,12 @@ enum Commands {
         /// Unsigned integer seed that determines the --sample selection.
         #[arg(long, value_name = "SEED", requires = "sample")]
         sample_seed: Option<u64>,
-        /// Only execute mutants in source files ending with this path.
+        /// Only execute mutants in source files ending with this path (repeatable: any of them).
         #[arg(long, value_parser = parse_file_filter)]
-        file: Option<String>,
-        /// Only execute mutants inside this function.
+        file: Vec<String>,
+        /// Only execute mutants inside this function (repeatable: any of them).
         #[arg(long, value_parser = parse_function_filter)]
-        function: Option<String>,
+        function: Vec<String>,
         /// Restrict selection to these project-relative paths (repeatable).
         #[arg(long, value_name = "PATH", conflicts_with = "diff_base")]
         changed_file: Vec<PathBuf>,
@@ -634,7 +696,19 @@ impl ReportRecord for MutantResult {
     }
 }
 
-type ListReport<'a> = report::JsonListReport<'a, Mutant, SelectionMetadata, SuppressedMutant>;
+#[derive(Serialize)]
+struct ListReport<'a> {
+    schema_version: u32,
+    mutants: &'a [Mutant],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<SelectionMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppression: Option<SuppressionSummary<'a>>,
+    /// Present only with `--explain-skipped` (#371).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<SkippedReport<'a>>,
+}
+
 type TestReport<'a> = report::JsonTestReport<'a, MutantResult, RunMetadata, SuppressedMutant>;
 type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 
@@ -643,23 +717,42 @@ struct SelectionMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sampling: Option<SamplingMetadata>,
 }
 
+/// Single-selector reports keep their original shape: the `*_filters` arrays
+/// are only emitted when a selector was repeated.
+fn fewer_than_two(values: &[String]) -> bool {
+    values.len() < 2
+}
+
+/// The legacy single-valued `*_filter` field: the selector when exactly one
+/// was given, otherwise `null` (see the `*_filters` array for repeats).
+fn single_selector(values: &[String]) -> Option<String> {
+    match values {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
 impl SelectionMetadata {
     fn capture(
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
         sampling: Option<SamplingMetadata>,
     ) -> Option<Self> {
         if operator_filter.is_none()
-            && file_filter.is_none()
-            && function_filter.is_none()
+            && file_filters.is_empty()
+            && function_filters.is_empty()
             && shard.is_none()
             && sampling.is_none()
         {
@@ -667,8 +760,10 @@ impl SelectionMetadata {
         }
         Some(Self {
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
             sampling,
@@ -686,6 +781,10 @@ struct RunMetadata {
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    file_filters: Vec<String>,
+    #[serde(skip_serializing_if = "fewer_than_two")]
+    function_filters: Vec<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -701,8 +800,8 @@ impl RunMetadata {
         test_command: &str,
         timeouts: Timeouts,
         operator_filter: Option<&str>,
-        file_filter: Option<&str>,
-        function_filter: Option<&str>,
+        file_filters: &[String],
+        function_filters: &[String],
         shard: Option<Shard>,
     ) -> Self {
         Self {
@@ -712,8 +811,10 @@ impl RunMetadata {
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
-            file_filter: file_filter.map(str::to_owned),
-            function_filter: function_filter.map(str::to_owned),
+            file_filter: single_selector(file_filters),
+            function_filter: single_selector(function_filters),
+            file_filters: file_filters.to_vec(),
+            function_filters: function_filters.to_vec(),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
             sampling: None,
@@ -1067,6 +1168,7 @@ fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListR
         mutants,
         metadata,
         suppression: None,
+        skipped: None,
     }
 }
 
@@ -1191,6 +1293,31 @@ struct LexicalScope {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+}
+
+/// Splits an `if`/`while` condition into its top-level `&&` operands, left to
+/// right, when at least one operand is a `let` (a let chain). Returns `None`
+/// for a plain `if let`/`while let` and for conditions without `let`, which
+/// keep their existing handling.
+fn let_chain_operands(cond: &Expr) -> Option<Vec<&Expr>> {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                flatten(&binary.left, out);
+                flatten(&binary.right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+    if !matches!(cond, Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_))) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    flatten(cond, &mut operands);
+    operands
+        .iter()
+        .any(|operand| matches!(operand, Expr::Let(_)))
+        .then_some(operands)
 }
 
 fn pattern_names(pat: &Pat) -> Vec<String> {
@@ -1417,6 +1544,9 @@ struct SemanticVisitor<'a> {
     /// Client types generated by `#[contractclient]` traits in this file.
     generated_clients: std::collections::HashSet<String>,
     mutants: Vec<Mutant>,
+    /// Calls that look like a supported Soroban sink but produced no mutant
+    /// (#371). Always collected; only reported with `list --explain-skipped`.
+    skipped: Vec<SkippedCandidate>,
 }
 
 impl<'a> SemanticVisitor<'a> {
@@ -1449,7 +1579,47 @@ impl<'a> SemanticVisitor<'a> {
             impl_is_trait: false,
             generated_clients: std::collections::HashSet::new(),
             mutants: Vec::new(),
+            skipped: Vec::new(),
         }
+    }
+
+    /// #371: records why a call whose method name matches a supported
+    /// Soroban sink produced no mutant. Only the location, enclosing function
+    /// and method name are kept, never source text. A call is treated as
+    /// recognized when any mutant (including ones pushed earlier, such as
+    /// AUTH-005 or typed EVENT-002) lies inside its span.
+    fn record_skipped_candidate(&mut self, node: &ExprMethodCall, method: &str) {
+        let Some(expected_args) = supported_sink_arities(method) else {
+            return;
+        };
+        let Some((start, end, span)) = span_to_offsets(self.source, node.span()) else {
+            return;
+        };
+        if self
+            .mutants
+            .iter()
+            .any(|mutant| mutant.start_byte >= start && mutant.end_byte <= end)
+        {
+            return;
+        }
+        let reason = if !expected_args.contains(&node.args.len()) {
+            SkipReason::UnsupportedShape
+        } else if matches!(node.receiver.as_ref(), Expr::Struct(_)) {
+            // A struct literal `.publish(..)` without `#[contractevent]`.
+            SkipReason::MissingTypeEvidence
+        } else if receiver_ident(&node.receiver).is_some() {
+            SkipReason::MissingTypeEvidence
+        } else {
+            SkipReason::UnsupportedReceiver
+        };
+        self.skipped.push(SkippedCandidate {
+            file: self.file.clone(),
+            function: self.current_function.clone(),
+            line: span.line,
+            column: span.column,
+            method: method.to_owned(),
+            reason,
+        });
     }
 
     fn with_entrypoints_only(mut self, enabled: bool) -> Self {
@@ -1495,6 +1665,33 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
+    }
+
+    /// Visits the operands of a `let` chain left to right. A `let` operand's
+    /// scrutinee is visited before its pattern binds, so `let Some(x) = x`
+    /// still reads the outer `x`; its bindings then shadow earlier names and,
+    /// for a simple `Some(binding)` over an `Option<Address>` parameter,
+    /// become Address candidates for the remaining operands and the body.
+    /// Boolean operands (guards) are visited in the scope built so far.
+    fn visit_let_chain_operands(&mut self, operands: &[&Expr]) {
+        for operand in operands {
+            let Expr::Let(let_expr) = operand else {
+                visit::visit_expr(self, operand);
+                continue;
+            };
+            visit::visit_expr(self, &let_expr.expr);
+            let option_address = receiver_ident(&let_expr.expr)
+                .is_some_and(|name| contains_ident(&self.address_option_params, &name));
+            for name in pattern_names(&let_expr.pat) {
+                self.shadow_name(&name);
+            }
+            if option_address {
+                if let Some(binding) = option_address_binding(&let_expr.pat) {
+                    self.address_params.push(binding);
+                }
+            }
+            visit::visit_pat(self, &let_expr.pat);
+        }
     }
 
     fn normalized_type(&self, ty: &Type) -> Type {
@@ -2271,6 +2468,13 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.body);
+            self.restore_scope(previous);
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let yields_address = receiver_ident(&let_expr.expr)
@@ -2351,6 +2555,19 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let Some(operands) = let_chain_operands(&node.cond) {
+            // #360: each `&&` operand sees only the bindings introduced by the
+            // `let` operands before it. The then-branch sees all of them; the
+            // else-branch runs in the scope from before the `if`.
+            let previous = self.snapshot_scope();
+            self.visit_let_chain_operands(&operands);
+            visit::visit_block(self, &node.then_branch);
+            self.restore_scope(previous);
+            if let Some((_, else_expr)) = &node.else_branch {
+                visit::visit_expr(self, else_expr);
+            }
+            return;
+        }
         if let Expr::Let(let_expr) = node.cond.as_ref() {
             visit::visit_expr(self, &let_expr.expr);
             let option_address = receiver_ident(&let_expr.expr)
@@ -2690,6 +2907,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        self.record_skipped_candidate(node, &method_name);
         visit::visit_expr_method_call(self, node);
     }
 }
@@ -2782,8 +3000,8 @@ struct SelectionFilters<'a> {
     include_globs: Vec<String>,
     shard: Option<Shard>,
     sample: Option<SampleSpec>,
-    file: Option<&'a str>,
-    function: Option<&'a str>,
+    file: &'a [String],
+    function: &'a [String],
     changed_file: &'a [PathBuf],
     diff_base: Option<&'a str>,
     changed_functions: bool,
@@ -2796,12 +3014,12 @@ impl SelectionFilters<'_> {
         if let Some(operator) = self.operator {
             filters.push(format!("--operator {operator}"));
         }
-        if let Some(file) = self.file {
-            filters.push(format!("--file {file}"));
-        }
-        if let Some(function) = self.function {
-            filters.push(format!("--function {function}"));
-        }
+        filters.extend(self.file.iter().map(|file| format!("--file {file}")));
+        filters.extend(
+            self.function
+                .iter()
+                .map(|function| format!("--function {function}")),
+        );
         filters.extend(
             self.exclude_globs
                 .iter()
@@ -2930,9 +3148,12 @@ fn run() -> Result<()> {
             changed_functions,
             json,
             count_only,
+            explain_skipped,
             output,
             diagnostics: diagnostic_format,
         } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
             let sample = SampleSpec::from_options(sample, sample_seed);
             let json_diagnostics = diagnostic_format == DiagnosticsFormat::Json;
             let requested_path = path.clone();
@@ -2955,8 +3176,8 @@ fn run() -> Result<()> {
                         .collect(),
                     shard,
                     sample,
-                    file: file.as_deref(),
-                    function: function.as_deref(),
+                    file: &file,
+                    function: &function,
                     changed_file: &changed_file,
                     diff_base: diff_base.as_deref(),
                     changed_functions,
@@ -2964,20 +3185,27 @@ fn run() -> Result<()> {
                 let Discovery {
                     mutants,
                     suppressed,
-                    stats,
+                    mut stats,
                 } = discover_mutants_with_options(
                     &root,
                     package_dirs.as_deref(),
                     operator.as_deref(),
-                    file.as_deref(),
-                    function.as_deref(),
+                    &file,
+                    &function,
                     &exclusion_set(exclude_path)?,
                     DiscoveryOptions {
                         follow_includes,
                         entrypoints_only,
                     },
                 )?;
-                let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
+                let included = inclusion_set(&include_path)?;
+                if let Some(included) = &included {
+                    stats.skipped.retain(|candidate| {
+                        included.is_match(normalized_report_path(&candidate.file))
+                    });
+                }
+                let skipped = std::mem::take(&mut stats.skipped);
+                let mutants = retain_included(mutants, included.as_ref());
                 let after_discovery = mutants.len();
                 let mutants = filter_changed_mutants(
                     &root,
@@ -3011,12 +3239,13 @@ fn run() -> Result<()> {
                                 count: suppressed.len(),
                                 details: &suppressed,
                             }),
+                            skipped: explain_skipped.then(|| SkippedReport::new(&skipped)),
                             ..list_report(
                                 &mutants,
                                 SelectionMetadata::capture(
                                     operator.as_deref(),
-                                    file.as_deref(),
-                                    function.as_deref(),
+                                    &file,
+                                    &function,
                                     shard,
                                     sampling,
                                 ),
@@ -3029,6 +3258,9 @@ fn run() -> Result<()> {
                         writeln!(report, "Sample: {}", sampling.summary())?;
                     }
                     print_suppression_summary(&mut report, &suppressed)?;
+                    if explain_skipped {
+                        print_skipped(&mut report, &skipped)?;
+                    }
                 }
                 Ok(())
             })();
@@ -3083,8 +3315,8 @@ fn run() -> Result<()> {
                 &suppressed,
                 SelectionMetadata::capture(
                     operator.as_deref(),
-                    None,
-                    function.as_deref(),
+                    &[],
+                    &function.into_iter().collect::<Vec<_>>(),
                     None,
                     None,
                 ),
@@ -3133,6 +3365,8 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
             let sample = SampleSpec::from_options(sample, sample_seed);
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
@@ -3154,8 +3388,8 @@ fn run() -> Result<()> {
                 &test_command,
                 timeouts,
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 shard,
             );
             let root = path
@@ -3183,8 +3417,8 @@ fn run() -> Result<()> {
                     .collect(),
                 shard,
                 sample,
-                file: file.as_deref(),
-                function: function.as_deref(),
+                file: &file,
+                function: &function,
                 changed_file: &changed_file,
                 diff_base: diff_base.as_deref(),
                 changed_functions,
@@ -3197,8 +3431,8 @@ fn run() -> Result<()> {
                 &root,
                 package_dirs.as_deref(),
                 operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
+                &file,
+                &function,
                 &exclusion_set(exclude_path)?,
                 DiscoveryOptions {
                     follow_includes,
@@ -3700,6 +3934,66 @@ fn run() -> Result<()> {
                     "unsupported platform; run `check-platform --json` for per-check remediation"
                 );
             }
+        }
+        Commands::Diff {
+            path,
+            id,
+            package,
+            operator,
+            exclude_path,
+            follow_includes,
+            entrypoints_only,
+            include_path,
+            sample,
+            sample_seed,
+            shard,
+            file,
+            function,
+            changed_file,
+            diff_base,
+            changed_functions,
+            output,
+        } => {
+            let sample = SampleSpec::from_options(sample, sample_seed);
+            let file = normalize_selectors(file);
+            let function = normalize_selectors(function);
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+            let Discovery { mutants, .. } = discover_mutants_with_options(
+                &root,
+                package_dirs.as_deref(),
+                operator.as_deref(),
+                &file,
+                &function,
+                &exclusion_set(exclude_path)?,
+                DiscoveryOptions {
+                    follow_includes,
+                    entrypoints_only,
+                },
+            )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
+            let mutants = filter_changed_mutants(
+                &root,
+                mutants,
+                &changed_file,
+                diff_base.as_deref(),
+                changed_functions,
+            )?;
+            let (mutants, _) = select_sample(mutants, sample);
+            let mutants = select_shard(mutants, shard);
+            let Some(mutant) = mutants.iter().find(|mutant| mutant.id == id) else {
+                bail!(
+                    "mutant {id:?} is not in the current selection ({} mutant(s)); IDs depend on the selection flags, so pass the same flags that were given to `list`",
+                    mutants.len()
+                );
+            };
+            // Read-only: the diff is built in memory and the source is never written.
+            let source = read_rust_source(&root.join(&mutant.file))?;
+            let diff = mutant_unified_diff(&source, mutant)?;
+            let mut report = report_writer(output.as_deref())?;
+            report.write_all(diff.as_bytes())?;
         }
         Commands::Operators { json } => {
             if json {
@@ -4450,8 +4744,8 @@ fn run_benchmark_matrix(
             &root,
             None,
             target.operator.as_deref(),
-            target.file.as_deref(),
-            target.function.as_deref(),
+            target.file.as_slice(),
+            target.function.as_slice(),
             &exclusion_set(Vec::new())?,
         )?;
 
@@ -5139,13 +5433,13 @@ impl ProjectConfig {
 }
 
 /// Returns the argument list with project-config defaults spliced in right
-/// after the `list`/`test` subcommand, or `None` when no config applies.
+/// after the `list`/`test`/`diff` subcommand, or `None` when no config applies.
 ///
 /// `--no-config` skips the lookup entirely; `--config PATH` must exist; without
 /// either, `soro-mutants.json` in the project root is used when present.
 fn project_config_args(args: &[OsString], cli: &Cli) -> Result<Option<Vec<OsString>>> {
     let (path, is_test) = match &cli.command {
-        Commands::List { path, .. } => (path, false),
+        Commands::List { path, .. } | Commands::Diff { path, .. } => (path, false),
         Commands::Test { path, .. } => (path, true),
         _ => return Ok(None),
     };
@@ -5166,7 +5460,7 @@ fn project_config_args(args: &[OsString], cli: &Cli) -> Result<Option<Vec<OsStri
     let Some(subcommand) = args
         .iter()
         .skip(1)
-        .position(|arg| arg == "list" || arg == "test")
+        .position(|arg| arg == "list" || arg == "test" || arg == "diff")
         .map(|index| index + 1)
     else {
         return Ok(None);
@@ -5553,15 +5847,9 @@ fn discover_mutants(
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<Vec<Mutant>> {
-    Ok(discover_mutants_with_suppressions(
-        root,
-        None,
-        operator,
-        file_filter,
-        function_filter,
-        exclusions,
-    )?
-    .0)
+    let files: Vec<String> = file_filter.map(str::to_owned).into_iter().collect();
+    let functions: Vec<String> = function_filter.map(str::to_owned).into_iter().collect();
+    Ok(discover_mutants_with_suppressions(root, None, operator, &files, &functions, exclusions)?.0)
 }
 
 fn validate_source_nesting(source: &str, path: &Path) -> Result<()> {
@@ -5809,6 +6097,7 @@ fn follow_includes(
             SemanticVisitor::new(&source, relative).with_entrypoints_only(ctx.entrypoints_only);
         visitor.visit_file(&syntax);
         mutants.extend(visitor.mutants);
+        stats.skipped.extend(visitor.skipped);
 
         stack.push(target.clone());
         follow_includes(&target, nested, ctx, stack, mutants, stats)?;
@@ -5821,8 +6110,8 @@ fn discover_mutants_with_suppressions(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<(Vec<Mutant>, Vec<SuppressedMutant>)> {
     let discovery = discover_mutants_detailed(
@@ -5851,14 +6140,134 @@ struct DiscoveryStats {
     unparsable_files: Vec<PathBuf>,
     /// Mutants found before operator/file/function filters and suppression.
     candidates: usize,
+    /// Sink-like calls that produced no mutant, after `--file`/`--function`
+    /// selection, in deterministic order (#371).
+    skipped: Vec<SkippedCandidate>,
+}
+
+/// Why a call that looks like a supported Soroban sink produced no mutant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkipReason {
+    /// The receiver is not a simple binding or a recognized `env`/client
+    /// chain, e.g. `self.admin.require_auth()` or `get_admin(&e).require_auth()`.
+    UnsupportedReceiver,
+    /// The receiver is a simple binding, but nothing in the function proves
+    /// its Soroban type (an untyped or lookalike `Address`, token client,
+    /// `Env`, or event struct).
+    MissingTypeEvidence,
+    /// The method name matches, but the argument count is not a supported
+    /// shape for it (e.g. `transfer` with two arguments).
+    UnsupportedShape,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnsupportedReceiver => "unsupported receiver",
+            Self::MissingTypeEvidence => "missing type evidence",
+            Self::UnsupportedShape => "unsupported shape",
+        }
+    }
+}
+
+/// One skipped sink-like call. Carries no source text by design.
+#[derive(Clone, Debug, Serialize)]
+struct SkippedCandidate {
+    #[serde(serialize_with = "serialize_portable_path")]
+    file: PathBuf,
+    function: Option<String>,
+    line: usize,
+    column: usize,
+    method: String,
+    reason: SkipReason,
+}
+
+/// Method names that some operator recognizes, with the argument counts it
+/// supports. Calls with any other name are never reported as skipped.
+fn supported_sink_arities(method: &str) -> Option<&'static [usize]> {
+    match method {
+        "require_auth" => Some(&[0]),
+        "require_auth_for_args" => Some(&[1]),
+        "transfer" | "invoke_contract" => Some(&[3]),
+        "approve" | "transfer_from" => Some(&[4]),
+        "allowance" => Some(&[2]),
+        "burn_from" => Some(&[3]),
+        // Typed events take `&env`; `env.events().publish(topics, data)` two.
+        "publish" => Some(&[1, 2]),
+        // Instance storage takes two arguments, keyed storage three.
+        "extend_ttl" => Some(&[2, 3]),
+        _ => None,
+    }
+}
+
+/// `SkipReason` counts in a fixed order, every reason always present.
+#[derive(Serialize)]
+struct SkippedCounts {
+    unsupported_receiver: usize,
+    missing_type_evidence: usize,
+    unsupported_shape: usize,
+}
+
+impl SkippedCounts {
+    fn of(skipped: &[SkippedCandidate]) -> Self {
+        let count = |reason| skipped.iter().filter(|c| c.reason == reason).count();
+        Self {
+            unsupported_receiver: count(SkipReason::UnsupportedReceiver),
+            missing_type_evidence: count(SkipReason::MissingTypeEvidence),
+            unsupported_shape: count(SkipReason::UnsupportedShape),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkippedReport<'a> {
+    total: usize,
+    counts: SkippedCounts,
+    candidates: &'a [SkippedCandidate],
+}
+
+impl<'a> SkippedReport<'a> {
+    fn new(skipped: &'a [SkippedCandidate]) -> Self {
+        Self {
+            total: skipped.len(),
+            counts: SkippedCounts::of(skipped),
+            candidates: skipped,
+        }
+    }
+}
+
+fn print_skipped(report: &mut dyn Write, skipped: &[SkippedCandidate]) -> Result<()> {
+    let counts = SkippedCounts::of(skipped);
+    writeln!(
+        report,
+        "Skipped candidates: {} (unsupported receiver: {}, missing type evidence: {}, unsupported shape: {})",
+        skipped.len(),
+        counts.unsupported_receiver,
+        counts.missing_type_evidence,
+        counts.unsupported_shape
+    )?;
+    for candidate in skipped {
+        writeln!(
+            report,
+            "  {}:{}:{} {} in {}: {}",
+            normalized_report_path(&candidate.file),
+            candidate.line,
+            candidate.column,
+            candidate.method,
+            candidate.function.as_deref().unwrap_or("<no function>"),
+            candidate.reason.label()
+        )?;
+    }
+    Ok(())
 }
 
 fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
 ) -> Result<Discovery> {
     discover_mutants_with_options(
@@ -5876,8 +6285,8 @@ fn discover_mutants_with_options(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
     exclusions: &GlobSet,
     options: DiscoveryOptions,
 ) -> Result<Discovery> {
@@ -5943,6 +6352,7 @@ fn discover_mutants_with_options(
             SemanticVisitor::new(&source, relative).with_entrypoints_only(options.entrypoints_only);
         visitor.visit_file(&syntax);
         mutants.extend(visitor.mutants);
+        stats.skipped.extend(visitor.skipped);
         if options.follow_includes {
             if let Ok(canonical) = entry.path().canonicalize() {
                 visited_files.insert(canonical.clone());
@@ -5999,29 +6409,56 @@ fn finish_discovery(
     mut mutants: Vec<Mutant>,
     mut stats: DiscoveryStats,
     operator: Option<&str>,
-    file_filter: Option<&str>,
-    function_filter: Option<&str>,
+    file_filter: &[String],
+    function_filter: &[String],
 ) -> Discovery {
     stats.candidates = mutants.len();
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
     }
-    if let Some(file_filter) = file_filter {
-        let normalized = file_filter.replace('\\', "/");
+    // #369: repeated selectors are a union within their group (`--file a
+    // --file b` keeps mutants in either file) and groups intersect (a mutant
+    // must also match one `--function`). A mutant matching several selectors
+    // is kept once, so overlapping or duplicate selectors never duplicate it.
+    if !file_filter.is_empty() {
+        let normalized: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
         mutants.retain(|m| {
-            m.file
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with(&normalized)
+            let file = m.file.to_string_lossy().replace('\\', "/");
+            normalized
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str()))
         });
     }
-    if let Some(function_filter) = function_filter {
+    if !function_filter.is_empty() {
         mutants.retain(|m| {
-            m.function
-                .as_deref()
-                .is_some_and(|name| function_name_matches(name, function_filter))
+            m.function.as_deref().is_some_and(|name| {
+                function_filter
+                    .iter()
+                    .any(|filter| function_name_matches(name, filter))
+            })
         });
     }
+
+    // Skipped candidates honor the same file and function selectors as
+    // mutants; they have no operator, so `--operator` does not apply.
+    let normalized_files: Vec<String> = file_filter.iter().map(|f| f.replace('\\', "/")).collect();
+    stats.skipped.retain(|candidate| {
+        let file = candidate.file.to_string_lossy().replace('\\', "/");
+        (normalized_files.is_empty()
+            || normalized_files
+                .iter()
+                .any(|filter| file.ends_with(filter.as_str())))
+            && (function_filter.is_empty()
+                || candidate.function.as_deref().is_some_and(|name| {
+                    function_filter
+                        .iter()
+                        .any(|filter| function_name_matches(name, filter))
+                }))
+    });
+    stats.skipped.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.method, a.reason)
+            .cmp(&(&b.file, b.line, b.column, &b.method, b.reason))
+    });
 
     let (mut mutants, suppressed) = suppress_equivalent_mutants(mutants);
 
@@ -6069,8 +6506,11 @@ fn discover_stdin_source(
         mutants,
         stats,
         operator,
-        None,
-        function_filter,
+        &[],
+        &function_filter
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
     ))
 }
 
@@ -7336,6 +7776,64 @@ fn apply_mutant(root: &Path, mutant: &Mutant) -> Result<()> {
     .with_context(|| format!("cannot apply {} at {}", mutant.id, mutant.file.display()))?;
     fs::write(path, mutated)?;
     Ok(())
+}
+
+/// Renders `mutant` as a unified diff against `source` (#372).
+///
+/// The diff names the project-relative path (forward slashes) on both sides
+/// and holds a single hunk with only the lines the edit touches: no context
+/// lines, so it shows the edit and nothing else. Every line keeps its exact
+/// bytes, including `\r\n` endings and non-ASCII text, and a final line
+/// without a newline is marked `\ No newline at end of file`. The edit is
+/// applied with the same checked replacement as a real run, so a stale or
+/// non-UTF-8-boundary span is an error rather than a wrong diff.
+fn mutant_unified_diff(source: &str, mutant: &Mutant) -> Result<String> {
+    let mutated = replace_source_range(
+        source,
+        mutant.start_byte,
+        mutant.end_byte,
+        &mutant.original,
+        &mutant.replacement,
+    )
+    .with_context(|| format!("cannot render {} at {}", mutant.id, mutant.file.display()))?;
+
+    let block_start = source[..mutant.start_byte]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let block_end = source[mutant.end_byte..]
+        .find('\n')
+        .map_or(source.len(), |index| mutant.end_byte + index + 1);
+    let old_block = &source[block_start..block_end];
+    let new_end = block_end + mutated.len() - source.len();
+    let new_block = &mutated[block_start..new_end];
+
+    let old_lines: Vec<&str> = old_block.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_block.split_inclusive('\n').collect();
+    let first_line = source[..block_start].matches('\n').count() + 1;
+    let range = |count: usize| {
+        if count == 0 {
+            format!("{},0", first_line - 1)
+        } else {
+            format!("{first_line},{count}")
+        }
+    };
+
+    let path = normalized_report_path(&mutant.file);
+    let mut diff = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{} +{} @@\n",
+        range(old_lines.len()),
+        range(new_lines.len())
+    );
+    for (prefix, lines) in [('-', &old_lines), ('+', &new_lines)] {
+        for line in lines.iter() {
+            diff.push(prefix);
+            diff.push_str(line);
+            if !line.ends_with('\n') {
+                diff.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(diff)
 }
 
 const PROCESS_EXCERPT_LIMIT: usize = 8 * 1024;

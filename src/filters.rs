@@ -305,6 +305,17 @@ pub fn parse_function_filter(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// Normalize repeatable `--file` / `--function` selectors (#369).
+///
+/// Repeats are a union, so their order and duplicates carry no meaning:
+/// sort and deduplicate them so reports, cache identities and diagnostics
+/// are identical however the flags were ordered on the command line.
+pub fn normalize_selectors(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values.dedup();
+    values
+}
+
 /// Fuzz entry point: executes all filter parsers against arbitrary input.
 /// Never panics, regardless of the input.
 #[allow(dead_code)]

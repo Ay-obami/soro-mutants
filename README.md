@@ -144,6 +144,42 @@ cargo soro-mutants list /path/to/project \
   --function propose_admin
 ```
 
+`--file` and `--function` are repeatable. Repeats of the same flag are a
+union (a mutant in any of the listed files, or in any of the listed functions);
+the two groups intersect, so a mutant must match one `--file` **and** one
+`--function` when both are given. Duplicate or overlapping selectors select
+each mutant once, and their order on the command line does not change IDs,
+ordering, or reports:
+
+```bash
+cargo soro-mutants list /path/to/project \
+  --file contracts/pool/src/contract.rs --file contracts/pool/src/admin.rs \
+  --function propose_admin --function accept_admin
+```
+
+To see why a call that looks like a Soroban sink was not mutated, add
+`--explain-skipped` to `list`. It counts skipped calls by reason (unsupported
+receiver, missing type evidence, unsupported shape) and lists their locations
+without any source text. See
+[troubleshooting](docs/troubleshooting.md#why-was-this-call-not-mutated).
+
+Preview one mutant as a unified diff, without building or running anything:
+
+```bash
+cargo soro-mutants diff /path/to/project --id M0003
+```
+
+IDs come from `list` and depend on its selection flags, so pass the same
+`--package`, `--operator`, `--file`, `--function`, `--exclude-path`,
+changed-selection, and `--shard` flags to `diff` as to `list`. An ID that is not
+in that selection fails with exit 1 and prints nothing on stdout. The output
+names the project-relative path on both sides (`--- a/src/lib.rs`,
+`+++ b/src/lib.rs`) and holds one hunk with only the lines the edit touches, no
+context lines. Lines keep their exact bytes, including UTF-8 text and CRLF
+endings, and a missing final newline is marked the standard way. It can be
+applied with `git apply --unidiff-zero` (or `patch`). The source is only read,
+never written. Use `--output FILE` to write the diff to a file.
+
 Execute matching mutants:
 
 ```bash
