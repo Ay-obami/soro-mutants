@@ -613,6 +613,10 @@ struct MutantResult {
     mutant: Mutant,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     timing: Option<MutantTiming>,
 }
 
@@ -678,6 +682,9 @@ impl SelectionMetadata {
 
 #[derive(Debug, Serialize)]
 struct RunMetadata {
+    source_counts: std::collections::BTreeMap<String, usize>,
+    by_package: std::collections::BTreeMap<String, OutcomeCounts>,
+    package_scores: std::collections::BTreeMap<String, report::ScoreSummary>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
@@ -706,6 +713,9 @@ impl RunMetadata {
         shard: Option<Shard>,
     ) -> Self {
         Self {
+            source_counts: std::collections::BTreeMap::new(),
+            by_package: std::collections::BTreeMap::new(),
+            package_scores: std::collections::BTreeMap::new(),
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
@@ -1074,6 +1084,8 @@ fn test_report(results: &[MutantResult]) -> TestReport<'_> {
     TestReport {
         schema_version: REPORT_SCHEMA_VERSION,
         results,
+        score_summary: OutcomeCounts::tally(results).into(),
+        operator_scores: report::operator_scores(results),
         metadata: None,
         suppression: None,
         by_operator: Some(summary_by_operator(results)),
@@ -3445,6 +3457,7 @@ fn run() -> Result<()> {
             let mutant_phase_started = Instant::now();
             let mut outcome_slots: Vec<Option<Outcome>> = vec![None; mutants.len()];
             let mut timing_slots: Vec<Option<MutantTiming>> = vec![None; mutants.len()];
+            let mut source_slots = vec!["executed"; mutants.len()];
             let mut pending_mutants = Vec::new();
             let mut pending_indices = Vec::new();
 
@@ -3462,6 +3475,7 @@ fn run() -> Result<()> {
                         )?;
                     }
                     outcome_slots[index] = Some(completed.outcome);
+                    source_slots[index] = "resume";
                 } else if let Some(result_cache) = &result_cache {
                     if let Some(completed) = result_cache.find(mutant) {
                         cache_hits += 1;
@@ -3477,6 +3491,7 @@ fn run() -> Result<()> {
                             )?;
                         }
                         outcome_slots[index] = Some(completed.outcome);
+                        source_slots[index] = "cache";
                     } else {
                         cache_misses += 1;
                         if text_progress {
@@ -3540,18 +3555,38 @@ fn run() -> Result<()> {
                 timing_slots[index] = execution.timing;
             }
 
+            let packages = cargo_soro_mutants::workspace::discover_packages(&root);
             let results = mutants
                 .into_iter()
                 .zip(outcome_slots)
                 .zip(timing_slots)
-                .map(|((mutant, outcome), mutant_timing)| {
+                .zip(source_slots)
+                .map(|(((mutant, outcome), mutant_timing), source)| {
+                    let file = root.join(&mutant.file);
+                    let package = packages.iter()
+                        .filter(|package| file.starts_with(&package.package_dir))
+                        .max_by_key(|package| package.package_dir.components().count())
+                        .map(|package| package.name.clone());
                     Ok(MutantResult {
                         mutant,
                         outcome: outcome.context("mutation execution ended without an outcome")?,
+                        source: Some(source),
+                        package,
                         timing: mutant_timing,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            for result in &results {
+                if let Some(source) = result.source {
+                    *metadata.source_counts.entry(source.to_owned()).or_default() += 1;
+                }
+                if let Some(package) = &result.package {
+                    metadata.by_package.entry(package.clone()).or_default().record(result.outcome);
+                }
+            }
+            metadata.package_scores = metadata.by_package.iter()
+                .map(|(package, counts)| (package.clone(), (*counts).into()))
+                .collect();
             let mutant_wall_ms = duration_ms(mutant_phase_started.elapsed());
 
             if timing {
@@ -8274,11 +8309,15 @@ mod tests {
         let survived = MutantResult {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
+            source: None,
+            package: None,
             timing: None,
         };
         let killed = MutantResult {
             mutant,
             outcome: Outcome::Killed,
+            source: None,
+            package: None,
             timing: None,
         };
         let mut output = Vec::new();
@@ -8497,6 +8536,8 @@ mod tests {
         let results = [MutantResult {
             mutant,
             outcome: Outcome::Survived,
+            source: None,
+            package: None,
             timing: None,
         }];
         let mut output = Vec::new();
@@ -8545,6 +8586,8 @@ mod tests {
         .map(|outcome| MutantResult {
             mutant: report_mutant(),
             outcome,
+            source: None,
+            package: None,
             timing: None,
         })
         .collect::<Vec<_>>();
@@ -8565,6 +8608,8 @@ mod tests {
             let results = [MutantResult {
                 mutant: report_mutant(),
                 outcome,
+                source: None,
+                package: None,
                 timing: None,
             }];
             let report = serde_json::to_value(test_report(&results)).unwrap();
@@ -10541,6 +10586,8 @@ mod tests {
         let without = serde_json::to_value(MutantResult {
             mutant: mutant.clone(),
             outcome: Outcome::Survived,
+            source: None,
+            package: None,
             timing: None,
         })
         .unwrap();
@@ -10549,6 +10596,8 @@ mod tests {
         let with = serde_json::to_value(MutantResult {
             mutant,
             outcome: Outcome::Killed,
+            source: None,
+            package: None,
             timing: Some(MutantTiming {
                 total_ms: 9,
                 compile_ms: Some(4),
