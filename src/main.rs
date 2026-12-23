@@ -3156,8 +3156,10 @@ fn run() -> Result<()> {
             } = discover_mutants_detailed(
                 &root,
                 package_dirs.as_deref(),
-                &operator,
-                &exclude_operator,
+                OperatorSelection {
+                    included: &operator,
+                    excluded: &exclude_operator,
+                },
                 production_only,
                 file.as_deref(),
                 function.as_deref(),
@@ -3308,8 +3310,10 @@ fn run() -> Result<()> {
             } = discover_mutants_detailed(
                 &root,
                 package_dirs.as_deref(),
-                &operator,
-                &exclude_operator,
+                OperatorSelection {
+                    included: &operator,
+                    excluded: &exclude_operator,
+                },
                 production_only,
                 file.as_deref(),
                 function.as_deref(),
@@ -5824,8 +5828,10 @@ fn discover_mutants_with_suppressions(
     let discovery = discover_mutants_detailed(
         root,
         package_dirs,
-        &operators,
-        &[],
+        OperatorSelection {
+            included: &operators,
+            excluded: &[],
+        },
         false,
         file_filter,
         function_filter,
@@ -5851,16 +5857,24 @@ struct DiscoveryStats {
     candidates: usize,
 }
 
+struct OperatorSelection<'a> {
+    included: &'a [String],
+    excluded: &'a [String],
+}
+
 fn discover_mutants_detailed(
     root: &Path,
     package_dirs: Option<&[PathBuf]>,
-    operators: &[String],
-    excluded_operators: &[String],
+    operator_selection: OperatorSelection<'_>,
     production_only: bool,
     file_filter: Option<&str>,
     function_filter: Option<&str>,
     exclusions: &GlobSet,
 ) -> Result<Discovery> {
+    let OperatorSelection {
+        included: operators,
+        excluded: excluded_operators,
+    } = operator_selection;
     let mut stats = DiscoveryStats::default();
     let root = root
         .canonicalize()
