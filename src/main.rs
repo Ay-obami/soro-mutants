@@ -9304,20 +9304,41 @@ fn ensure_nextest_available() -> Result<()> {
     Ok(())
 }
 
+/// Derive the compile-viability command for a configured test command.
+///
+/// #321: Cargo feature selections (`--features`/`-F`, `--no-default-features`,
+/// and `--all-features`) must reach the compile gate exactly as configured,
+/// otherwise a mutant that only fails to compile under the selected features
+/// is misclassified as KILLED by the test phase instead of UNVIABLE. The
+/// derivation therefore only inserts `--no-run` immediately after the `test`
+/// subcommand and leaves every following argument, including the feature
+/// selection and any test-harness arguments after `--`, untouched. Commands
+/// without a recognizable `cargo test` invocation decline inference (`None`) unless the legacy `--no-run` marker is present
+/// and run entirely in the test phase, as before.
 fn compile_command_for(test_command: &str) -> Option<String> {
     if let Some(stripped) = test_command.strip_prefix("cargo nextest run") {
+        // Require a word boundary so `cargo nextest runfoo` declines instead
+        // of being rewritten into a different command.
+        if !stripped.is_empty() && !stripped.starts_with(char::is_whitespace) {
+            return None;
+        }
         let tail = stripped.trim();
         if tail.is_empty() {
             return Some("cargo test --no-run".to_string());
         } else {
+            // The tail carries the feature selection verbatim, e.g.
+            // `cargo nextest run --features extra` compiles with the same
+            // features via `cargo test --no-run --features extra`.
             return Some(format!("cargo test --no-run {}", tail));
         }
     }
-    if test_command.contains("--no-run") {
-        return Some(test_command.to_string());
-    }
 
-    let cargo_index = test_command.find("cargo ")?;
+    let Some(cargo_index) = test_command.find("cargo ") else {
+        // Preserve existing custom compile-command markers used by wrappers.
+        return test_command
+            .contains("--no-run")
+            .then(|| test_command.to_owned());
+    };
     let after_cargo = cargo_index + "cargo ".len();
     let tail = &test_command[after_cargo..];
 
@@ -9338,10 +9359,32 @@ fn compile_command_for(test_command: &str) -> Option<String> {
     let test_start = after_cargo + test_offset;
     let test_end = test_start + "test".len();
 
+    // Require a word boundary so `cargo testfoo --features extra` declines
+    // inference instead of becoming `cargo test --no-runfoo ...`.
+    let after_test = &test_command[test_end..];
+    if !after_test.is_empty() && !after_test.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    // An existing Cargo `--no-run` already is a compile-only command, but
+    // only when it appears as a Cargo argument. A `--no-run` after the `--`
+    // separator belongs to the test harness, and one in an earlier shell
+    // segment (for example `echo --no-run && cargo test ...`) says nothing
+    // about this invocation, so neither may suppress the compile gate.
+    let segments = package_scope_commands(after_test);
+    let already_compile_only = segments.first().is_some_and(|args| {
+        args.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--no-run")
+    });
+    if already_compile_only {
+        return Some(test_command.to_string());
+    }
+
     Some(format!(
         "{}test --no-run{}",
         &test_command[..test_start],
-        &test_command[test_end..]
+        after_test
     ))
 }
 
@@ -13705,6 +13748,108 @@ mod tests {
             compile_command_for("cargo nextest run").as_deref(),
             Some("cargo test --no-run")
         );
+    }
+
+    #[test]
+    fn compile_gate_preserves_cargo_feature_selections() {
+        // #321: every feature-selection form must reach the compile gate
+        // unchanged, in its original position relative to other arguments.
+        for (test_command, expected) in [
+            (
+                "cargo test -q --features extra",
+                "cargo test --no-run -q --features extra",
+            ),
+            (
+                "cargo test --features=extra,other -q",
+                "cargo test --no-run --features=extra,other -q",
+            ),
+            (
+                "cargo test --features 'extra other'",
+                "cargo test --no-run --features 'extra other'",
+            ),
+            ("cargo test -F extra", "cargo test --no-run -F extra"),
+            (
+                "cargo test -q --no-default-features",
+                "cargo test --no-run -q --no-default-features",
+            ),
+            (
+                "cargo test --no-default-features --features extra",
+                "cargo test --no-run --no-default-features --features extra",
+            ),
+            (
+                "cargo test -q --all-features",
+                "cargo test --no-run -q --all-features",
+            ),
+            (
+                "RUSTFLAGS='-Dwarnings' cargo +stable test -p pool --all-features auth",
+                "RUSTFLAGS='-Dwarnings' cargo +stable test --no-run -p pool --all-features auth",
+            ),
+            (
+                "cd contracts && cargo test --no-default-features --features extra",
+                "cd contracts && cargo test --no-run --no-default-features --features extra",
+            ),
+            // An existing compile-only command keeps its feature selection
+            // and is not rewritten.
+            (
+                "cargo test --no-run --features extra",
+                "cargo test --no-run --features extra",
+            ),
+            (
+                "cargo test --all-features --no-run -q",
+                "cargo test --all-features --no-run -q",
+            ),
+            // Test-harness arguments after `--` stay after the separator.
+            (
+                "cargo test --features extra -- auth --exact",
+                "cargo test --no-run --features extra -- auth --exact",
+            ),
+            // A harness `--no-run` after `--` is not a Cargo argument, so
+            // the compile gate must still be derived.
+            (
+                "cargo test --features extra -- --no-run",
+                "cargo test --no-run --features extra -- --no-run",
+            ),
+            // A `--no-run` in an earlier shell segment must not suppress
+            // the compile gate for the Cargo invocation.
+            (
+                "echo --no-run && cargo test --all-features",
+                "echo --no-run && cargo test --no-run --all-features",
+            ),
+            // Nextest selections compile through the equivalent Cargo gate.
+            (
+                "cargo nextest run --features extra",
+                "cargo test --no-run --features extra",
+            ),
+            (
+                "cargo nextest run --no-default-features",
+                "cargo test --no-run --no-default-features",
+            ),
+            (
+                "cargo nextest run --all-features",
+                "cargo test --no-run --all-features",
+            ),
+        ] {
+            assert_eq!(
+                compile_command_for(test_command).as_deref(),
+                Some(expected),
+                "{test_command}"
+            );
+        }
+
+        // Unrecognized subcommands decline inference instead of being
+        // rewritten into a different command.
+        assert_eq!(
+            compile_command_for("cargo test --features extra && echo --no-run").as_deref(),
+            Some("cargo test --no-run --features extra && echo --no-run")
+        );
+        assert_eq!(
+            compile_command_for("cargo test --features extra; echo --no-run").as_deref(),
+            Some("cargo test --no-run --features extra; echo --no-run")
+        );
+        assert_eq!(compile_command_for("cargo testfoo --features extra"), None);
+        assert_eq!(compile_command_for("cargo +stable testfoo"), None);
+        assert_eq!(compile_command_for("cargo nextest runfoo"), None);
+        assert_eq!(compile_command_for("cargo check --all-features"), None);
     }
 }
 
