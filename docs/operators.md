@@ -276,6 +276,12 @@ For a direct accessor rooted at an explicit `Env` parameter, `env.storage().pers
 
 The guard intentionally excludes locals, aliases, helper-returned storage handles, and unrelated methods with the same names. Some substitutions are not type-compatible with the downstream operation; those mutants are intentionally generated and the normal compile-viability phase classifies them as `UNVIABLE` rather than treating them as test failures.
 
+## STORAGE-002 — substitute a compatible enum-variant storage key
+
+For a direct `env.storage().<class>().get/set/has/remove(&Enum::Variant)` (or `&Enum::Variant(payload)`) where `Enum` is declared `#[contracttype]` in the same file, the variant is replaced with each other variant of identical payload shape (unit with unit, tuple payloads with exactly matching payload types), in declaration order. This tests whether tests distinguish state slots: a survivor means reading/writing the wrong slot went unnoticed, not proof of a vulnerability.
+
+No name guessing: enums without `#[contracttype]`, variants with named fields, payload-shape mismatches, keys held in locals, and non-`Env` storage chains are ignored. Only the variant identifier changes, preserving original source bytes elsewhere.
+
 ## TTL-001 — remove TTL extension
 
 Recognizes `extend_ttl(...)` only when it is called on a Soroban `instance`, `persistent`, or `temporary` storage accessor, including simple locals and explicitly typed locals initialized directly from those accessors, and replaces the call expression with `()`.
