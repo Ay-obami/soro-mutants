@@ -3265,21 +3265,32 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
         }
 
         if let Expr::Binary(binary) = node.cond.as_ref() {
-            if matches!(binary.op, syn::BinOp::Ne(_))
-                && (is_generated_contract_client_method_call(
-                    &binary.left,
-                    &self.contract_client_vars,
-                ) || is_generated_contract_client_method_call(
-                    &binary.right,
-                    &self.contract_client_vars,
-                ))
-            {
+            let client_return =
+                is_generated_contract_client_method_call(&binary.left, &self.contract_client_vars)
+                    || is_generated_contract_client_method_call(
+                        &binary.right,
+                        &self.contract_client_vars,
+                    );
+            if client_return && matches!(binary.op, syn::BinOp::Ne(_)) {
                 self.push_mutant(
                     "CALL-003",
                     binary.span(),
                     "false".to_owned(),
                     "bypass generated contract-client return mismatch check".to_owned(),
                 );
+            }
+            // CALL-004 is distinct from CALL-003: it inverts only the
+            // equality operator, so the generated-client call (and any side
+            // effects) and both operands are preserved byte-for-byte.
+            if client_return {
+                if let syn::BinOp::Eq(eq) = binary.op {
+                    self.push_mutant(
+                        "CALL-004",
+                        eq.span(),
+                        "!=".to_owned(),
+                        "invert generated contract-client return equality check".to_owned(),
+                    );
+                }
             }
         }
         visit::visit_expr_if(self, node);
@@ -12709,6 +12720,46 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].original.contains("client.value() != expected"));
         assert_eq!(calls[0].replacement, "false");
+    }
+
+    #[test]
+    fn generated_client_return_equality_polarity_can_be_inverted() {
+        for condition in ["client.ready() == expected", "expected == client.ready()"] {
+            let source = format!(
+                r#"
+            fn verify(env: Env, dep: Address, expected: bool) -> bool {{
+                let client = OracleClient::new(&env, &dep);
+                if {condition} {{ return true; }}
+                false
+            }}
+            "#
+            );
+            let mutants = mutations_for(&source);
+            let calls: Vec<_> = mutants
+                .iter()
+                .filter(|m| m.operator == "CALL-004")
+                .collect();
+            assert_eq!(calls.len(), 1, "{condition}");
+            assert_eq!(calls[0].original, "==");
+            assert_eq!(calls[0].replacement, "!=");
+            assert!(!mutants.iter().any(|m| m.operator == "CALL-003"));
+        }
+    }
+
+    #[test]
+    fn call_return_polarity_ignores_unrelated_equality_comparisons() {
+        let mutants = mutations_for(
+            r#"
+            fn verify(env: Env, dep: Address, expected: bool) -> bool {
+                let client = OracleClient::new(&env, &dep);
+                let _ = client.ready();
+                if local_ready() == expected { return true; }
+                if expected == true { return true; }
+                false
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "CALL-004"));
     }
 
     #[test]

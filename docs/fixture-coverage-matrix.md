@@ -1,6 +1,6 @@
 # Fixture Coverage Matrix
 
-This document tracks fixture test coverage for all 23 built-in semantic mutation operators in Soro Mutants.
+This document tracks fixture test coverage for all 24 built-in semantic mutation operators in Soro Mutants.
 
 ## Matrix Overview
 
@@ -26,6 +26,7 @@ Coverage dimensions tracked:
 | **CALL-001** | Replace `Env::invoke_contract` dependency address with another Address | `fixtures/weak-call-target` | Non-client target addresses | `fixtures/weak-call-target` | `fixtures/strong-call-target` | Viable | Yes |
 | **CALL-002** | Replace contract-client call argument with another typed parameter | `fixtures/weak-call-args` | Non-matching argument types | `fixtures/weak-call-args` | `fixtures/strong-call-args` | Viable | Yes |
 | **CALL-003** | Remove supported contract-client return mismatch check | `fixtures/weak-call-return` | Non-contract-client returns | `fixtures/weak-call-return` | `fixtures/strong-call-return` | Viable | Yes |
+| **CALL-004** | Invert generated contract-client return equality check | `fixtures/weak-call-return-polarity` | Unrelated/non-client equality comparisons | `fixtures/weak-call-return-polarity` | `fixtures/strong-call-return-polarity` | Viable | No |
 | **EVENT-001** | Remove direct `env.events().publish(...)` publication | `fixtures/weak-typed-events` | Non-Soroban publish methods | `fixtures/weak-typed-events` | `fixtures/strong-typed-events` | Viable | Yes |
 | **EVENT-002** | Remove standalone `#[contractevent]` typed event publication | `fixtures/weak-typed-events` | Non-contractevent attributes | `fixtures/weak-typed-events` | `fixtures/strong-typed-events` | Viable | Yes |
 | **EVENT-003** | Replace Address field in typed event with another Address | `fixtures/weak-event-actor` | Single-address event structs | `fixtures/weak-event-actor` | `fixtures/strong-event-actor` | Viable | Yes |
