@@ -276,6 +276,21 @@ For a direct accessor rooted at an explicit `Env` parameter, `env.storage().pers
 
 The guard intentionally excludes locals, aliases, helper-returned storage handles, and unrelated methods with the same names. Some substitutions are not type-compatible with the downstream operation; those mutants are intentionally generated and the normal compile-viability phase classifies them as `UNVIABLE` rather than treating them as test failures.
 
+## STORAGE-002 — replace a storage `has()` branch predicate
+
+When an `if` condition is exactly a recognized storage existence check —
+`env.storage().instance()|persistent()|temporary().has(&key)` rooted at an
+explicit `Env` parameter, or `has(&key)` on a parameter explicitly typed as a
+Soroban storage accessor (`soroban_sdk::storage::Instance`/`Persistent`/
+`Temporary`) — the whole predicate is replaced with `true` and, separately,
+with `false`. Both variants compile because the replacement keeps the `bool`
+branch shape; strong tests should cover both present and missing state so each
+polarity is killed.
+
+Custom `has` methods on unrelated receivers, bare `has()` expressions that do
+not control a branch, compound conditions, and helper-returned accessors are
+ignored. A survivor is a test gap, not proof of vulnerability.
+
 ## TTL-001 — remove TTL extension
 
 Recognizes `extend_ttl(...)` only when it is called on a Soroban `instance`, `persistent`, or `temporary` storage accessor, including simple locals and explicitly typed locals initialized directly from those accessors, and replaces the call expression with `()`.
