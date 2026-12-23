@@ -785,8 +785,38 @@ impl ReportRecord for MutantResult {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct DiscoveryCounts {
+    candidates: usize,
+    filtered_out: usize,
+    directive_suppressed: usize,
+    equivalent_suppressed: usize,
+    selected: usize,
+}
+
+fn discovery_counts(
+    candidates: usize,
+    suppressed: &[SuppressedMutant],
+    selected: usize,
+) -> DiscoveryCounts {
+    let directive_suppressed = suppressed
+        .iter()
+        .filter(|entry| entry.reason == SUPPRESSED_BY_DIRECTIVE)
+        .count();
+    let equivalent_suppressed = suppressed.len() - directive_suppressed;
+    DiscoveryCounts {
+        candidates,
+        filtered_out: candidates.saturating_sub(suppressed.len() + selected),
+        directive_suppressed,
+        equivalent_suppressed,
+        selected,
+    }
+}
+
 #[derive(Serialize)]
 struct ListReport<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_counts: Option<DiscoveryCounts>,
     schema_version: u32,
     mutants: &'a [Mutant],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -875,6 +905,8 @@ impl SelectionMetadata {
 
 #[derive(Debug, Serialize)]
 struct RunMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_counts: Option<DiscoveryCounts>,
     #[serde(skip_serializing_if = "fewer_than_two")]
     operator_filters: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -913,6 +945,7 @@ impl RunMetadata {
         shard: Option<Shard>,
     ) -> Self {
         Self {
+            discovery_counts: None,
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
@@ -1275,6 +1308,7 @@ fn validate_and_isolate_cache(
 
 fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListReport<'_> {
     ListReport {
+        discovery_counts: None,
         schema_version: REPORT_SCHEMA_VERSION,
         mutants,
         metadata,
@@ -3350,6 +3384,7 @@ fn run() -> Result<()> {
                 let (mutants, sampling) = select_sample(mutants, sample);
                 let after_changed = mutants.len();
                 let mutants = select_shard(mutants, shard);
+                let counts = discovery_counts(stats.candidates, &suppressed, mutants.len());
                 let selection =
                     selection_filters.empty_selection(&root, stats, after_discovery, after_changed);
                 if json_diagnostics {
@@ -3384,6 +3419,7 @@ fn run() -> Result<()> {
                         report,
                         "{}",
                         serde_json::to_string_pretty(&ListReport {
+                            discovery_counts: Some(counts),
                             suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
                                 count: suppressed.len(),
                                 details: &suppressed,
@@ -3618,6 +3654,11 @@ fn run() -> Result<()> {
             let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
             metadata.sampling = sampling;
+            metadata.discovery_counts = Some(discovery_counts(
+                stats.candidates,
+                &suppressed,
+                mutants.len(),
+            ));
             let discovery_ms = duration_ms(discovery_started.elapsed());
             if timing {
                 metadata.timing = Some(RunTiming {
@@ -9509,6 +9550,20 @@ fn print_github_annotations(
     Ok(())
 }
 
+fn sarif_path_uri(path: &Path) -> String {
+    let path = normalized_report_path(path);
+    let mut encoded = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    encoded
+}
+
 fn print_sarif_report(
     report: &mut dyn Write,
     results: &[MutantResult],
@@ -9541,7 +9596,7 @@ fn print_sarif_report(
         .iter()
         .map(|result| {
             let mutant = &result.mutant;
-            let path = mutant.file.to_string_lossy().replace('\\', "/");
+            let path = sarif_path_uri(&mutant.file);
             let mut region = serde_json::json!({
                 "startLine": mutant.span.line,
                 "startColumn": mutant.span.column
@@ -9552,6 +9607,7 @@ fn print_sarif_report(
             }
             serde_json::json!({
                 "ruleId": mutant.operator,
+                "partialFingerprints": { "soro-mutants/v1": mutant_fingerprint(mutant) },
                 "level": "warning",
                 "message": {
                     "text": format!(
@@ -9890,6 +9946,51 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("file=outside-pr-diff/src/lib.rs,line=11,col=9"));
         assert!(text.contains("AUTH-001"));
+    }
+
+    #[test]
+    fn sarif_fingerprints_remain_stable_when_ids_change() {
+        let original = report_mutant();
+        let mut renamed = original.clone();
+        renamed.id = "M0100".to_owned();
+        let render = |mutant| {
+            let mut output = Vec::new();
+            print_sarif_report(
+                &mut output,
+                &[MutantResult {
+                    mutant,
+                    outcome: Outcome::Survived,
+                    timing: None,
+                }],
+                None,
+            )
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            report["runs"][0]["results"][0]["partialFingerprints"]["soro-mutants/v1"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let before = render(original.clone());
+        assert_eq!(before, render(renamed.clone()));
+        let mut unrelated = original;
+        unrelated.operator = "TOKEN-001".to_owned();
+        unrelated.id = "M0001".to_owned();
+        let results = [unrelated, renamed]
+            .into_iter()
+            .map(|mutant| MutantResult {
+                mutant,
+                outcome: Outcome::Survived,
+                timing: None,
+            })
+            .collect::<Vec<_>>();
+        let mut output = Vec::new();
+        print_sarif_report(&mut output, &results, None).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            report["runs"][0]["results"][1]["partialFingerprints"]["soro-mutants/v1"],
+            before
+        );
     }
 
     #[test]
