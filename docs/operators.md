@@ -276,6 +276,12 @@ For a direct accessor rooted at an explicit `Env` parameter, `env.storage().pers
 
 The guard intentionally excludes locals, aliases, helper-returned storage handles, and unrelated methods with the same names. Some substitutions are not type-compatible with the downstream operation; those mutants are intentionally generated and the normal compile-viability phase classifies them as `UNVIABLE` rather than treating them as test failures.
 
+## STORAGE-002 — remove a standalone storage write
+
+Recognizes a two-argument `set(key, value)` only on a Soroban `instance`, `persistent`, or `temporary` storage accessor — direct (`env.storage().persistent().set(...)`), a simple local initialized directly from such an accessor, or an explicitly typed accessor parameter — and replaces the whole call with `()`, leaving adjacent statements untouched. A custom `set` on any other receiver (including `cache.storage().persistent().set(...)` not rooted at an explicit `Env` parameter) is ignored, as are `set` calls with other arities.
+
+Local recognition is deliberately one hop, matching TTL-001. The operator asks whether tests actually enforce that the write persisted: a weak test that only calls the write survives, a strong test that reads the value back kills it. A survivor is a test gap, not proof of vulnerability.
+
 ## TTL-001 — remove TTL extension
 
 Recognizes `extend_ttl(...)` only when it is called on a Soroban `instance`, `persistent`, or `temporary` storage accessor, including simple locals and explicitly typed locals initialized directly from those accessors, and replaces the call expression with `()`.

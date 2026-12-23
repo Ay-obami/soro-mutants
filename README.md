@@ -39,6 +39,7 @@ Soro Mutants targets those semantics.
 | `EVENT-004` | Replace a numeric field in a typed Soroban event with zero |
 | `EVENT-005` | Replace a typed Soroban event topic Address with another Address parameter |
 | `STORAGE-001` | Replace a direct Soroban storage class accessor with another storage class |
+| `STORAGE-002` | Remove a standalone Soroban storage set() write |
 | `TOKEN-001` | Swap the sender and recipient arguments of a token transfer |
 | `TOKEN-002` | Swap the owner and spender Address arguments of a token allowance call |
 | `TOKEN-003` | Replace a typed token transfer amount with zero or one |
