@@ -1,6 +1,6 @@
 # SARIF 2.1.0 reporting
 
-Use `cargo soro-mutants test PATH --sarif` to emit a SARIF 2.1.0 report. The `--sarif` reporter is mutually exclusive with `--json`, `--markdown`, and `--html`. Existing JSON output is unchanged.
+Use `cargo soro-mutants test PATH --sarif` to emit a SARIF 2.1.0 report. The `--sarif` reporter is mutually exclusive with `--json`, `--markdown`, `--html`, `--csv`, and `--junit`. Existing JSON output is unchanged.
 
 Only **SURVIVED** mutants appear as code-scanning findings. A surviving mutant means that the test command did not detect the semantic change. This is **a test-quality signal, not evidence of an exploitable vulnerability**. KILLED, UNVIABLE, and TIMEOUT outcomes are excluded from SARIF findings. Each finding includes the stable operator rule ID (for example `AUTH-001`), source file and line/column, function, operator, outcome, mutation description, and original/replacement source.
 
