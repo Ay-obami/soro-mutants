@@ -5659,19 +5659,16 @@ fn filter_changed_mutants(
         if base.starts_with('-') || base.is_empty() {
             bail!("invalid Git diff base revision");
         }
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let output = git_command(&root)
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .context("cannot locate Git repository")?;
         if !output.status.success() {
             bail!("cannot read Git repository metadata for --diff-base");
         }
-        let top = PathBuf::from(String::from_utf8(output.stdout)?.trim()).canonicalize()?;
-        let diff = Command::new("git")
-            .arg("-C")
-            .arg(&top)
+        let top = String::from_utf8(output.stdout)?;
+        let top = PathBuf::from(top.trim_end_matches(['\r', '\n'])).canonicalize()?;
+        let diff = git_command(&top)
             .args([
                 "diff",
                 "--no-ext-diff",
@@ -5821,20 +5818,57 @@ impl<'ast> Visit<'ast> for ChangedFunctionCollector {
     }
 }
 
+/// A read-only `git` invocation for the repository that contains `dir`.
+///
+/// Git hooks and some worktree tools export `GIT_DIR` and related variables,
+/// which override `-C` and would resolve another repository or a wrong top
+/// level. Index refreshes and the fsmonitor hook are turned off so that reading
+/// a diff never writes to repository metadata.
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "diff.autoRefreshIndex=false"])
+        .args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
+        .arg(dir);
+    command
+}
+
 fn changed_line_ranges(
     root: &Path,
     git_top: &Path,
     base: &str,
 ) -> Result<std::collections::BTreeMap<String, Vec<(usize, usize)>>> {
-    use std::collections::BTreeMap;
-    let diff = Command::new("git")
-        .args(["-c", "core.quotePath=false", "-C"])
-        .arg(git_top)
+    let diff = git_command(git_top)
+        .args(["-c", "core.quotePath=false"])
         .args([
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
-            "--no-renames",
+            // Same rename detection as the file list, so a renamed file reports
+            // only its edited lines instead of looking entirely new.
+            "--find-renames",
+            "--diff-filter=ACMR",
+            "--submodule=short",
+            // Pin the format against diff.noprefix, diff.mnemonicPrefix, and
+            // diff.interHunkContext in the user's configuration.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--inter-hunk-context=0",
             "--unified=0",
         ])
         .arg(base)
@@ -5847,35 +5881,60 @@ fn changed_line_ranges(
             String::from_utf8_lossy(&diff.stderr).trim()
         );
     }
-    let mut ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut current = None;
-    for line in String::from_utf8_lossy(&diff.stdout).lines() {
-        if let Some(name) = line.strip_prefix("+++ b/") {
-            current = git_top
-                .join(name)
-                .strip_prefix(root)
-                .ok()
-                .map(|path| path.to_string_lossy().replace('\\', "/"));
+    let ranges = parse_changed_lines(&String::from_utf8_lossy(&diff.stdout));
+    Ok(ranges
+        .into_iter()
+        .filter_map(|(name, lines)| {
+            let path = git_top.join(name);
+            let relative = path.strip_prefix(root).ok()?;
+            Some((relative.to_string_lossy().replace('\\', "/"), lines))
+        })
+        .collect())
+}
+
+/// Changed line ranges on the new side of a `--unified=0` patch, by path.
+///
+/// A file without usable line information has no entry, and the caller then
+/// keeps file-level selection: a pure rename, a binary diff, or a name Git
+/// still quotes. Hunk bodies are skipped by their declared length, so source
+/// text that looks like a patch header is never read as one.
+fn parse_changed_lines(patch: &str) -> std::collections::BTreeMap<String, Vec<(usize, usize)>> {
+    let mut ranges = std::collections::BTreeMap::<String, Vec<(usize, usize)>>::new();
+    let mut current: Option<String> = None;
+    let mut body_lines = 0usize;
+    for line in patch.lines() {
+        if body_lines > 0 {
+            // "\ No newline at end of file" is not counted in the hunk header.
+            if !line.starts_with('\\') {
+                body_lines -= 1;
+            }
+        } else if line.starts_with("diff --git ") {
+            current = None;
+        } else if let Some(name) = line.strip_prefix("+++ b/") {
+            // Git ends a name that contains spaces with a tab.
+            current = Some(name.strip_suffix('\t').unwrap_or(name).to_owned());
         } else if let Some(hunk) = line.strip_prefix("@@ ") {
-            let Some(path) = current.as_ref() else {
+            let mut sides = hunk.split_whitespace();
+            let old = sides.next().and_then(|side| parse_hunk_side(side, '-'));
+            let new = sides.next().and_then(|side| parse_hunk_side(side, '+'));
+            let (Some((_, old_count)), Some((start, count))) = (old, new) else {
                 continue;
             };
-            let Some(new_lines) = hunk.split_whitespace().find(|part| part.starts_with('+')) else {
-                continue;
-            };
-            let mut parts = new_lines.trim_start_matches('+').split(',');
-            let Ok(start) = parts.next().unwrap_or("").parse::<usize>() else {
-                continue;
-            };
-            let count = parts
-                .next()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(1);
-            let end = start.saturating_add(count.saturating_sub(1));
-            ranges.entry(path.clone()).or_default().push((start, end));
+            body_lines = old_count.saturating_add(count);
+            if let Some(path) = &current {
+                let end = start.saturating_add(count.saturating_sub(1));
+                ranges.entry(path.clone()).or_default().push((start, end));
+            }
         }
     }
-    Ok(ranges)
+    ranges
+}
+
+/// Parse `-START[,COUNT]` or `+START[,COUNT]` from a hunk header.
+fn parse_hunk_side(side: &str, sign: char) -> Option<(usize, usize)> {
+    let side = side.strip_prefix(sign)?;
+    let (start, count) = side.split_once(',').unwrap_or((side, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -9471,6 +9530,30 @@ mod tests {
             "a%2Cb%3Ac%25\\n"
         );
         assert_eq!(escape_github_annotation_message("a%\nb"), "a%25%0Ab");
+    }
+
+    #[test]
+    fn changed_lines_ignore_header_lookalikes_binaries_and_quoted_names() {
+        let patch = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n+++ b/src/a.rs\n",
+            "@@ -3 +3,2 @@ fn a() {\n-old\n\\ No newline at end of file\n",
+            // An added source line whose text is `++ b/src/fake.rs`.
+            "+++ b/src/fake.rs\n+new\n",
+            "@@ -9,0 +11 @@\n+x\n",
+            "diff --git a/src/logo.rs b/src/logo.rs\n",
+            "Binary files a/src/logo.rs and b/src/logo.rs differ\n",
+            "diff --git a/src/old.rs b/src/moved.rs\n",
+            "similarity index 100%\nrename from src/old.rs\nrename to src/moved.rs\n",
+            "diff --git \"a/src/q\\\".rs\" \"b/src/q\\\".rs\"\n",
+            "--- \"a/src/q\\\".rs\"\n+++ \"b/src/q\\\".rs\"\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/my dir/b.rs b/my dir/b.rs\n",
+            "--- a/my dir/b.rs\t\n+++ b/my dir/b.rs\t\n@@ -7 +7 @@\n-a\n+b\n",
+        );
+        let ranges = parse_changed_lines(patch);
+        assert_eq!(ranges.len(), 2, "{ranges:?}");
+        assert_eq!(ranges["src/a.rs"], [(3, 4), (11, 11)]);
+        assert_eq!(ranges["my dir/b.rs"], [(7, 7)]);
     }
 
     #[test]
