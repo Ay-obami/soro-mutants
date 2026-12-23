@@ -446,3 +446,17 @@ Ordinary local function returns, arbitrary method receivers, equality checks, he
 For a direct Soroban env.invoke_contract call where env is an explicit Env parameter and the first argument is a reference to an explicit Address parameter, substitute another explicitly typed Address parameter in the same function. Only the first argument changes; method, return type, function name and other arguments remain intact. Output identifies both original and substituted target names.
 
 This scope intentionally excludes dynamic expressions, address locals, struct fields, contract-client helpers, non-Env receivers and arbitrary same-named methods. Dependencies that return identical values can let the mutant survive despite incorrect routing. Strong tests should assert which dependency's state changed rather than checking the return value alone.
+
+## CALL-005 — substitute an invoke_contract argument-vector Address
+
+For a direct `env.invoke_contract(&dependency, &symbol, args)` call where `env` is an explicit `Env` parameter, this operator replaces one `Address` element of an explicitly constructed argument vector with another explicitly typed `Address` parameter from the same function. Only that element's identifier changes, so its argument position, the target, the function symbol, and every other element are preserved byte-for-byte. Candidate ordering follows the enclosing function signature, so discovery is deterministic.
+
+Supported constructions, each tied to the same explicit `Env` parameter as the call receiver:
+
+- `vec![&env, actor.into_val(&env), amount.into_val(&env)]`
+- `(actor.clone(), amount).into_val(&env)`
+- `Vec::from_array(&env, [actor.into_val(&env), amount.into_val(&env)])`
+
+Dynamically built vectors are skipped: a variable holding the vector, `push_back` building, helper-returned vectors, and a plain `vec!` without the leading `&env` produce no candidates. Non-`Env` receivers and arbitrary same-named `invoke_contract` methods are also ignored, as are computed elements and address locals or aliases. This is not general argument permutation: only an explicit `Address` parameter element is substituted, in place.
+
+A survivor means the configured tests did not distinguish which address the callee received — for example, a test that only checks the call's return value. A strong test asserts the callee's resulting state (such as the actor it recorded) and kills the mutant. A survivor is a test gap, not proof of vulnerability; equivalent behavior is possible when the substituted addresses are the same account or the callee ignores that argument.

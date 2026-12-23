@@ -3315,6 +3315,34 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             && receiver_ident(&node.receiver)
                 .is_some_and(|name| contains_ident(&self.env_params, &name))
         {
+            // CALL-005: substitute one Address inside an explicitly
+            // constructed argument vector, preserving its position. A
+            // dynamically built vector (a variable, push_back, ...) is not
+            // an explicit construction and is skipped.
+            if let (Some(env_name), Some(args_expr)) =
+                (receiver_ident(&node.receiver), node.args.iter().nth(2))
+            {
+                for (original, span) in explicit_invoke_arg_addresses(args_expr, &env_name) {
+                    if contains_ident(&self.address_params, &original) {
+                        for alternate in self
+                            .address_params
+                            .iter()
+                            .filter(|name| !same_ident(name, &original))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                        {
+                            self.push_mutant(
+                                "CALL-005",
+                                span,
+                                alternate.clone(),
+                                format!(
+                                    "pass {alternate} instead of {original} in invoke_contract argument vector"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(Expr::Reference(target_ref)) = node.args.first() {
                 if let Some(original_target) = receiver_ident(&target_ref.expr) {
                     if contains_ident(&self.address_params, &original_target) {
@@ -8575,6 +8603,127 @@ fn swapped_transfer_replacement(source: &str, node: &ExprMethodCall) -> Option<S
     ))
 }
 
+/// Whether `expr` is the explicit Env parameter itself (`env` or `&env`).
+fn is_env_expr(expr: &Expr, env_name: &str) -> bool {
+    receiver_ident(expr).is_some_and(|name| same_ident(&name, env_name))
+}
+
+/// The simple identifier (and its span) behind `name` or `name.clone()`.
+fn simple_or_clone_ident(expr: &Expr) -> Option<(String, Span)> {
+    match expr {
+        Expr::Path(_) => receiver_ident(expr).map(|name| (name, expr.span())),
+        Expr::MethodCall(call) if ident_eq(&call.method, "clone") && call.args.is_empty() => {
+            simple_or_clone_ident(&call.receiver)
+        }
+        Expr::Paren(paren) => simple_or_clone_ident(&paren.expr),
+        _ => None,
+    }
+}
+
+/// The Address identifier behind an explicit `<address>.into_val(&env)`
+/// argument-vector element, including the `<address>.clone().into_val(&env)`
+/// spelling. Computed expressions are not recognized.
+fn into_val_address(expr: &Expr, env_name: &str) -> Option<(String, Span)> {
+    let Expr::MethodCall(call) = expr else {
+        return None;
+    };
+    if !ident_eq(&call.method, "into_val") || call.args.len() != 1 {
+        return None;
+    }
+    if !call
+        .args
+        .first()
+        .is_some_and(|arg| is_env_expr(arg, env_name))
+    {
+        return None;
+    }
+    simple_or_clone_ident(&call.receiver)
+}
+
+/// Address identifiers at explicit positions of a directly constructed
+/// `invoke_contract` argument vector. Supported constructions, each tied to
+/// the same explicit Env parameter as the call receiver:
+///
+/// - `vec![&env, actor.into_val(&env), ...]` (Soroban `vec!` macro)
+/// - `(actor, amount).into_val(&env)` (tuple conversion)
+/// - `Vec::from_array(&env, [actor.into_val(&env), ...])`
+///
+/// Anything else — a variable holding a vector, `push_back` building,
+/// helper-returned vectors, or a plain `std` `vec!` without the leading
+/// `&env` — yields no candidates, so dynamically built vectors are skipped.
+fn explicit_invoke_arg_addresses(expr: &Expr, env_name: &str) -> Vec<(String, Span)> {
+    use syn::parse::Parser as _;
+    match expr {
+        Expr::Macro(mac)
+            if mac
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| ident_eq(&segment.ident, "vec")) =>
+        {
+            let parsed = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                .parse2(mac.mac.tokens.clone());
+            let Ok(elements) = parsed else {
+                return Vec::new();
+            };
+            let mut elements = elements.iter();
+            match elements.next() {
+                Some(first) if is_env_expr(first, env_name) => elements
+                    .filter_map(|element| into_val_address(element, env_name))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        Expr::MethodCall(call)
+            if ident_eq(&call.method, "into_val")
+                && call.args.len() == 1
+                && call
+                    .args
+                    .first()
+                    .is_some_and(|arg| is_env_expr(arg, env_name)) =>
+        {
+            match call.receiver.as_ref() {
+                Expr::Tuple(tuple) => tuple
+                    .elems
+                    .iter()
+                    .filter_map(simple_or_clone_ident)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        Expr::Call(call) => {
+            let Expr::Path(func) = call.func.as_ref() else {
+                return Vec::new();
+            };
+            let segments: Vec<String> = func
+                .path
+                .segments
+                .iter()
+                .map(|segment| ident_unraw(&segment.ident))
+                .collect();
+            let is_vec_from_array = segments.len() >= 2
+                && segments[segments.len() - 2] == "Vec"
+                && segments[segments.len() - 1] == "from_array";
+            if !is_vec_from_array || call.args.len() != 2 {
+                return Vec::new();
+            }
+            let mut args = call.args.iter();
+            match (args.next(), args.next()) {
+                (Some(env_arg), Some(Expr::Array(array))) if is_env_expr(env_arg, env_name) => {
+                    array
+                        .elems
+                        .iter()
+                        .filter_map(|element| into_val_address(element, env_name))
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn receiver_ident(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => path
@@ -12756,6 +12905,69 @@ mod tests {
         "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "CALL-001"));
+    }
+
+    #[test]
+    fn invoke_arg_vector_substitutes_address_at_same_position() {
+        let mutants = mutations_for(
+            r#"
+            fn route(env: Env, dep: Address, actor: Address, alternate: Address, amount: i128) -> i128 {
+                env.invoke_contract::<i128>(&dep, &Symbol::new(&env, "record"), vec![&env, actor.into_val(&env), amount.into_val(&env)])
+            }
+            "#,
+        );
+        let found: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "CALL-005")
+            .collect();
+        // Candidates follow parameter order; only the actor element changes,
+        // so its argument position and the amount element are preserved.
+        assert_eq!(found.len(), 2);
+        assert!(found
+            .iter()
+            .all(|m| m.original == "actor" && m.description.contains("instead of actor")));
+        assert_eq!(found[0].replacement, "dep");
+        assert_eq!(found[1].replacement, "alternate");
+    }
+
+    #[test]
+    fn invoke_arg_vector_supports_tuple_and_from_array_constructions() {
+        for args in [
+            "(actor.clone(), amount).into_val(&env)",
+            "Vec::from_array(&env, [actor.into_val(&env), amount.into_val(&env)])",
+        ] {
+            let source = format!(
+                r#"
+                fn route(env: Env, dep: Address, actor: Address, alternate: Address, amount: i128) -> i128 {{
+                    env.invoke_contract::<i128>(&dep, &Symbol::new(&env, "record"), {args})
+                }}
+                "#
+            );
+            let mutants = mutations_for(&source);
+            let found: Vec<_> = mutants
+                .iter()
+                .filter(|m| m.operator == "CALL-005")
+                .collect();
+            assert_eq!(found.len(), 2, "{args}");
+            assert!(found.iter().all(|m| m.original == "actor"), "{args}");
+        }
+    }
+
+    #[test]
+    fn invoke_arg_vector_skips_dynamic_and_lookalike_vectors() {
+        let mutants = mutations_for(
+            r#"
+            fn route(env: Env, dep: Address, actor: Address, alternate: Address, helper: Helper) {
+                let mut args = Vec::new(&env);
+                args.push_back(actor.into_val(&env));
+                env.invoke_contract::<i128>(&dep, &Symbol::new(&env, "record"), args);
+                env.invoke_contract::<i128>(&dep, &Symbol::new(&env, "record"), build_args(&env, &actor));
+                env.invoke_contract::<i128>(&dep, &Symbol::new(&env, "record"), vec![actor.into_val(&env)]);
+                helper.invoke_contract(&dep, &alternate, vec![&env, actor.into_val(&env)]);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "CALL-005"));
     }
 
     #[test]
