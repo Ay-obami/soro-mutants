@@ -38,6 +38,11 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     ("CALL-001", "replace direct Env::invoke_contract dependency address with another typed Address parameter"),
     ("CALL-002", "replace a generated contract-client call argument with another compatible typed parameter"),
     ("CALL-003", "remove a supported generated contract-client return mismatch check"),
+    ("CALL-004", "mutate explicit try_invoke_contract nested Result success/error branches"),
+    (
+        "DEPLOY-001",
+        "substitute an explicit deployer constructor BytesN<32> salt with another compatible parameter",
+    ),
     (
         "EVENT-001",
         "remove a Soroban event publication (env.events().publish(...))",
@@ -77,6 +82,10 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     (
         "TOKEN-004",
         "replace a recognized token client receiver with another in-scope token client",
+    ),
+    (
+        "TOKEN-005",
+        "substitute a transfer_from spender with another explicit typed Address parameter",
     ),
     (
         "TTL-001",

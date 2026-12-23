@@ -390,6 +390,12 @@ False-positive boundaries — the following are intentionally ignored:
 
 This is not generic method-argument permutation: only the owner/spender roles of the calls listed above are swapped.
 
+## TOKEN-005 — substitute transfer_from spender
+
+For a recognized Soroban token-client `transfer_from(&spender, &from, &to, &amount)`, `TOKEN-005` replaces only the spender reference with another explicit `Address` function parameter. The source `from`, destination `to`, amount, and call receiver are preserved. Candidates are ordered by function-signature order and exclude the original spender, source, and destination names.
+
+This is narrower than generic argument substitution: the call must use a recognized token client, exact four-argument `transfer_from` shape, and a direct `&ident` spender reference. Aliases, computed expressions, and struct fields are ignored.
+
 A survivor means the configured tests did not distinguish *which* address owns the allowance from *which* address may spend it — for example, a test that only checks a function's return value. Tests that assert `allowance(&owner, &spender)` state, or that the spender can actually `transfer_from` the owner's balance, should kill it. A survivor is not by itself a vulnerability claim. Equivalent behavior is possible, for example when a test passes the same address as owner and spender, or when the mutated allowance is never read or spent.
 
 ## Classification
@@ -440,6 +446,16 @@ Both substitutions are `u32`-compatible and preserve keys, source spans and dete
 The initial supported shape is deliberately narrow: a local generated Soroban client created directly as `SomeContractClient::new(&env, &dependency)` is called inside the condition `if client.method(...) != expected { ... }`. `CALL-003` replaces that mismatch comparison with `false`, preserving the surrounding control flow while testing whether the suite enforces the rejected-return path.
 
 Ordinary local function returns, arbitrary method receivers, equality checks, helper-returned clients, aliases, and more complex boolean expressions are out of scope. A surviving mutant does not prove the external call is wrong; equivalent behavior is possible when tests never exercise a mismatching return value or the branch has no observable effect.
+
+## CALL-004 — mutate try_invoke_contract nested Result branches
+
+For an explicit `Env.try_invoke_contract(...)` match, this operator recognizes the standard nested `Result<Result<T, E>, E>` arm shapes and conservatively inverts explicit `Ok`/`Err` outer or inner branch patterns. It does not rewrite call arguments or invent inferred types.
+
+The guard is narrow: the match scrutinee must be a direct call on an explicit `Env` parameter, and the arm pattern must contain a supported tuple-struct `Ok(...)` / `Err(...)` nested pattern. Ordinary `match` expressions, helper-returned values, aliases, and unrelated `Result` types are ignored.
+
+## DEPLOY-001 — substitute an explicit deployer constructor salt
+
+For explicit Soroban deployer constructors using `env.deployer().with_address(...)` or `env.deployer().with_current_contract(...)`, this operator replaces the referenced `BytesN<32>` salt parameter with another explicit `BytesN<32>` function parameter. For `with_address`, only the salt (second argument) changes; the address remains untouched. For `with_current_contract`, the sole argument is the salt.
 
 ## CALL-001 — direct cross-contract dependency address substitution
 

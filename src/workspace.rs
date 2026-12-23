@@ -104,15 +104,13 @@ fn select_packages(
 
 /// Lists the packages of the project at `root`, or none without a manifest.
 ///
-/// A `cargo metadata` failure is not fatal: the manifest reader is used instead.
+/// Cargo metadata is authoritative: it resolves workspace wildcards, excludes,
+/// and inherited package fields without relying on handwritten TOML parsing.
 pub fn discover_packages(root: &Path) -> Vec<WorkspacePackage> {
     if !root.join("Cargo.toml").exists() {
         return Vec::new();
     }
-    match packages_from_cargo_metadata(root) {
-        Ok(packages) if !packages.is_empty() => packages,
-        _ => packages_from_manifests(root),
-    }
+    packages_from_cargo_metadata(root).unwrap_or_default()
 }
 
 /// Lists packages by running `cargo metadata --no-deps` in `root`.
@@ -145,8 +143,25 @@ fn parse_cargo_metadata(root: &Path, json: &[u8]) -> Result<Vec<WorkspacePackage
         .get("packages")
         .and_then(|packages| packages.as_array())
         .ok_or_else(|| invalid("missing packages array".to_owned()))?;
+    let workspace_members = value
+        .get("workspace_members")
+        .and_then(|members| members.as_array())
+        .map(|members| {
+            members
+                .iter()
+                .filter_map(|member| member.as_str())
+                .collect::<std::collections::HashSet<_>>()
+        });
     Ok(packages
         .iter()
+        .filter(|package| {
+            workspace_members.as_ref().is_none_or(|members| {
+                package
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| members.contains(id))
+            })
+        })
         .filter_map(|package| {
             let name = package.get("name")?.as_str()?;
             let manifest = Path::new(package.get("manifest_path")?.as_str()?);
