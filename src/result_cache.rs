@@ -239,10 +239,17 @@ impl ResultCache {
                 })
             }
         };
-        let mut entries = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|content| self.accept(&content).ok())
-            .unwrap_or_default();
+        let mut entries = match fs::read_to_string(&self.path) {
+            Ok(content) => match self.accept(&content) {
+                Ok(entries) => entries,
+                Err(CacheRejection::IdentityMismatch) => {
+                    crate::diagnostics::warning("result cache write contention or identity changed: replacing outcomes for a different run");
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         for entry in &self.entries {
             let matching = entries.iter_mut().find(|old| {
                 old.operator == entry.operator
