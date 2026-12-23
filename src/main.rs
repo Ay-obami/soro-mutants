@@ -3703,7 +3703,7 @@ impl SelectionFilters<'_> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    match run_entrypoint() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             if error
@@ -3721,6 +3721,24 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+}
+
+// Windows' default main-thread stack is too small for the CLI dispatcher in
+// debug builds. Keep errors and panics identical while providing room for it.
+#[cfg(windows)]
+fn run_entrypoint() -> Result<()> {
+    let worker = std::thread::Builder::new()
+        .name("soro-mutants-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?;
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(not(windows))]
+fn run_entrypoint() -> Result<()> {
+    run()
 }
 
 fn parse_cli(args: Vec<OsString>) -> Cli {
