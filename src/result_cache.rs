@@ -47,6 +47,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) jobs: usize,
     #[serde(default)]
     pub(crate) scratch_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) reuse_worktree: bool,
     pub(crate) execution_env_hash: String,
     pub(crate) compile_timeout_seconds: u64,
     pub(crate) test_timeout_seconds: u64,

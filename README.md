@@ -236,6 +236,14 @@ cargo soro-mutants test /path/to/project --jobs 4
 
 Each worker uses its own scratch worktree and its own Cargo target directory under `.soro-mutants-target/mutants-parallel/`, so mutants cannot leak into each other or into the baseline cache. Results are always reported in mutant ID order, so reports are identical to serial runs. Each worker needs its own full dependency build, which costs extra disk space and makes the first (cold-cache) run more expensive. See [parallel mutant execution](docs/architecture.md#parallel-mutant-execution) for the isolation model and disk/CPU trade-offs.
 
+| Option | Effect |
+| --- | --- |
+| `--plan` | Print the mutant count, workers, and scratch space needed, without running anything |
+| `--schedule-from REPORT` | Start the slowest mutants first, using durations from an earlier `--timing --json` report |
+| `--reuse-worktree` | Reset and reuse one project copy per worker (experimental) |
+
+See [performance tuning](docs/performance-tuning.md#check-disk-use-before-a-run). If project source changes while `test` is running, the run [stops instead of using stale locations](docs/source-preservation.md#source-changes-during-a-run).
+
 ### Markdown reports
 
 Use `--markdown` with `test` to produce a deterministic Markdown summary suitable for pasting into an issue or PR. It includes generated/killed/survived/unviable/timeout counts, the semantic score (`killed / (killed + survived)`), and outcome sections with project-relative source-line links:

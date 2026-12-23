@@ -118,3 +118,51 @@ soro-mutants test --timing --json > report.json
 `soro-mutants test --scratch-dir /fast/disk` creates mutation worktrees under `/fast/disk/.soro-mutants-worktree` instead of the project root. Each run removes only that directory. The directory must not be the project root or one of its parents. Put it outside the project, or inside it only if it is under a path already excluded from copies.
 
 `soro-mutants clean` removes only the default `.soro-mutants-worktree` in the project root, so remove a custom scratch directory yourself.
+
+## Check disk use before a run
+
+`--plan` prints what a `test` command would need, then stops. It runs no baseline and no mutants, and creates no files or directories except an `--output` report. Use it with the same selection flags as the real run:
+
+```bash
+cargo soro-mutants test . --jobs 4 --plan
+cargo soro-mutants test . --jobs 4 --plan --json
+```
+
+- **Project copy** is the size of one scratch copy, with each file rounded up to 4 KiB.
+- **Scratch required** is one copy per worker, the most that exists at one time.
+- **Scratch available** is the free space where the scratch root is, or would be created. It is reported as unknown on Windows.
+
+Exit code 1 means the copies do not fit. Cargo build caches are not included, and are usually much larger; see [trade-offs](architecture.md#trade-offs). Tests can also write to the scratch copy, so leave a margin.
+
+JSON output has `schema_version` 1 and a `plan` object with `mutants`, `workers` (each with `worktree` and `target_dir`), `files_per_copy`, `bytes_per_copy`, `scratch_root`, `scratch_bytes_required`, `scratch_bytes_available` (or `null`), and `capacity` (`fits`, `insufficient`, or `unknown`).
+
+## Start slow mutants first
+
+With `--jobs` above 1, a slow mutant that starts last keeps one worker busy while the others sit idle. `--schedule-from` reads durations from an earlier report and starts the longest mutants first:
+
+```bash
+cargo soro-mutants test . --jobs 4 --timing --json --output timings.json
+cargo soro-mutants test . --jobs 4 --schedule-from timings.json
+```
+
+- Only the start order changes. Reports, IDs, and progress lines keep their usual order, so text progress can appear later than usual.
+- Mutants are matched by operator, file, function, and edit, so a report stays useful after unrelated changes.
+- Mutants without a recorded duration start first, in their usual order. If nothing matches, the order is unchanged.
+- An unreadable report fails before the baseline.
+- With `--jobs 1` the option has no effect.
+
+In a synthetic test with 12 mutants of about 1 second and a last one of 6 seconds, `--jobs 4` took 11.9 to 12.8 seconds in the usual order and 6.6 to 7.2 seconds with `--schedule-from` (three runs each). Evenly sized mutants gain nothing.
+
+### `--reuse-worktree` (experimental)
+
+By default every mutant gets a new copy of the project. With `--reuse-worktree`, each worker keeps one copy and resets it before the next mutant:
+
+1. Files and directories that the project does not contain are removed.
+2. Every remaining file is compared with the project byte for byte, along with its permissions. Files that differ or are missing are written again.
+3. The [source check](source-preservation.md#source-changes-during-a-run) runs as it does for a new copy.
+
+If a reset fails, or the previous mutant timed out, the worker makes a new copy instead. The worktree is removed at the end of the run.
+
+A new copy gives every file a new modification time, so Cargo rebuilds all workspace crates for each mutant. A reused copy rebuilds only the crates affected by the current and previous mutant. In a workspace of six crates that depend on each other, this used about 22% less CPU time (29 to 32 seconds down to 22 to 25), but only slightly less elapsed time. In a workspace of six independent crates, elapsed time did not clearly change. Outcomes were the same in both modes.
+
+The option is experimental because Cargo sees unchanged files with unchanged modification times. Tests that depend on modification times can behave differently than in a new copy. Compare both modes once on your project before relying on it.

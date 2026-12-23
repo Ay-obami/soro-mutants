@@ -2,9 +2,11 @@ mod command;
 mod diagnostics;
 mod output;
 mod pathguard;
+mod planning;
 mod redaction;
 mod result_cache;
 mod sdk_reexports;
+mod worktree;
 
 use anyhow::{bail, Context, Result};
 use cargo_soro_mutants::{
@@ -28,6 +30,7 @@ use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
+use planning::{DiskPlan, DurationHistory, WorkerPlan};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
 use result_cache::{CompletedMutant, ResultCache, ResultCacheIdentity};
@@ -49,6 +52,7 @@ use syn::{
 };
 use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
+use worktree::{project_entries, reset_worktree, restore_file, SourceSnapshot};
 
 /// Clap parser that accepts registry operator IDs and reports nearest matches.
 #[derive(Clone)]
@@ -403,6 +407,15 @@ enum Commands {
         /// Each worker uses its own scratch worktree and Cargo target directory.
         #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: u16,
+        /// Print the mutant count, workers, and scratch space this run would need, without running anything.
+        #[arg(long, conflicts_with_all = ["markdown", "html", "sarif", "csv", "junit", "github_annotations", "github_summary", "min_score", "resume", "cache", "clear_cache"])]
+        plan: bool,
+        /// With --jobs above 1, start the slowest mutants first, using durations from this `--timing --json` report.
+        #[arg(long, value_name = "REPORT")]
+        schedule_from: Option<PathBuf>,
+        /// Keep one project copy per worker and reset it between mutants instead of copying again (experimental).
+        #[arg(long)]
+        reuse_worktree: bool,
         /// Record wall-clock timing for discovery, baseline, and executed mutants.
         #[arg(long)]
         timing: bool,
@@ -3491,6 +3504,9 @@ fn run() -> Result<()> {
             compile_timeout,
             test_timeout,
             jobs,
+            plan,
+            schedule_from,
+            reuse_worktree,
             timing,
             json,
             markdown,
@@ -3556,13 +3572,21 @@ fn run() -> Result<()> {
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let scratch_root = resolve_scratch_root(&root, scratch_dir.as_deref())?;
+            let scratch_root = resolve_scratch_root(&root, scratch_dir.as_deref(), !plan)?;
             if scratch_dir.is_some() {
                 metadata.scratch_dir = Some(scratch_root.display().to_string());
             }
 
+            let duration_history = schedule_from
+                .as_deref()
+                .map(DurationHistory::read)
+                .transpose()?;
+            let ignored = copy_exclusions(&root, target_dir.as_deref(), &scratch_root);
+
             let discovery_started = Instant::now();
             let package_dirs = PackageSelection::new(&root, &package).resolve()?;
+            // Mutant spans are only valid for the source as it is read here.
+            let discovered_source = SourceSnapshot::capture(&root, &ignored)?;
             let exclude_globs = exclude_path
                 .iter()
                 .map(|glob| glob.glob().to_string())
@@ -3632,6 +3656,32 @@ fn run() -> Result<()> {
                     after_discovery,
                     before_sharding,
                 ));
+            }
+            if plan {
+                let workers = usize::from(jobs).min(mutants.len());
+                let serial_target = target_dirs(&root, target_dir.as_deref()).1;
+                let worker_plans = (0..workers)
+                    .map(|worker| {
+                        let (worktree, target_dir) = if workers == 1 {
+                            (scratch_root.clone(), serial_target.clone())
+                        } else {
+                            worker_paths_with_scratch(
+                                &root,
+                                target_dir.as_deref(),
+                                &scratch_root,
+                                worker,
+                            )
+                        };
+                        WorkerPlan {
+                            worktree,
+                            target_dir,
+                        }
+                    })
+                    .collect();
+                let disk_plan =
+                    DiskPlan::measure(&root, &ignored, &scratch_root, mutants.len(), worker_plans)?;
+                disk_plan.print(&mut report_writer(output.as_deref())?, json)?;
+                return disk_plan.ensure_fits();
             }
             if !mutants.is_empty() && runner == Runner::Nextest {
                 ensure_nextest_available()?;
@@ -3705,6 +3755,9 @@ fn run() -> Result<()> {
             // build cache: path dependencies outside a selected package can
             // still affect outcomes, so hash the full workspace as well.
             let workspace_source_hash = compute_source_hash(&root, None)?;
+            // Both hashes identify checkpoints, so they must describe the
+            // source the mutants came from.
+            discovered_source.ensure_unchanged(&SourceSnapshot::capture(&root, &ignored)?)?;
             let current_identity = CacheIdentity {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
@@ -3747,6 +3800,7 @@ fn run() -> Result<()> {
                 scratch_dir: scratch_dir
                     .as_ref()
                     .map(|_| scratch_root.display().to_string()),
+                reuse_worktree,
                 execution_env_hash: execution_env_hash(),
                 compile_timeout_seconds: timeouts.compile,
                 test_timeout_seconds: timeouts.test,
@@ -3857,6 +3911,8 @@ fn run() -> Result<()> {
                     .into());
                 }
             }
+            let baseline_source = SourceSnapshot::capture(&root, &ignored)?;
+            discovered_source.ensure_unchanged_by_baseline(&baseline_source)?;
             let mutant_phase_started = Instant::now();
             let mut outcome_slots: Vec<Option<Outcome>> = vec![None; mutants.len()];
             let mut timing_slots: Vec<Option<MutantTiming>> = vec![None; mutants.len()];
@@ -3913,6 +3969,14 @@ fn run() -> Result<()> {
                 }
             }
 
+            let start_order = duration_history.map(|history| {
+                let (order, known) = history.order(&pending_mutants);
+                diagnostics::note(&format!(
+                    "schedule: {known} of {} mutant(s) have a recorded duration",
+                    pending_mutants.len()
+                ));
+                order
+            });
             let pending_executions = execute_mutants(
                 &root,
                 &pending_mutants,
@@ -3924,6 +3988,20 @@ fn run() -> Result<()> {
                     scratch_root: &scratch_root,
                     jobs: usize::from(jobs),
                     timing,
+                    reuse_worktree,
+                    source: &baseline_source,
+                    start_order: start_order.as_deref(),
+                },
+                &mut |mutant, outcome| {
+                    progress.record_completed(mutant, *outcome);
+                    save_progress_atomic(&progress_path, &progress)?;
+                    if let Some(result_cache) = &mut result_cache {
+                        if is_cacheable(outcome) {
+                            result_cache.record(mutant, *outcome);
+                        }
+                        result_cache.save()?;
+                    }
+                    Ok(())
                 },
                 &mut |mutant, outcome| {
                     if text_progress {
@@ -3936,14 +4014,6 @@ fn run() -> Result<()> {
                             mutant.span.line,
                             mutant.description
                         )?;
-                    }
-                    progress.record_completed(mutant, *outcome);
-                    save_progress_atomic(&progress_path, &progress)?;
-                    if let Some(result_cache) = &mut result_cache {
-                        if is_cacheable(outcome) {
-                            result_cache.record(mutant, *outcome);
-                        }
-                        result_cache.save()?;
                     }
                     Ok(())
                 },
@@ -7714,7 +7784,7 @@ fn target_dirs(root: &Path, target_dir: Option<&Path>) -> (PathBuf, PathBuf) {
     (base.join("baseline"), base.join("mutants-shared"))
 }
 
-fn resolve_scratch_root(root: &Path, scratch_dir: Option<&Path>) -> Result<PathBuf> {
+fn resolve_scratch_root(root: &Path, scratch_dir: Option<&Path>, create: bool) -> Result<PathBuf> {
     let Some(requested) = scratch_dir else {
         return Ok(root.join(pathguard::SCRATCH_NAME));
     };
@@ -7726,11 +7796,16 @@ fn resolve_scratch_root(root: &Path, scratch_dir: Option<&Path>) -> Result<PathB
             .context("cannot resolve current directory for --scratch-dir")?
             .join(requested)
     };
-    fs::create_dir_all(&base)
-        .with_context(|| format!("cannot create --scratch-dir {}", base.display()))?;
-    let base = base
-        .canonicalize()
-        .with_context(|| format!("cannot resolve --scratch-dir {}", base.display()))?;
+    if create {
+        fs::create_dir_all(&base)
+            .with_context(|| format!("cannot create --scratch-dir {}", base.display()))?;
+    }
+    let base = if create || base.exists() {
+        base.canonicalize()
+            .with_context(|| format!("cannot resolve --scratch-dir {}", base.display()))?
+    } else {
+        base
+    };
 
     if base == root || root.starts_with(&base) {
         bail!(
@@ -7933,9 +8008,18 @@ struct ExecutionSettings<'a> {
     scratch_root: &'a Path,
     jobs: usize,
     timing: bool,
+    /// Reset and reuse each worker's project copy instead of copying again.
+    reuse_worktree: bool,
+    /// Source every scratch copy must match before a mutant is applied.
+    source: &'a SourceSnapshot,
+    /// Order in which parallel workers start mutants; input order when absent.
+    start_order: Option<&'a [usize]>,
 }
 
 /// Execute every mutant and return their outcomes in input order.
+///
+/// `on_complete` is called on the calling thread as each mutant finishes, so an
+/// interrupted run keeps every finished outcome.
 ///
 /// `on_result` is called on the calling thread, in input order, as soon as the
 /// next outcome in sequence is available. Output is therefore identical for
@@ -7951,6 +8035,7 @@ fn execute_mutants(
     root: &Path,
     mutants: &[Mutant],
     settings: &ExecutionSettings<'_>,
+    on_complete: &mut dyn FnMut(&Mutant, &Outcome) -> Result<()>,
     on_result: &mut dyn FnMut(&Mutant, &Outcome) -> Result<()>,
 ) -> Result<Vec<MutantExecution>> {
     use std::sync::{
@@ -7959,33 +8044,42 @@ fn execute_mutants(
     };
 
     let (baseline_target, serial_target) = target_dirs(root, settings.target_dir);
-    let mut ignored = soro_target_base(root, settings.target_dir)
-        .into_iter()
-        .collect::<Vec<_>>();
-    if settings.scratch_root.starts_with(root) {
-        ignored.push(settings.scratch_root.to_path_buf());
-    }
+    let ignored = copy_exclusions(root, settings.target_dir, settings.scratch_root);
     let workers = settings.jobs.max(1).min(mutants.len());
 
     if workers <= 1 {
         let scratch = settings.scratch_root.to_path_buf();
-        let mut executions = Vec::with_capacity(mutants.len());
-        for mutant in mutants {
-            let execution = execute_mutant(
-                root,
-                mutant,
-                settings.test_dir,
-                settings.test_command,
-                settings.timeouts,
-                &scratch,
-                settings.scratch_root,
-                &serial_target,
-                &ignored,
-                settings.timing,
-            )?;
-            on_result(mutant, &execution.outcome)?;
-            executions.push(execution);
-        }
+        let mut worktree = Worktree::new(settings);
+        let result = (|| -> Result<Vec<MutantExecution>> {
+            let mut executions = Vec::with_capacity(mutants.len());
+            for mutant in mutants {
+                let execution = execute_mutant(
+                    root,
+                    mutant,
+                    settings.test_dir,
+                    settings.test_command,
+                    settings.timeouts,
+                    &scratch,
+                    settings.scratch_root,
+                    &serial_target,
+                    &ignored,
+                    settings.timing,
+                    &mut worktree,
+                )?;
+                on_complete(mutant, &execution.outcome)?;
+                on_result(mutant, &execution.outcome)?;
+                executions.push(execution);
+            }
+            Ok(executions)
+        })();
+        // Only a reused worktree outlives its mutant.
+        let cleanup = if worktree.ready {
+            remove_scratch(&scratch, settings.scratch_root)
+        } else {
+            Ok(())
+        };
+        let executions = result?;
+        cleanup?;
         return Ok(executions);
     }
 
@@ -8014,9 +8108,16 @@ fn execute_mutants(
             let sender = sender.clone();
             let (next, stop, ignored) = (&next, &stop, &ignored);
             scope.spawn(move || {
+                let mut worktree = Worktree::new(settings);
                 while !stop.load(Ordering::SeqCst) {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(mutant) = mutants.get(index) else {
+                    let position = next.fetch_add(1, Ordering::SeqCst);
+                    let index = match settings.start_order {
+                        Some(order) => order.get(position).copied(),
+                        None => Some(position),
+                    };
+                    let Some((index, mutant)) =
+                        index.and_then(|index| Some((index, mutants.get(index)?)))
+                    else {
                         break;
                     };
                     let result = execute_mutant(
@@ -8030,6 +8131,7 @@ fn execute_mutants(
                         target,
                         ignored,
                         settings.timing,
+                        &mut worktree,
                     );
                     let failed = result.is_err();
                     if failed {
@@ -8046,7 +8148,13 @@ fn execute_mutants(
         let mut reported = 0;
         for (index, result) in receiver {
             match result {
-                Ok(execution) => slots[index] = Some(execution),
+                Ok(execution) => {
+                    if let Err(error) = on_complete(&mutants[index], &execution.outcome) {
+                        stop.store(true, Ordering::SeqCst);
+                        errors.push((index, error));
+                    }
+                    slots[index] = Some(execution);
+                }
                 Err(error) => {
                     stop.store(true, Ordering::SeqCst);
                     errors.push((index, error));
@@ -8088,6 +8196,17 @@ fn execute_mutants(
         .collect()
 }
 
+/// Soro Mutants' own directories inside the project, which are never copied.
+fn copy_exclusions(root: &Path, target_dir: Option<&Path>, scratch_root: &Path) -> Vec<PathBuf> {
+    let mut ignored = soro_target_base(root, target_dir)
+        .into_iter()
+        .collect::<Vec<_>>();
+    if scratch_root.starts_with(root) {
+        ignored.push(scratch_root.to_path_buf());
+    }
+    ignored
+}
+
 /// The Soro Mutants cache base when it lives inside the project root. It is
 /// excluded from scratch copies so that one worker never copies another
 /// worker's (concurrently changing) build output into its own source tree.
@@ -8095,6 +8214,33 @@ fn soro_target_base(root: &Path, target_dir: Option<&Path>) -> Option<PathBuf> {
     let (baseline, _) = target_dirs(root, target_dir);
     let base = baseline.parent()?.to_path_buf();
     (base != root && base.starts_with(root)).then_some(base)
+}
+
+/// One worker's policy for its project copy, and whether a used copy is ready
+/// to be reset for the next mutant.
+struct Worktree<'a> {
+    source: &'a SourceSnapshot,
+    reuse: bool,
+    ready: bool,
+}
+
+impl<'a> Worktree<'a> {
+    fn new(settings: &ExecutionSettings<'a>) -> Self {
+        Self {
+            source: settings.source,
+            reuse: settings.reuse_worktree,
+            ready: false,
+        }
+    }
+}
+
+fn remove_scratch(scratch: &Path, scratch_root: &Path) -> Result<()> {
+    pathguard::require_owned_scratch_path_under(scratch, scratch_root)?;
+    if scratch.exists() {
+        fs::remove_dir_all(scratch)
+            .with_context(|| format!("failed to clean mutation scratch {}", scratch.display()))?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8109,19 +8255,33 @@ fn execute_mutant(
     target_dir: &Path,
     ignored: &[PathBuf],
     timing: bool,
+    worktree: &mut Worktree<'_>,
 ) -> Result<MutantExecution> {
     let total_started = Instant::now();
 
     // #184: verify ownership before either the pre-run clear or post-run cleanup.
     pathguard::require_owned_scratch_path_under(scratch, scratch_root)?;
-    if scratch.exists() {
-        fs::remove_dir_all(scratch)
-            .with_context(|| format!("failed to clear scratch {}", scratch.display()))?;
+    // A worktree that cannot be reset is replaced by a fresh copy.
+    let reset = std::mem::take(&mut worktree.ready)
+        && reset_worktree(root, scratch, ignored)
+            .and_then(|()| restore_file(&root.join(&mutant.file), &scratch.join(&mutant.file)))
+            .is_ok();
+    if !reset {
+        if scratch.exists() {
+            fs::remove_dir_all(scratch)
+                .with_context(|| format!("failed to clear scratch {}", scratch.display()))?;
+        }
+        copy_project(root, scratch, ignored)?;
     }
-    copy_project(root, scratch, ignored)?;
-    apply_mutant(scratch, mutant)?;
 
     let result = (|| -> Result<(Outcome, Option<u64>, Option<u64>)> {
+        // Checking the copy, not the project, leaves no gap in which an edit
+        // could reach a mutant unnoticed.
+        worktree
+            .source
+            .ensure_unchanged(&SourceSnapshot::capture(scratch, &[])?)?;
+        apply_mutant(scratch, mutant)?;
+
         let scratch_cwd = test_dir
             .map(|dir| scratch.join(dir))
             .unwrap_or_else(|| scratch.to_path_buf());
@@ -8152,11 +8312,13 @@ fn execute_mutant(
         Ok((outcome, compile_ms, test_ms))
     })();
 
-    let cleanup_result = if scratch.exists() {
-        fs::remove_dir_all(scratch)
-            .with_context(|| format!("failed to clean mutation scratch {}", scratch.display()))
-    } else {
+    // A timed-out command may have left work behind, so its copy is not reused.
+    worktree.ready =
+        worktree.reuse && matches!(&result, Ok((outcome, ..)) if *outcome != Outcome::Timeout);
+    let cleanup_result = if worktree.ready {
         Ok(())
+    } else {
+        remove_scratch(scratch, scratch_root)
     };
 
     match (result, cleanup_result) {
@@ -8209,67 +8371,20 @@ fn copy_project(root: &Path, destination: &Path, ignored: &[PathBuf]) -> Result<
     // source directories could prevent us from creating their contents.
     let mut directories = Vec::new();
 
-    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
-        !ignored_entry(entry, root) && !ignored.iter().any(|path| entry.path() == path)
-    }) {
-        let entry = entry.with_context(|| format!("cannot traverse project {}", root.display()))?;
-        let relative = entry.path().strip_prefix(root)?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-
-        let target = destination.join(relative);
-        if entry.file_type().is_dir() {
+    for entry in project_entries(root, ignored)? {
+        let source = root.join(&entry.relative);
+        let target = destination.join(&entry.relative);
+        if entry.is_dir {
             create_copy_directory(&target)?;
-            directories.push((target, entry.metadata()?.permissions()));
-        } else if entry.file_type().is_file() {
-            copy_with_permissions(entry.path(), &target)?;
+            directories.push((target, fs::metadata(&source)?.permissions()));
+        } else {
+            copy_with_permissions(&source, &target)?;
         }
     }
 
-    copy_wasm_fixtures(root, destination, ignored)?;
     for (path, permissions) in directories.into_iter().rev() {
         fs::set_permissions(&path, permissions)
             .map_err(|error| path_io_error("restoring directory permissions on", &path, error))?;
-    }
-    Ok(())
-}
-
-fn copy_wasm_fixtures(root: &Path, destination: &Path, ignored: &[PathBuf]) -> Result<()> {
-    // Prebuilt WASM fixtures may live under `target/`, so that directory is
-    // walked here, but Soro Mutants' own scratch worktrees and caches are not:
-    // another worker may be writing to them concurrently.
-    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
-        entry.path() == root
-            || (!matches!(
-                entry.file_name().to_str(),
-                Some(".git" | ".soro-mutants-target" | ".soro-mutants-worktree" | "node_modules")
-            ) && !ignored.iter().any(|path| entry.path() == path))
-    }) {
-        let entry = entry?;
-        if !entry.file_type().is_file()
-            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("wasm")
-        {
-            continue;
-        }
-
-        let relative = entry.path().strip_prefix(root)?;
-        let normalized = relative.to_string_lossy().replace('\\', "/");
-        let is_fixture = normalized.contains("/target/wasm32-unknown-unknown/release/")
-            || normalized.contains("/target/wasm32v1-none/release/")
-            || normalized.contains("/target/wasm32-unknown-unknown/optimized/")
-            || normalized.contains("/target/wasm32v1-none/optimized/")
-            || normalized.starts_with("target/wasm32-unknown-unknown/release/")
-            || normalized.starts_with("target/wasm32v1-none/release/")
-            || normalized.starts_with("target/wasm32-unknown-unknown/optimized/")
-            || normalized.starts_with("target/wasm32v1-none/optimized/");
-
-        if !is_fixture {
-            continue;
-        }
-
-        let target = destination.join(relative);
-        copy_with_permissions(entry.path(), &target)?;
     }
     Ok(())
 }
@@ -9607,6 +9722,14 @@ fn outcome_label(outcome: &Outcome) -> &'static str {
 mod tests {
     use super::*;
 
+    fn fresh_worktree(source: &SourceSnapshot) -> Worktree<'_> {
+        Worktree {
+            source,
+            reuse: false,
+            ready: false,
+        }
+    }
+
     #[test]
     fn path_length_failure_recommends_shorter_project_or_target_directory() {
         let error = path_io_error(
@@ -10015,6 +10138,7 @@ mod tests {
             &target,
             &[],
             false,
+            &mut fresh_worktree(&SourceSnapshot::capture(&root, &[]).unwrap()),
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Unviable);
@@ -10044,6 +10168,7 @@ mod tests {
             &target,
             &[],
             false,
+            &mut fresh_worktree(&SourceSnapshot::capture(&root, &[]).unwrap()),
         )
         .unwrap();
         assert_eq!(outcome.outcome, Outcome::Killed);
@@ -12110,6 +12235,7 @@ mod tests {
             &target,
             &[],
             false,
+            &mut fresh_worktree(&SourceSnapshot::capture(&root, &[]).unwrap()),
         )
         .expect("mutant execution should succeed");
 
@@ -12284,7 +12410,11 @@ mod tests {
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
                     jobs,
                     timing: false,
+                    reuse_worktree: false,
+                    source: &SourceSnapshot::capture(&root, &[]).unwrap(),
+                    start_order: None,
                 },
+                &mut |_, _| Ok(()),
                 &mut |mutant, outcome| {
                     reported.push((mutant.id.clone(), outcome_label(outcome)));
                     Ok(())
