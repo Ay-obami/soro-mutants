@@ -5679,9 +5679,33 @@ fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(us
     if !source.contains(DIRECTIVE_PREFIX) {
         return Ok(Vec::new());
     }
+    // Token spans cover multiline literals, whose contents are not comments.
+    fn mark_literal_lines(
+        stream: proc_macro2::TokenStream,
+        lines: &mut std::collections::HashSet<usize>,
+    ) {
+        for token in stream {
+            match token {
+                proc_macro2::TokenTree::Literal(literal) => {
+                    let span = literal.span();
+                    lines.extend(span.start().line..=span.end().line);
+                }
+                proc_macro2::TokenTree::Group(group) => mark_literal_lines(group.stream(), lines),
+                _ => {}
+            }
+        }
+    }
+    let tokens = source
+        .parse::<proc_macro2::TokenStream>()
+        .map_err(|error| anyhow::anyhow!("cannot tokenize {}: {error}", relative.display()))?;
+    let mut literal_lines = std::collections::HashSet::new();
+    mark_literal_lines(tokens, &mut literal_lines);
     let lines: Vec<&str> = source.lines().collect();
     let mut directives = Vec::new();
     for (index, line) in lines.iter().enumerate() {
+        if literal_lines.contains(&(index + 1)) {
+            continue;
+        }
         let Some(comment) = line.trim_start().strip_prefix("//") else {
             continue;
         };
@@ -10463,6 +10487,20 @@ mod maintainer_nested_test_regression {
                 .iter()
                 .any(|(start, end)| (*start..=*end).contains(&4)),
             "nested test module not detected: {ranges:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_raw_string_regression {
+    use super::*;
+    #[test]
+    fn raw_string_is_not_a_directive() {
+        let source = "const EXAMPLE: &str = r#\"\n// soro-mutants: allow(AUTH-001) reason: example\n\"#;\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
         );
     }
 }
