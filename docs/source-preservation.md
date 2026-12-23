@@ -22,6 +22,14 @@ Mutation locations are reported as 1-based line and 1-based **byte** column
 positions (matching the parser's source spans), not Unicode code-point columns.
 See [semantic discovery guarantees](semantic-discovery-quality.md).
 
+## Diff preview
+
+`cargo soro-mutants diff --id ID` builds the mutated text in memory with the
+same checked replacement a mutation run uses. It fails if the span is not on a
+UTF-8 character boundary or the source no longer matches the discovered text,
+and it prints a unified diff of the touched lines only. It never writes the
+source file, never creates a scratch worktree or target directory, and never
+runs a build or test command.
 Direct tests cover CRLF, byte order mark, and emoji boundaries:
 
 ```bash

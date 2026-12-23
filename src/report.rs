@@ -260,6 +260,8 @@ pub struct JsonTestReport<'a, Record = ReportResult, Metadata = ReportMetadata, 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppression: Option<JsonSuppression<'a, Suppressed>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub by_operator: Option<BTreeMap<String, OutcomeCounts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_file: Option<BTreeMap<String, OutcomeCounts>>,
@@ -313,6 +315,7 @@ pub fn serialize_json(
         results,
         metadata,
         suppression: None,
+        partial: None,
         by_operator: None,
         by_file: None,
         by_function: None,
@@ -330,6 +333,7 @@ pub fn serialize_json_with_breakdowns(
         results,
         metadata,
         suppression: None,
+        partial: None,
         by_operator: Some(summary_by_operator(results)),
         by_file: Some(summary_by_file(results)),
         by_function: Some(summary_by_function(results)),

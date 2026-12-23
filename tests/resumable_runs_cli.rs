@@ -1,12 +1,22 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes runs that share the `fixtures/weak-auth` scratch directory.
+static COMMAND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn command_lock() -> &'static Mutex<()> {
+    COMMAND_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 struct TempDir(PathBuf);
 
@@ -37,13 +47,7 @@ impl Drop for TempDir {
 }
 
 fn run_test(root: &Path, args: &[&str]) -> Output {
-    use std::sync::{Mutex, OnceLock};
-
-    static COMMAND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = COMMAND_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("resumable-run command lock");
+    let _guard = command_lock().lock().expect("resumable-run command lock");
 
     Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
         .arg("test")
@@ -235,4 +239,74 @@ fn resume_handles_malformed_progress_file() {
         stderr.contains("malformed progress file"),
         "malformed progress file should be rejected cleanly"
     );
+}
+
+#[test]
+fn concurrent_runs_sharing_a_progress_file_fail_loudly() {
+    let _guard = command_lock().lock().expect("resumable-run command lock");
+
+    let temp = TempDir::new("overlap");
+    let target = temp.path().join("target");
+    let fixture = Path::new("fixtures/weak-auth");
+    let lock_path = target.join("progress.json.lock");
+    let args = [
+        "--target-dir",
+        target.to_str().unwrap(),
+        "--test-command",
+        "sleep 30",
+        "--operator",
+        "AUTH-001",
+    ];
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+        .arg("test")
+        .arg(fixture)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("first run should start");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !lock_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "first run never created the progress lock at {}",
+            lock_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let second = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+        .arg("test")
+        .arg(fixture)
+        .args(args)
+        .output()
+        .expect("second run should start");
+    assert!(
+        !second.status.success(),
+        "second run must not proceed while the first holds the lock"
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("another run is already using progress file"),
+        "{stderr}"
+    );
+    assert!(
+        first.try_wait().expect("first run status").is_none(),
+        "first run should still hold the progress lock"
+    );
+
+    let clean = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+        .arg("clean")
+        .arg(fixture)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .expect("clean should start");
+    assert!(!clean.status.success(), "clean must refuse an active run");
+    assert!(lock_path.exists(), "clean must preserve the active lock");
+
+    let _ = first.kill();
+    let _ = first.wait();
 }

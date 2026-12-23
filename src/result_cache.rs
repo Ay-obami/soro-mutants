@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const RESULT_CACHE_VERSION: u32 = 1;
+const RESULT_CACHE_VERSION: u32 = 2;
 
 /// Every input that may change a mutation outcome is part of this identity.
 /// `docs/result-cache.md` documents each field and the reason it is included.
@@ -23,15 +23,23 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) workspace_source_hash: String,
     pub(crate) lockfile_hash: String,
     pub(crate) toolchain_file_hash: String,
+    #[serde(default)]
+    pub(crate) cargo_config_hash: String,
     pub(crate) test_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compile_command: Option<String>,
     pub(crate) rustc_version: Option<String>,
     pub(crate) cargo_version: Option<String>,
     pub(crate) packages: Vec<String>,
     pub(crate) operator: Option<String>,
-    pub(crate) file: Option<String>,
-    pub(crate) function: Option<String>,
+    pub(crate) file: Vec<String>,
+    pub(crate) function: Vec<String>,
     pub(crate) test_dir: Option<String>,
     pub(crate) exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub(crate) follow_includes: bool,
+    #[serde(default)]
+    pub(crate) entrypoints_only: bool,
     #[serde(default)]
     pub(crate) include_globs: Vec<String>,
     pub(crate) shard: Option<String>,
@@ -46,6 +54,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) execution_env_hash: String,
     pub(crate) compile_timeout_seconds: u64,
     pub(crate) test_timeout_seconds: u64,
+    #[serde(default)]
+    pub(crate) test_retries: u16,
 }
 
 /// A finished mutant as stored in the result cache and the progress file.
@@ -88,6 +98,7 @@ impl CompletedMutant {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CacheRejection {
     Malformed { path: PathBuf },
+    Corrupt { path: PathBuf, reason: String },
     UnsupportedVersion { version: u32, path: PathBuf },
     IdentityMismatch,
     IntegrityFailure,
@@ -98,6 +109,9 @@ impl fmt::Display for CacheRejection {
         match self {
             Self::Malformed { path } => {
                 write!(formatter, "ignoring malformed cache at {}", path.display())
+            }
+            Self::Corrupt { path, reason } => {
+                write!(formatter, "ignoring {reason} at {}", path.display())
             }
             Self::UnsupportedVersion { version, path } => write!(
                 formatter,
@@ -123,12 +137,22 @@ struct CacheFile {
     entries: Vec<CompletedMutant>,
 }
 
+/// The exclusive-create lock prevents concurrent read/merge/write sequences.
+struct CacheWriteLock(PathBuf);
+impl Drop for CacheWriteLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Outcomes stored for one complete run identity.
 #[derive(Debug)]
 pub(crate) struct ResultCache {
     path: PathBuf,
     identity: ResultCacheIdentity,
-    entries: Vec<CompletedMutant>,
+    pub(crate) entries: Vec<CompletedMutant>,
+    retention_age: Option<u64>,
+    retention_max: Option<u64>,
 }
 
 impl ResultCache {
@@ -149,6 +173,8 @@ impl ResultCache {
             path: path.to_path_buf(),
             identity,
             entries: Vec::new(),
+            retention_age: None,
+            retention_max: None,
         };
         if !path.exists() {
             return Ok((cache, None));
@@ -165,10 +191,41 @@ impl ResultCache {
     }
 
     fn accept(&self, content: &str) -> Result<Vec<CompletedMutant>, CacheRejection> {
-        let file: CacheFile =
-            serde_json::from_str(content).map_err(|_| CacheRejection::Malformed {
-                path: self.path.clone(),
-            })?;
+        let file: CacheFile = serde_json::from_str(content).map_err(|error| {
+            let reason = if error.classify() == serde_json::error::Category::Eof {
+                Some("truncated cache file")
+            } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
+                let invalid =
+                    value
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| {
+                                !matches!(
+                                    entry.get("outcome").and_then(|v| v.as_str()),
+                                    Some("KILLED" | "SURVIVED" | "UNVIABLE" | "TIMEOUT")
+                                )
+                            })
+                        });
+                if invalid {
+                    Some("cache entry with an invalid outcome value")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                CacheRejection::Corrupt {
+                    path: self.path.clone(),
+                    reason: reason.to_owned(),
+                }
+            } else {
+                CacheRejection::Malformed {
+                    path: self.path.clone(),
+                }
+            }
+        })?;
         if file.version != RESULT_CACHE_VERSION {
             return Err(CacheRejection::UnsupportedVersion {
                 version: file.version,
@@ -182,6 +239,11 @@ impl ResultCache {
             return Err(CacheRejection::IntegrityFailure);
         }
         Ok(file.entries)
+    }
+
+    pub(crate) fn set_retention(&mut self, age: Option<u64>, max: Option<u64>) {
+        self.retention_age = age;
+        self.retention_max = max;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -206,11 +268,72 @@ impl ResultCache {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let lock_path = self.path.with_extension("lock");
+        let _lock = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => CacheWriteLock(lock_path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::diagnostics::warning(
+                    "result cache write contention: lock exists; skipping cache write",
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot lock result cache at {}", lock_path.display())
+                })
+            }
+        };
+        let expired = self.retention_age.is_some_and(|limit| {
+            fs::metadata(&self.path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > limit)
+        });
+        let mut entries = match if expired {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        } else {
+            fs::read_to_string(&self.path)
+        } {
+            Ok(content) => match self.accept(&content) {
+                Ok(entries) => entries,
+                Err(CacheRejection::IdentityMismatch) => {
+                    crate::diagnostics::warning("result cache write contention or identity changed: replacing outcomes for a different run");
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        for entry in &self.entries {
+            let matching = entries.iter_mut().find(|old| {
+                old.operator == entry.operator
+                    && old.file == entry.file
+                    && old.line == entry.line
+                    && old.original == entry.original
+                    && old.replacement == entry.replacement
+            });
+            if let Some(existing) = matching {
+                *existing = entry.clone();
+            } else {
+                entries.push(entry.clone());
+            }
+        }
+        if let Some(max) = self.retention_max {
+            let excess = entries
+                .len()
+                .saturating_sub(usize::try_from(max).unwrap_or(usize::MAX));
+            entries.drain(..excess);
+        }
         let json = serde_json::to_string_pretty(&CacheFile {
             version: RESULT_CACHE_VERSION,
             identity: self.identity.clone(),
-            entries_hash: hash_entries(&self.entries),
-            entries: self.entries.clone(),
+            entries_hash: hash_entries(&entries),
+            entries,
         })?;
         let temporary = self
             .path
@@ -266,7 +389,7 @@ mod tests {
             "workspace_source_hash": "w", "lockfile_hash": "absent",
             "toolchain_file_hash": "absent", "test_command": "cargo test -q",
             "rustc_version": null, "cargo_version": null, "packages": [],
-            "operator": null, "file": null, "function": null, "test_dir": null,
+            "operator": null, "file": [], "function": [], "test_dir": null,
             "exclude_globs": [], "shard": null, "changed_file": [],
             "diff_base": null, "changed_functions": false, "jobs": 1,
             "execution_env_hash": "e", "compile_timeout_seconds": 120,
@@ -293,6 +416,85 @@ mod tests {
             start_byte: 0,
             end_byte: 16,
         }
+    }
+
+    #[test]
+    fn cache_writer_child() {
+        let Some(path) = std::env::var_os("SORO_CACHE_TEST_CHILD_PATH") else {
+            return;
+        };
+        let line: usize = std::env::var("SORO_CACHE_TEST_CHILD_LINE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut cache, _) = ResultCache::open(Path::new(&path), identity("child")).unwrap();
+        cache.record(
+            &mutant(line),
+            if line == 3 {
+                Outcome::Killed
+            } else {
+                Outcome::Survived
+            },
+        );
+        cache.save().unwrap();
+    }
+
+    #[test]
+    fn separate_processes_preserve_entries_or_report_contention() {
+        let temp = TempCache::new();
+        fs::create_dir_all(&temp.0).unwrap();
+        let launch = |line: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "result_cache::tests::cache_writer_child",
+                    "--nocapture",
+                ])
+                .env("SORO_CACHE_TEST_CHILD_PATH", temp.path())
+                .env("SORO_CACHE_TEST_CHILD_LINE", line)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let a = launch("3");
+        let b = launch("5");
+        let a = a.wait_with_output().unwrap();
+        let b = b.wait_with_output().unwrap();
+        assert!(a.status.success() && b.status.success());
+        let warnings = format!(
+            "{}{}",
+            String::from_utf8_lossy(&a.stderr),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let (stored, rejected) = ResultCache::open(&temp.path(), identity("child")).unwrap();
+        assert_eq!(rejected, None);
+        assert!(
+            (stored.find(&mutant(3)).is_some() && stored.find(&mutant(5)).is_some())
+                || warnings.contains("contention"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn independently_opened_writers_preserve_distinct_outcomes() {
+        let temp = TempCache::new();
+        let (mut first, _) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        let (mut second, _) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        first.record(&mutant(3), Outcome::Killed);
+        second.record(&mutant(5), Outcome::Survived);
+        first.save().unwrap();
+        second.save().unwrap();
+        let (saved, rejected) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        assert_eq!(rejected, None);
+        assert!(matches!(
+            saved.find(&mutant(3)).unwrap().outcome,
+            Outcome::Killed
+        ));
+        assert!(matches!(
+            saved.find(&mutant(5)).unwrap().outcome,
+            Outcome::Survived
+        ));
     }
 
     fn saved(temp: &TempCache) -> ResultCache {
@@ -324,7 +526,7 @@ mod tests {
         let content = fs::read_to_string(temp.path()).unwrap();
         let file: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(file.as_object().unwrap().len(), 4);
-        assert_eq!(file["version"], 1);
+        assert_eq!(file["version"], 2);
         assert_eq!(file["identity"]["source_hash"], "s");
         assert!(file["entries_hash"].is_string());
         assert_eq!(
@@ -350,10 +552,13 @@ mod tests {
         for (content, expected) in [
             (
                 "{".to_owned(),
-                CacheRejection::Malformed { path: path.clone() },
+                CacheRejection::Corrupt {
+                    path: path.clone(),
+                    reason: "truncated cache file".to_owned(),
+                },
             ),
             (
-                valid.replace("\"version\": 1", "\"version\": 9"),
+                valid.replace("\"version\": 2", "\"version\": 9"),
                 CacheRejection::UnsupportedVersion {
                     version: 9,
                     path: path.clone(),

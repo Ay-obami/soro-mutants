@@ -61,7 +61,7 @@ Non-UTF-8 source and changes to output encoding are out of scope.
 ## Explicit local SDK re-exports (#98)
 
 Only public, explicit `pub use` declarations directly naming these SDK
-items are recognized inside the current parsed Rust file and inline modules:
+items are recognized inside the current parsed Rust file, inline modules, and unambiguous directly declared sibling module files:
 
 - `soroban_sdk::Address`, including `as` renames.
 - `soroban_sdk::Env`, including `as` renames.
@@ -85,8 +85,7 @@ also work, for example
 
 The following are **not** inferred: `pub use soroban_sdk::*`,
 `pub use third_party::Address as Account`, transitive imports through
-other crates, `mod other_file;` contents, macro expansion, and arbitrary
-`type` aliases. Module-scoped declarations do not leak into sibling modules.
+other crates, transitive cross-file re-export chains, `#[path]` module declarations, macro expansion, generic aliases, and unresolved `type` aliases. Direct non-generic aliases and finite chains rooted in explicitly qualified SDK types are recognized. If both `module.rs` and `module/mod.rs` exist, neither is inferred. Files outside the project root are not read. Module-scoped declarations do not leak into sibling modules.
 Unsupported forms are ignored rather than guessed; a simple name that was
 already supported by existing built-in recognizers is otherwise unchanged.
 

@@ -113,7 +113,9 @@ fn operators_json_is_versioned_and_stable() {
     assert!(first.stderr.is_empty());
 
     let value: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(value.as_object().unwrap().len(), 2);
+    assert!(value["tool_version"].is_string());
+    assert!(value["target_triple"].is_string());
+    assert!(value["build_revision"].is_null() || value["build_revision"].is_string());
     assert_eq!(value["schema_version"], 1);
     let operators = value["operators"].as_array().unwrap();
     assert!(!operators.is_empty());
