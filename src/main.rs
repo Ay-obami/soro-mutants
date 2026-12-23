@@ -1762,6 +1762,7 @@ struct SemanticVisitor<'a> {
     numeric_params: Vec<String>,
     env_params: Vec<String>,
     typed_event_structs: std::collections::HashSet<String>,
+    contracttype_enums: std::collections::HashMap<String, Vec<(String, String)>>,
     typed_event_topic_fields: std::collections::HashMap<String, std::collections::HashSet<String>>,
     auth_helpers: std::collections::HashMap<String, AuthHelper>,
     module_depth: usize,
@@ -1800,6 +1801,7 @@ impl<'a> SemanticVisitor<'a> {
             numeric_params: Vec::new(),
             env_params: Vec::new(),
             typed_event_structs: std::collections::HashSet::new(),
+            contracttype_enums: std::collections::HashMap::new(),
             typed_event_topic_fields: std::collections::HashMap::new(),
             auth_helpers: std::collections::HashMap::new(),
             module_depth: 0,
@@ -2357,6 +2359,66 @@ fn stored_authority_lookup(expr: &Expr, env_params: &[String]) -> Option<bool> {
     Some(turbofish_address)
 }
 
+
+/// `#[contracttype]` enums declared in this file: enum -> [(variant, shape)].
+/// Shape is "" for unit variants or comma-joined payload types for tuple
+/// variants; named-field variants are excluded (substitution would need
+/// field renames). Only same-shape variants are compatible (#289).
+fn contracttype_enums(
+    source: &str,
+    items: &[Item],
+) -> std::collections::HashMap<String, Vec<(String, String)>> {
+    fn walk(
+        source: &str,
+        items: &[Item],
+        out: &mut std::collections::HashMap<String, Vec<(String, String)>>,
+    ) {
+        for item in items {
+            match item {
+                Item::Enum(item)
+                    if item
+                        .attrs
+                        .iter()
+                        .any(|a| is_sdk_attribute(a, "contracttype")) =>
+                {
+                    let variants = item
+                        .variants
+                        .iter()
+                        .filter_map(|v| {
+                            let shape = match &v.fields {
+                                syn::Fields::Unit => String::new(),
+                                syn::Fields::Unnamed(fields) => fields
+                                    .unnamed
+                                    .iter()
+                                    .map(|f| {
+                                        source_for_span(source, f.ty.span())
+                                            .unwrap_or_default()
+                                            .split_whitespace()
+                                            .collect::<String>()
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                syn::Fields::Named(_) => return None,
+                            };
+                            Some((ident_unraw(&v.ident), shape))
+                        })
+                        .collect();
+                    out.insert(ident_unraw(&item.ident), variants);
+                }
+                Item::Mod(m) => {
+                    if let Some((_, inner)) = &m.content {
+                        walk(source, inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(source, items, &mut out);
+    out
+}
+
 impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         self.sdk_aliases = soroban_aliases(&node.items);
@@ -2407,6 +2469,7 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                     _ => None,
                 })
                 .collect();
+        self.contracttype_enums = contracttype_enums(self.source, &node.items);
         self.auth_helpers =
             node.items
                 .iter()
@@ -2873,6 +2936,56 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                         format!("{receiver}.{alternate}()"),
                         format!("use {alternate} storage instead of {original}"),
                     );
+                }
+            }
+        }
+
+
+        // STORAGE-002 (#289): substitute a compatible #[contracttype] enum
+        // variant used directly as a storage key.
+        if matches!(method_name.as_str(), "get" | "set" | "has" | "remove")
+            && is_soroban_storage_accessor(&node.receiver, &self.env_params)
+        {
+            if let Some(key) = node.args.first() {
+                let key_expr = match key {
+                    Expr::Reference(r) => r.expr.as_ref(),
+                    other => other,
+                };
+                let (path, has_payload) = match key_expr {
+                    Expr::Path(p) => (Some(&p.path), false),
+                    Expr::Call(c) => match c.func.as_ref() {
+                        Expr::Path(p) => (Some(&p.path), true),
+                        _ => (None, false),
+                    },
+                    _ => (None, false),
+                };
+                if let Some(path) = path {
+                    let segs: Vec<_> = path.segments.iter().collect();
+                    if segs.len() == 2 && segs[0].arguments.is_empty() {
+                        let enum_name = ident_unraw(&segs[0].ident);
+                        let variant = ident_unraw(&segs[1].ident);
+                        if let Some(variants) = self.contracttype_enums.get(&enum_name).cloned() {
+                            if let Some((_, shape)) =
+                                variants.iter().find(|(name, _)| *name == variant)
+                            {
+                                // Payload presence must match declared shape.
+                                if has_payload == !shape.is_empty() {
+                                    for (alt, alt_shape) in &variants {
+                                        if alt != &variant && alt_shape == shape {
+                                            self.push_mutant(
+                                                "STORAGE-002",
+                                                segs[1].ident.span(),
+                                                alt.clone(),
+                                                format!(
+                                                    "use storage key {enum_name}::{alt} instead of {enum_name}::{variant}"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11256,6 +11369,31 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "STORAGE-001"));
+    }
+
+
+    #[test]
+    fn storage_key_substitution_only_compatible_contracttype_variants() {
+        let mutants = mutations_for(
+            r#"
+            #[contracttype]
+            enum DataKey { Admin, Owner, Balance(Address), Allowance(Address), Count(u32) }
+            enum Lookalike { Admin, Owner }
+            fn write(env: Env, user: Address, value: u32) {
+                env.storage().instance().set(&DataKey::Admin, &value);
+                env.storage().persistent().set(&DataKey::Balance(user.clone()), &value);
+                env.storage().persistent().set(&DataKey::Count(1), &value);
+                env.storage().instance().set(&Lookalike::Admin, &value);
+                cache.storage().instance().set(&DataKey::Admin, &value);
+            }
+            "#,
+        );
+        let found: Vec<_> = mutants.iter().filter(|m| m.operator == "STORAGE-002").collect();
+        // Admin->Owner, Balance->Allowance; Count has no u32 sibling,
+        // Lookalike is not #[contracttype], cache is not an Env accessor.
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|m| m.original == "Admin" && m.replacement == "Owner"));
+        assert!(found.iter().any(|m| m.original == "Balance" && m.replacement == "Allowance"));
     }
 
     #[test]
