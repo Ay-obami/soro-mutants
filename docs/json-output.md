@@ -6,7 +6,8 @@ independent of the package version. Text output is unchanged.
 
 `list` returns `{"schema_version": 1, "mutants": [...]}` and, when any of `--operator`, `--file`, `--function`, `--shard`, or `--sample` is active, an additive `metadata` object containing the selected filters. Each mutant retains
 `id`, `operator`, `file`, `function` (a string or null), `span` (`line`, `column`,
-`end_line`, `end_column`), `original`, `replacement`, and `description`.
+`end_line`, `end_column`), `original`, `replacement`, and `description`, plus the
+additive `replay_fingerprint` accepted by [`--fingerprint`](mutant-replay.md).
 Internal byte offsets are not serialized.
 
 `test` returns `{"schema_version": 1, "results": [...], "metadata": {...}}`. Each result contains
@@ -77,6 +78,7 @@ To enable robust client-side deserialization, the following field guarantees app
 | `mutant.operator` | Mutant object | Required | String | Non-empty operator code (e.g. `"AUTH-001"`). Never `null`. |
 | `mutant.file` | Mutant object | Required | String | Project-relative file path using forward slashes. Never `null`. |
 | `mutant.function` | Mutant object | Required | String or `null` | Name of enclosing function if discovered; `null` if the mutant is at module or const scope. |
+| `mutant.replay_fingerprint` | Mutant object | Optional | String | 16 lowercase hex digits. Line-independent; identical edits share a value. Absent in reports from older versions. |
 | `mutant.span.line` | Mutant object | Required | Integer | 1-based start line. Never `null`. |
 | `mutant.span.column` | Mutant object | Required | Integer | 1-based start column. Never `null`. |
 | `mutant.original` | Mutant object | Required | String | Original source code snippet replaced. Never `null`. |

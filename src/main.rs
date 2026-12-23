@@ -27,6 +27,7 @@ use clap::builder::{PossibleValue, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
+use command::TestCommand;
 use globset::{GlobSet, GlobSetBuilder};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
@@ -223,6 +224,9 @@ enum Commands {
         /// With --diff-base, select only functions intersecting changed lines.
         #[arg(long, requires = "diff_base")]
         changed_functions: bool,
+        /// Select the one mutant with this replay_fingerprint from `list --json`; fails on no or several matches.
+        #[arg(long, value_name = "HEX", value_parser = parse_replay_fingerprint, conflicts_with_all = ["shard", "sample"])]
+        fingerprint: Option<String>,
         /// Emit machine-readable JSON on stdout.
         #[arg(long)]
         json: bool,
@@ -375,6 +379,9 @@ enum Commands {
         /// With --diff-base, select only functions intersecting changed lines.
         #[arg(long, requires = "diff_base")]
         changed_functions: bool,
+        /// Select the one mutant with this replay_fingerprint from `list --json`; fails on no or several matches.
+        #[arg(long, value_name = "HEX", value_parser = parse_replay_fingerprint, conflicts_with_all = ["shard", "sample"])]
+        fingerprint: Option<String>,
         /// Run the configured test command from this directory relative to PATH.
         #[arg(long)]
         test_dir: Option<PathBuf>,
@@ -387,6 +394,17 @@ enum Commands {
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
+        /// Run this program directly, without Bash, for the baseline and each mutant (instead of --test-command).
+        #[arg(long, value_name = "PROGRAM", conflicts_with_all = ["test_command", "runner"])]
+        test_program: Option<String>,
+        /// One literal argument for --test-program (repeatable, in order); never split or expanded.
+        #[arg(
+            long,
+            value_name = "ARG",
+            requires = "test_program",
+            allow_hyphen_values = true
+        )]
+        test_arg: Vec<String>,
         /// Run tests using cargo test (default) or an installed cargo-nextest.
         #[arg(long, value_enum, default_value_t = Runner::CargoTest)]
         runner: Runner,
@@ -753,6 +771,9 @@ struct Mutant {
     original: String,
     replacement: String,
     description: String,
+    /// Line-independent identity accepted by `--fingerprint`; see [`replay_fingerprint`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    replay_fingerprint: String,
     #[serde(skip)]
     start_byte: usize,
     #[serde(skip)]
@@ -915,7 +936,7 @@ impl RunMetadata {
         Self {
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
-            test_command: redact_environment_secrets(test_command),
+            test_command: test_command.to_owned(),
             compile_timeout_seconds: timeouts.compile,
             test_timeout_seconds: timeouts.test,
             operator_filter: operator_filter.map(str::to_owned),
@@ -2005,6 +2026,14 @@ impl<'a> SemanticVisitor<'a> {
 
         self.mutants.push(Mutant {
             id: String::new(),
+            replay_fingerprint: replay_fingerprint(
+                operator,
+                &self.file,
+                self.current_function.as_deref(),
+                self.source,
+                start..end,
+                &replacement,
+            ),
             operator: operator.to_string(),
             file: self.file.clone(),
             function: self.current_function.clone(),
@@ -2071,6 +2100,14 @@ impl<'a> SemanticVisitor<'a> {
         let method = ident_unraw(&node.method);
         self.mutants.push(Mutant {
             id: String::new(),
+            replay_fingerprint: replay_fingerprint(
+                "TOKEN-002",
+                &self.file,
+                self.current_function.as_deref(),
+                self.source,
+                first_start..second_end,
+                &replacement,
+            ),
             operator: "TOKEN-002".to_owned(),
             file: self.file.clone(),
             function: self.current_function.clone(),
@@ -3271,6 +3308,7 @@ fn run() -> Result<()> {
             changed_file,
             diff_base,
             changed_functions,
+            fingerprint,
             json,
             count_only,
             explain_skipped,
@@ -3347,6 +3385,7 @@ fn run() -> Result<()> {
                     diff_base.as_deref(),
                     changed_functions,
                 )?;
+                let mutants = select_fingerprint(mutants, fingerprint.as_deref())?;
                 let (mutants, sampling) = select_sample(mutants, sample);
                 let after_changed = mutants.len();
                 let mutants = select_shard(mutants, shard);
@@ -3482,10 +3521,13 @@ fn run() -> Result<()> {
             changed_file,
             diff_base,
             changed_functions,
+            fingerprint,
             test_dir,
             target_dir,
             scratch_dir,
             test_command,
+            test_program,
+            test_arg,
             runner,
             timeout,
             compile_timeout,
@@ -3537,18 +3579,24 @@ fn run() -> Result<()> {
                 "--timeout"
             };
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
-            let mut test_command = resolve_runner_command(runner, &test_command)?;
-            if !package.is_empty() {
-                // #183: validate package names before they become shell words.
-                let package_words = command::package_words(&package)?;
-                if runner == Runner::Nextest && test_command == "cargo nextest run" {
-                    test_command = format!("cargo nextest run {package_words}");
-                } else if runner == Runner::CargoTest && test_command == "cargo test -q" {
-                    test_command = format!("cargo test -q {package_words}");
+            let test_command = if let Some(program) = test_program {
+                TestCommand::argv(program, test_arg)?
+            } else {
+                let mut test_command = resolve_runner_command(runner, &test_command)?;
+                if !package.is_empty() {
+                    // #183: validate package names before they become shell words.
+                    let package_words = command::package_words(&package)?;
+                    if runner == Runner::Nextest && test_command == "cargo nextest run" {
+                        test_command = format!("cargo nextest run {package_words}");
+                    } else if runner == Runner::CargoTest && test_command == "cargo test -q" {
+                        test_command = format!("cargo test -q {package_words}");
+                    }
                 }
-            }
+                TestCommand::Shell(test_command)
+            };
+            let shown_command = test_command.render(redact_environment_secrets);
             let mut metadata =
-                RunMetadata::capture(&test_command, timeouts, None, &file, &function, shard);
+                RunMetadata::capture(&shown_command, timeouts, None, &file, &function, shard);
             metadata.operator_filter = single_selector(&operator);
             metadata.operator_filters = operator.clone();
             metadata.excluded_operators = exclude_operator.clone();
@@ -3614,6 +3662,7 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
+            let mutants = select_fingerprint(mutants, fingerprint.as_deref())?;
             let (mutants, sampling) = select_sample(mutants, sample);
             let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
@@ -3708,7 +3757,7 @@ fn run() -> Result<()> {
             let current_identity = CacheIdentity {
                 workspace_root: root.clone(),
                 source_hash: source_hash.clone(),
-                test_command: test_command.clone(),
+                test_command: test_command.identity(),
                 rustc_version: tool_version("rustc"),
                 cargo_version: tool_version("cargo"),
                 packages: package.clone(),
@@ -3720,7 +3769,7 @@ fn run() -> Result<()> {
                 workspace_source_hash,
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
-                test_command: test_command.clone(),
+                test_command: test_command.identity(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
                 packages: package.clone(),
@@ -3743,6 +3792,7 @@ fn run() -> Result<()> {
                     .collect(),
                 diff_base: diff_base.clone(),
                 changed_functions,
+                fingerprint,
                 jobs: usize::from(jobs),
                 scratch_dir: scratch_dir
                     .as_ref()
@@ -3803,11 +3853,7 @@ fn run() -> Result<()> {
             let text_progress =
                 !json && !markdown && !html && !sarif && !csv && !junit && !no_progress;
             if text_progress {
-                writeln!(
-                    report,
-                    "Baseline: {}",
-                    redact_environment_secrets(&test_command)
-                )?;
+                writeln!(report, "Baseline: {}", shown_command)?;
             }
             let baseline_started = Instant::now();
             let baseline_execution = run_process_detailed(
@@ -3831,7 +3877,7 @@ fn run() -> Result<()> {
                         "baseline tests failed ({}) in {} using `{}`; mutation results were not created",
                         kind.label(),
                         test_cwd.display(),
-                        redact_environment_secrets(&test_command)
+                        shown_command
                     );
                     let stdout = one_line_excerpt(&baseline_execution.stdout);
                     let stderr = one_line_excerpt(&baseline_execution.stderr);
@@ -3852,7 +3898,7 @@ fn run() -> Result<()> {
                         timeouts.test,
                         baseline_timeout_source,
                         test_cwd.display(),
-                        redact_environment_secrets(&test_command)
+                        shown_command
                     ))
                     .into());
                 }
@@ -5553,10 +5599,16 @@ fn load_project_config(path: &Path) -> Result<ProjectConfig> {
 /// True when the command line already sets one of these flags (long form,
 /// `--flag=value`, or a short flag with an attached value). Stops at `--`.
 fn cli_sets_flag(args: &[OsString], long: &str, short: Option<char>) -> bool {
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let arg = arg.to_string_lossy();
         if arg == "--" {
             break;
+        }
+        if arg == "--test-arg" {
+            // The next word is a literal argument for the test program.
+            args.next();
+            continue;
         }
         if arg == long || arg.starts_with(&format!("{long}=")) {
             return true;
@@ -5615,11 +5667,14 @@ impl ProjectConfig {
             self.function.iter().map(String::as_str).collect(),
         );
         if is_test {
-            add(
-                "--runner",
-                None,
-                self.runner.iter().map(String::as_str).collect(),
-            );
+            // A direct --test-program replaces the runner, as any explicit flag would.
+            if !cli_sets_flag(cli_args, "--test-program", None) {
+                add(
+                    "--runner",
+                    None,
+                    self.runner.iter().map(String::as_str).collect(),
+                );
+            }
             add(
                 "--timeout",
                 None,
@@ -5746,19 +5801,16 @@ fn filter_changed_mutants(
         if base.starts_with('-') || base.is_empty() {
             bail!("invalid Git diff base revision");
         }
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let output = git_command(&root)
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .context("cannot locate Git repository")?;
         if !output.status.success() {
             bail!("cannot read Git repository metadata for --diff-base");
         }
-        let top = PathBuf::from(String::from_utf8(output.stdout)?.trim()).canonicalize()?;
-        let diff = Command::new("git")
-            .arg("-C")
-            .arg(&top)
+        let top = String::from_utf8(output.stdout)?;
+        let top = PathBuf::from(top.trim_end_matches(['\r', '\n'])).canonicalize()?;
+        let diff = git_command(&top)
             .args([
                 "diff",
                 "--no-ext-diff",
@@ -5908,20 +5960,57 @@ impl<'ast> Visit<'ast> for ChangedFunctionCollector {
     }
 }
 
+/// A read-only `git` invocation for the repository that contains `dir`.
+///
+/// Git hooks and some worktree tools export `GIT_DIR` and related variables,
+/// which override `-C` and would resolve another repository or a wrong top
+/// level. Index refreshes and the fsmonitor hook are turned off so that reading
+/// a diff never writes to repository metadata.
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "diff.autoRefreshIndex=false"])
+        .args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
+        .arg(dir);
+    command
+}
+
 fn changed_line_ranges(
     root: &Path,
     git_top: &Path,
     base: &str,
 ) -> Result<std::collections::BTreeMap<String, Vec<(usize, usize)>>> {
-    use std::collections::BTreeMap;
-    let diff = Command::new("git")
-        .args(["-c", "core.quotePath=false", "-C"])
-        .arg(git_top)
+    let diff = git_command(git_top)
+        .args(["-c", "core.quotePath=false"])
         .args([
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
-            "--no-renames",
+            // Same rename detection as the file list, so a renamed file reports
+            // only its edited lines instead of looking entirely new.
+            "--find-renames",
+            "--diff-filter=ACMR",
+            "--submodule=short",
+            // Pin the format against diff.noprefix, diff.mnemonicPrefix, and
+            // diff.interHunkContext in the user's configuration.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--inter-hunk-context=0",
             "--unified=0",
         ])
         .arg(base)
@@ -5934,35 +6023,60 @@ fn changed_line_ranges(
             String::from_utf8_lossy(&diff.stderr).trim()
         );
     }
-    let mut ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut current = None;
-    for line in String::from_utf8_lossy(&diff.stdout).lines() {
-        if let Some(name) = line.strip_prefix("+++ b/") {
-            current = git_top
-                .join(name)
-                .strip_prefix(root)
-                .ok()
-                .map(|path| path.to_string_lossy().replace('\\', "/"));
+    let ranges = parse_changed_lines(&String::from_utf8_lossy(&diff.stdout));
+    Ok(ranges
+        .into_iter()
+        .filter_map(|(name, lines)| {
+            let path = git_top.join(name);
+            let relative = path.strip_prefix(root).ok()?;
+            Some((relative.to_string_lossy().replace('\\', "/"), lines))
+        })
+        .collect())
+}
+
+/// Changed line ranges on the new side of a `--unified=0` patch, by path.
+///
+/// A file without usable line information has no entry, and the caller then
+/// keeps file-level selection: a pure rename, a binary diff, or a name Git
+/// still quotes. Hunk bodies are skipped by their declared length, so source
+/// text that looks like a patch header is never read as one.
+fn parse_changed_lines(patch: &str) -> std::collections::BTreeMap<String, Vec<(usize, usize)>> {
+    let mut ranges = std::collections::BTreeMap::<String, Vec<(usize, usize)>>::new();
+    let mut current: Option<String> = None;
+    let mut body_lines = 0usize;
+    for line in patch.lines() {
+        if body_lines > 0 {
+            // "\ No newline at end of file" is not counted in the hunk header.
+            if !line.starts_with('\\') {
+                body_lines -= 1;
+            }
+        } else if line.starts_with("diff --git ") {
+            current = None;
+        } else if let Some(name) = line.strip_prefix("+++ b/") {
+            // Git ends a name that contains spaces with a tab.
+            current = Some(name.strip_suffix('\t').unwrap_or(name).to_owned());
         } else if let Some(hunk) = line.strip_prefix("@@ ") {
-            let Some(path) = current.as_ref() else {
+            let mut sides = hunk.split_whitespace();
+            let old = sides.next().and_then(|side| parse_hunk_side(side, '-'));
+            let new = sides.next().and_then(|side| parse_hunk_side(side, '+'));
+            let (Some((_, old_count)), Some((start, count))) = (old, new) else {
                 continue;
             };
-            let Some(new_lines) = hunk.split_whitespace().find(|part| part.starts_with('+')) else {
-                continue;
-            };
-            let mut parts = new_lines.trim_start_matches('+').split(',');
-            let Ok(start) = parts.next().unwrap_or("").parse::<usize>() else {
-                continue;
-            };
-            let count = parts
-                .next()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(1);
-            let end = start.saturating_add(count.saturating_sub(1));
-            ranges.entry(path.clone()).or_default().push((start, end));
+            body_lines = old_count.saturating_add(count);
+            if let Some(path) = &current {
+                let end = start.saturating_add(count.saturating_sub(1));
+                ranges.entry(path.clone()).or_default().push((start, end));
+            }
         }
     }
-    Ok(ranges)
+    ranges
+}
+
+/// Parse `-START[,COUNT]` or `+START[,COUNT]` from a hunk header.
+fn parse_hunk_side(side: &str, sign: char) -> Option<(usize, usize)> {
+    let side = side.strip_prefix(sign)?;
+    let (start, count) = side.split_once(',').unwrap_or((side, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -7925,7 +8039,7 @@ fn clean_generated_state(
 
 struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
-    test_command: &'a str,
+    test_command: &'a TestCommand,
     timeouts: Timeouts,
     /// The user's `--target-dir`, if any; Soro Mutants derives its caches from it.
     target_dir: Option<&'a Path>,
@@ -8102,7 +8216,7 @@ fn execute_mutant(
     root: &Path,
     mutant: &Mutant,
     test_dir: Option<&Path>,
-    test_command: &str,
+    test_command: &TestCommand,
     timeouts: Timeouts,
     scratch: &Path,
     scratch_root: &Path,
@@ -8127,7 +8241,7 @@ fn execute_mutant(
             .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut compile_ms = None;
-        if let Some(compile_command) = compile_command_for(test_command) {
+        if let Some(compile_command) = compile_gate_for(test_command) {
             let compile_started = Instant::now();
             let compile_result =
                 run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
@@ -8302,6 +8416,17 @@ fn ensure_nextest_available() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The command that builds the tests without running them, when it is known.
+fn compile_gate_for(test_command: &TestCommand) -> Option<TestCommand> {
+    match test_command {
+        TestCommand::Shell(line) => compile_command_for(line).map(TestCommand::Shell),
+        TestCommand::Argv { program, args } => Some(TestCommand::Argv {
+            program: program.clone(),
+            args: command::cargo_no_run_args(program, args)?,
+        }),
+    }
 }
 
 fn compile_command_for(test_command: &str) -> Option<String> {
@@ -8491,17 +8616,14 @@ fn terminate_process_tree(child: &mut Child) -> io::Result<()> {
 
 fn run_process_detailed(
     cwd: &Path,
-    command: &str,
+    command: &TestCommand,
     timeout_seconds: u64,
     target_dir: &Path,
 ) -> Result<ProcessExecution> {
-    command::validate_shell_command(command, "test command")?;
+    let mut command_builder = command.process(cwd)?;
     fs::create_dir_all(target_dir)?;
 
-    let mut command_builder = Command::new("bash");
     command_builder
-        .arg("-lc")
-        .arg(command)
         .current_dir(cwd)
         .env("CARGO_TARGET_DIR", target_dir)
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -8567,7 +8689,7 @@ fn run_process_detailed(
 
 fn run_process(
     cwd: &Path,
-    command: &str,
+    command: &TestCommand,
     timeout_seconds: u64,
     target_dir: &Path,
 ) -> Result<ProcessResult> {
@@ -8582,7 +8704,7 @@ fn run_process(
             "test process launch failed ({}) in {} for `{}`",
             kind.label(),
             cwd.display(),
-            redact_environment_secrets(command)
+            command.render(redact_environment_secrets)
         );
     }
     Ok(execution.result)
@@ -8741,6 +8863,78 @@ fn mutant_fingerprint(mutant: &Mutant) -> String {
     hasher.write_str(&mutant.original);
     hasher.write_str(&mutant.replacement);
     hasher.hex()
+}
+
+/// Identity of one edit that survives unrelated source changes.
+///
+/// Unlike [`mutant_fingerprint`], it contains no line, column, or ID. It covers
+/// the operator, file, enclosing function, replacement, and the source lines the
+/// edit touches, with whitespace runs collapsed so re-indenting does not matter.
+/// Two identical edits share a fingerprint on purpose: an ordinal would silently
+/// point at a different edit once another copy is added above it.
+fn replay_fingerprint(
+    operator: &str,
+    file: &Path,
+    function: Option<&str>,
+    source: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+) -> String {
+    let line_start = source[..range.start].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = source[range.end..]
+        .find('\n')
+        .map_or(source.len(), |at| range.end + at);
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut hasher = DeterministicHasher::new();
+    hasher.write_str(operator);
+    hasher.write_str(&normalized_report_path(file));
+    hasher.write_str(function.unwrap_or_default());
+    hasher.write_str(&collapse(&source[line_start..range.start]));
+    hasher.write_str(&collapse(&source[range.clone()]));
+    hasher.write_str(&collapse(&source[range.end..line_end]));
+    hasher.write_str(&collapse(replacement));
+    hasher.hex()
+}
+
+fn parse_replay_fingerprint(value: &str) -> std::result::Result<String, String> {
+    if value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(
+            "expected the 16 hexadecimal digits of a replay_fingerprint from `list --json`"
+                .to_owned(),
+        )
+    }
+}
+
+/// Keep exactly the mutant named by `--fingerprint`. No match and more than one
+/// match are errors, so a replay never runs a different edit or nothing at all.
+fn select_fingerprint(mutants: Vec<Mutant>, fingerprint: Option<&str>) -> Result<Vec<Mutant>> {
+    let Some(fingerprint) = fingerprint else {
+        return Ok(mutants);
+    };
+    let considered = mutants.len();
+    let matching: Vec<Mutant> = mutants
+        .into_iter()
+        .filter(|mutant| mutant.replay_fingerprint == fingerprint)
+        .collect();
+    match matching.len() {
+        0 => bail!(
+            "no mutant matches --fingerprint {fingerprint} ({considered} mutant(s) considered); the edited line, function, or file may have changed, or another filter excludes it"
+        ),
+        1 => Ok(matching),
+        count => {
+            let locations = matching
+                .iter()
+                .map(|mutant| format!("{} {}", mutant.id, mutant_location(mutant)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "ambiguous --fingerprint {fingerprint}: {count} identical edits match ({locations}); make the source lines distinct to replay one of them"
+            )
+        }
+    }
 }
 
 fn sorted_results(results: &[MutantResult]) -> Vec<&MutantResult> {
@@ -9939,6 +10133,30 @@ mod tests {
     }
 
     #[test]
+    fn changed_lines_ignore_header_lookalikes_binaries_and_quoted_names() {
+        let patch = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n+++ b/src/a.rs\n",
+            "@@ -3 +3,2 @@ fn a() {\n-old\n\\ No newline at end of file\n",
+            // An added source line whose text is `++ b/src/fake.rs`.
+            "+++ b/src/fake.rs\n+new\n",
+            "@@ -9,0 +11 @@\n+x\n",
+            "diff --git a/src/logo.rs b/src/logo.rs\n",
+            "Binary files a/src/logo.rs and b/src/logo.rs differ\n",
+            "diff --git a/src/old.rs b/src/moved.rs\n",
+            "similarity index 100%\nrename from src/old.rs\nrename to src/moved.rs\n",
+            "diff --git \"a/src/q\\\".rs\" \"b/src/q\\\".rs\"\n",
+            "--- \"a/src/q\\\".rs\"\n+++ \"b/src/q\\\".rs\"\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/my dir/b.rs b/my dir/b.rs\n",
+            "--- a/my dir/b.rs\t\n+++ b/my dir/b.rs\t\n@@ -7 +7 @@\n-a\n+b\n",
+        );
+        let ranges = parse_changed_lines(patch);
+        assert_eq!(ranges.len(), 2, "{ranges:?}");
+        assert_eq!(ranges["src/a.rs"], [(3, 4), (11, 11)]);
+        assert_eq!(ranges["my dir/b.rs"], [(7, 7)]);
+    }
+
+    #[test]
     fn nextest_runner_builds_its_command_and_compilation_gate() {
         let command = resolve_runner_command(Runner::Nextest, "cargo test -q").unwrap();
         assert_eq!(command, "cargo nextest run");
@@ -9975,6 +10193,7 @@ mod tests {
         let marker = "{ 1 }";
         let start_byte = source.find(marker).unwrap() + 2;
         let mutant = Mutant {
+            replay_fingerprint: String::new(),
             id: "M-CLEANUP".into(),
             operator: "TEST".into(),
             file: PathBuf::from("src/lib.rs"),
@@ -10005,7 +10224,7 @@ mod tests {
             &root,
             &mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -10034,7 +10253,7 @@ mod tests {
             &root,
             &mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -10124,6 +10343,7 @@ mod tests {
             original: "user.require_auth()".into(),
             replacement: "()".into(),
             description: "remove user.require_auth()".into(),
+            replay_fingerprint: String::new(),
             start_byte: 35,
             end_byte: 54,
         }
@@ -10308,6 +10528,7 @@ mod tests {
                 original: original.into(),
                 replacement: "()".into(),
                 description: "remove <auth> & \"verify\"\t'it'\x0b".into(),
+                replay_fingerprint: String::new(),
                 start_byte: 0,
                 end_byte: 0,
             },
@@ -12103,7 +12324,7 @@ mod tests {
             &root,
             mutant,
             None,
-            "cargo test -q",
+            &TestCommand::Shell("cargo test -q".to_owned()),
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
@@ -12278,7 +12499,7 @@ mod tests {
                 &mutants,
                 &ExecutionSettings {
                     test_dir: None,
-                    test_command: "cargo test -q",
+                    test_command: &TestCommand::Shell("cargo test -q".to_owned()),
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),

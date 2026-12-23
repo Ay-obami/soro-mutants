@@ -12,7 +12,7 @@ fingerprint,id,operator,file,line,column,end_line,end_column,location,function,o
 
 | Column | Description |
 | --- | --- |
-| `fingerprint` | Deterministic 16-character lowercase hex FNV-1a hash of operator, normalized path, span, original snippet, and replacement snippet (independent of sequential `id`). |
+| `fingerprint` | Position-dependent; not the value `--fingerprint` takes (see [mutant replay](mutant-replay.md)). Deterministic 16-character lowercase hex FNV-1a hash of operator, normalized path, span, original snippet, and replacement snippet (independent of sequential `id`). |
 | `id` | Sequential mutant ID (e.g. `M0001`). |
 | `operator` | Semantic operator ID (e.g. `AUTH-001`). |
 | `file` | Project-relative path using forward slashes. |

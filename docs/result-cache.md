@@ -34,7 +34,7 @@ match the current run. These are the complete inputs to the key:
 | `workspace_source_hash` | Content hash of the entire workspace, including path dependencies outside `--package` selection |
 | `lockfile_hash` | Direct hash of `Cargo.lock`; dependency resolution must be identical |
 | `toolchain_file_hash` | Hash of `rust-toolchain.toml` or `rust-toolchain`, if present |
-| `test_command` | Resolved runner command (after `--runner` and `--package` normalization), including all arguments |
+| `test_command` | Resolved runner command (after `--runner` and `--package` normalization), including all arguments; `--test-program` runs use their exact argument list |
 | `rustc_version` | Toolchain identity reported by `rustc --version` |
 | `cargo_version` | Cargo identity reported by `cargo --version` |
 | `packages` | `--package` selection |
@@ -45,6 +45,7 @@ match the current run. These are the complete inputs to the key:
 | `shard` | `--shard INDEX/TOTAL` selection |
 | `sample` | `--sample` and `--sample-seed` selection |
 | `changed_file`, `diff_base`, `changed_functions` | Changed-selection configuration |
+| `fingerprint` | `--fingerprint` replay selection |
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |

@@ -8,10 +8,12 @@
 //!   into a shell string must be single, inert words;
 //! - every string handed to `bash -lc` must be free of NUL and control bytes
 //!   that could truncate or reinterpret the command;
+//! - `--test-program` / `--test-arg` never reach a shell: each value is passed
+//!   to the operating system as one literal argument;
 //! - no validation path may panic, and every rejection is a structured,
 //!   deterministic error that names the offending field and value.
 
-use std::fmt;
+use std::{ffi::OsStr, fmt, path::Path, process::Command};
 
 /// Maximum accepted length of a single shell word (e.g. a Cargo package name).
 pub const MAX_SHELL_WORD_BYTES: usize = 256;
@@ -144,6 +146,99 @@ pub fn validate_shell_command(
     Ok(())
 }
 
+/// How the baseline and every mutant run their tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestCommand {
+    /// A command line evaluated by `bash -lc`.
+    Shell(String),
+    /// A program started directly with literal arguments.
+    Argv { program: String, args: Vec<String> },
+}
+
+impl TestCommand {
+    pub fn argv(program: String, args: Vec<String>) -> Result<Self, CommandConstructionError> {
+        for (value, field) in std::iter::once((&program, "--test-program"))
+            .chain(args.iter().map(|arg| (arg, "--test-arg")))
+        {
+            if value.contains('\0') {
+                return Err(CommandConstructionError::NulByte { field });
+            }
+        }
+        if program.is_empty() {
+            return Err(CommandConstructionError::Empty {
+                field: "--test-program",
+            });
+        }
+        Ok(Self::Argv { program, args })
+    }
+
+    /// Text for reports and messages, with `redact` applied to every value.
+    /// Argument vectors are shown as a JSON array, so word boundaries and
+    /// special characters stay visible.
+    pub fn render(&self, redact: impl Fn(&str) -> String) -> String {
+        match self {
+            Self::Shell(line) => redact(line),
+            Self::Argv { program, args } => {
+                let words: Vec<String> = std::iter::once(program)
+                    .chain(args)
+                    .map(|word| redact(word))
+                    .collect();
+                format!("argv {}", serde_json::Value::from(words))
+            }
+        }
+    }
+
+    /// Exact text used to compare runs for `--resume` and the result cache.
+    pub fn identity(&self) -> String {
+        self.render(str::to_owned)
+    }
+
+    /// A process for this command. The caller sets the working directory to
+    /// `cwd`; a relative program path is resolved against it here because the
+    /// platforms disagree on whether that happens before or after the change.
+    pub fn process(&self, cwd: &Path) -> Result<Command, CommandConstructionError> {
+        match self {
+            Self::Shell(line) => {
+                validate_shell_command(line, "test command")?;
+                let mut command = Command::new("bash");
+                command.arg("-lc").arg(line);
+                Ok(command)
+            }
+            Self::Argv { program, args } => {
+                let path = Path::new(program);
+                let mut command = if path.components().count() > 1 {
+                    Command::new(cwd.join(path))
+                } else {
+                    Command::new(program)
+                };
+                command.args(args);
+                Ok(command)
+            }
+        }
+    }
+}
+
+/// Arguments that make a direct `cargo test` or `cargo nextest run` build its
+/// tests without running them, or `None` when the program is something else.
+pub fn cargo_no_run_args(program: &str, args: &[String]) -> Option<Vec<String>> {
+    if Path::new(program).file_stem() != Some(OsStr::new("cargo")) {
+        return None;
+    }
+    let first = usize::from(args.first().is_some_and(|arg| arg.starts_with('+')));
+    let words: Vec<&str> = args[first..].iter().map(String::as_str).collect();
+    let insert_at = match words.as_slice() {
+        ["test" | "t", ..] => first + 1,
+        ["nextest", "run", ..] => first + 2,
+        _ => return None,
+    };
+    let mut args = args.to_vec();
+    let own_args = args.iter().take_while(|arg| *arg != "--");
+    if !own_args.into_iter().any(|arg| arg == "--no-run") {
+        args.insert(insert_at, "--no-run".to_owned());
+    }
+    Some(args)
+}
+
 /// Build the `-p <package>` fragment used by the default test commands.
 /// Each package name is validated before it becomes part of a shell string.
 pub fn package_words(packages: &[String]) -> Result<String, CommandConstructionError> {
@@ -243,6 +338,32 @@ mod tests {
             validate_shell_command("", FIELD),
             Err(CommandConstructionError::Empty { field: FIELD })
         );
+    }
+
+    #[test]
+    fn direct_cargo_commands_get_a_compile_gate() {
+        let gate = |program: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            cargo_no_run_args(program, &args).map(|args| args.join("|"))
+        };
+        assert_eq!(
+            gate("cargo", &["test", "-q", "--", "--no-run"]).as_deref(),
+            Some("test|--no-run|-q|--|--no-run")
+        );
+        assert_eq!(
+            gate("/opt/bin/cargo", &["+1.91.0", "test"]).as_deref(),
+            Some("+1.91.0|test|--no-run")
+        );
+        assert_eq!(
+            gate("cargo", &["nextest", "run", "-p", "pool"]).as_deref(),
+            Some("nextest|run|--no-run|-p|pool")
+        );
+        assert_eq!(
+            gate("cargo", &["test", "--no-run"]).as_deref(),
+            Some("test|--no-run")
+        );
+        assert_eq!(gate("cargo", &["build"]), None);
+        assert_eq!(gate("./run-tests", &["test"]), None);
     }
 
     #[test]

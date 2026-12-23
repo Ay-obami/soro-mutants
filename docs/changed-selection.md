@@ -24,9 +24,26 @@ cargo soro-mutants test . --diff-base HEAD~1 --changed-functions
 
 `--diff-base` uses Git's tracked-file diff, including staged changes, changed tracked files, and detected renames. For renames, the **new destination path** is selected. Git-staged added files are included; **untracked files must first be added to Git** or passed via `--changed-file`. Deleted files do not contain source mutants and are ignored. Files outside the selected project subdirectory are ignored.
 
+### Renames and binary diffs
+
+| Change | `--diff-base` | with `--changed-functions` |
+| --- | --- | --- |
+| Rename with edits | whole file, under its new path | only functions containing edited lines |
+| Pure rename | whole file, under its new path | whole file: there are no changed lines to narrow by |
+| Rust file Git treats as binary (for example `*.rs binary` in `.gitattributes`) | whole file | whole file: Git reports no line numbers |
+| Other binary files | ignored | ignored |
+
+A rename whose content changed too much for Git's default similarity threshold is an added file, so all of its lines count as changed. User settings such as `diff.noprefix`, `diff.renames`, and `diff.interHunkContext` do not affect selection.
+
+### Worktrees and nested repositories
+
+`PATH` may be a package below the repository root, a linked `git worktree`, or a repository nested inside another one. The innermost repository or worktree that contains `PATH` is used, and its repository-relative paths are mapped to `PATH`. Changes in another worktree, or in a repository nested below `PATH`, are not seen.
+
+`GIT_DIR`, `GIT_WORK_TREE`, and related variables, which Git exports to hooks, are ignored so that `PATH` alone decides the repository. Selection only reads from Git: it does not refresh the index or write other repository metadata.
+
 With `--changed-functions`, the tool compares zero-context Git diff hunks with parsed Rust function spans and selects all mutants in affected functions, not just mutations located on edited lines. The option requires `--diff-base` and cannot be combined with `--changed-file`.
 
-Function spans may be ambiguous (for example, unusual quoted Git patch paths, deleted-only hunks, or malformed Rust). For those files the tool conservatively retains **file-level selection** rather than missing potential mutants. Edits outside all recognized functions likewise retain file-level selection.
+Function spans may be ambiguous (for example, unusual quoted Git patch paths, binary diffs, deleted-only hunks, or malformed Rust). For those files the tool conservatively retains **file-level selection** rather than missing potential mutants. Edits outside all recognized functions likewise retain file-level selection.
 
 ## Requirements and scope
 

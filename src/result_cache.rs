@@ -44,6 +44,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) changed_file: Vec<String>,
     pub(crate) diff_base: Option<String>,
     pub(crate) changed_functions: bool,
+    #[serde(default)]
+    pub(crate) fingerprint: Option<String>,
     pub(crate) jobs: usize,
     #[serde(default)]
     pub(crate) scratch_dir: Option<String>,
@@ -294,6 +296,7 @@ mod tests {
             original: "a.require_auth()".into(),
             replacement: "()".into(),
             description: "remove".into(),
+            replay_fingerprint: String::new(),
             start_byte: 0,
             end_byte: 16,
         }
