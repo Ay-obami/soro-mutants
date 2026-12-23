@@ -39,6 +39,15 @@ exit code 1 and `error: package `NAME` not found in workspace`.
 > Unviable mutants are excluded from the score, so this looks like an empty run
 > rather than a failure. Use the workspace root with `-p` instead.
 
+### Selecting paths with globs
+
+`--include-path GLOB` (repeatable) keeps only mutants in source files whose
+project-relative path matches a glob, for example
+`--include-path 'contracts/**'`. It is separate from `--file`, which still
+matches by path suffix, and `--exclude-path` always wins over an include. Use
+`/` separators in globs on every platform. To keep these selections in the
+repository, see the [project config file](./project-config.md).
+
 ## Pattern 2: independent projects in one repository
 
 A project that is not a member of a parent workspace (it has its own

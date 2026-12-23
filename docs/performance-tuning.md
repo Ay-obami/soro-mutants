@@ -65,6 +65,11 @@ Set the test budget high enough for a cold baseline build plus tests. Set the
 compile budget using cold and warm mutant builds. Repeated `TIMEOUT` results
 can indicate insufficient CPU or I/O capacity as well as tight budgets.
 
+## Explore with a sample
+
+For a quick look at a large project, run a [seeded sample](../README.md#sample-mutants-for-exploratory-runs)
+before committing to a full run. A sampled score is not full coverage.
+
 ## Choose between shards and nextest
 
 Mutants run serially within each invocation. Shards divide that work across

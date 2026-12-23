@@ -20,7 +20,7 @@ fn workspace_root() -> PathBuf {
 }
 
 /// Map crate name -> distinct versions from a Cargo.lock text.
-fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+fn lockfile_crate_versions(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut current_name: Option<String> = None;
     let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for line in lock_text.lines() {
@@ -40,6 +40,12 @@ fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String
             current_name = None;
         }
     }
+    versions
+}
+
+/// Map crate name -> distinct versions, keeping only duplicated crate names.
+fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut versions = lockfile_crate_versions(lock_text);
     versions.retain(|_, found| found.len() > 1);
     versions
 }
@@ -143,6 +149,74 @@ fn direct_dependencies_are_unique_and_referenced() {
             "direct dependency '{name}' is not referenced under src/"
         );
     }
+}
+
+/// Parse a dotted numeric version into comparable components.
+fn version_parts(version: &str) -> Vec<u64> {
+    version
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+#[test]
+fn serde_family_is_patched_and_not_yanked() {
+    // Issue #411: RUSTSEC-2026-0649/0650 need serde_json >= 1.0.157,
+    // RUSTSEC-2026-0659 needs >= 1.0.156; serde* 1.0.229 were yanked.
+    let lock = repo_file("Cargo.lock");
+    let versions = lockfile_crate_versions(&lock);
+    let serde_json = versions
+        .get("serde_json")
+        .expect("serde_json must be locked");
+    for version in serde_json {
+        assert!(
+            version_parts(version) >= vec![1, 0, 157],
+            "serde_json {version} is affected by RUSTSEC-2026-0649/0650/0659"
+        );
+    }
+    for name in ["serde", "serde_core", "serde_derive"] {
+        let locked = versions
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must be locked"));
+        assert!(
+            !locked.contains("1.0.229"),
+            "{name} 1.0.229 is yanked; lock a non-yanked release"
+        );
+        assert!(
+            locked
+                .iter()
+                .any(|version| version_parts(version) >= vec![1, 0, 230]),
+            "{name} must resolve to a non-yanked release at least 1.0.230, got {locked:?}"
+        );
+    }
+
+    let manifest = repo_file("Cargo.toml");
+    assert!(
+        manifest.contains("serde_json = \"1.0.157\""),
+        "Cargo.toml must keep the patched serde_json floor"
+    );
+    assert!(
+        manifest.contains("rust-version = \"1.85\""),
+        "the dependency fix must not change the 1.85 MSRV"
+    );
+}
+
+#[test]
+fn serde_advisories_are_not_suppressed_and_audit_gate_remains() {
+    let audit = repo_file(".cargo/audit.toml");
+    for id in [
+        "RUSTSEC-2026-0649",
+        "RUSTSEC-2026-0650",
+        "RUSTSEC-2026-0659",
+    ] {
+        assert!(!audit.contains(id), "{id} must be fixed, not ignored");
+    }
+    assert!(audit.contains("ignore = []"), "{audit}");
+
+    let ci = repo_file(".github/workflows/ci.yml");
+    assert!(ci.contains("dependency-audit"), "{ci}");
+    assert!(ci.contains("cargo audit --file Cargo.lock"), "{ci}");
 }
 
 #[test]
