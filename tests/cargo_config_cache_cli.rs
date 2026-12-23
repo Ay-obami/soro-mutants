@@ -113,11 +113,7 @@ fn cargo_config_unchanged_retains_cache_hit() {
 
     let cargo_dir = project.join(".cargo");
     fs::create_dir_all(&cargo_dir).unwrap();
-    fs::write(
-        cargo_dir.join("config.toml"),
-        "[build]\n# stable config\n",
-    )
-    .unwrap();
+    fs::write(cargo_dir.join("config.toml"), "[build]\n# stable config\n").unwrap();
 
     let first = run(&project, &target);
     assert!(first.status.success(), "{}", stderr(&first));

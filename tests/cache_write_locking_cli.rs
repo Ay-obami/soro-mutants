@@ -116,9 +116,8 @@ fn concurrent_writes_produce_valid_cache() {
     let cache_path = target.join("result-cache.json");
     if cache_path.exists() {
         let content = fs::read_to_string(&cache_path).expect("read cache file");
-        serde_json::from_str::<serde_json::Value>(&content).expect(
-            "result-cache.json must be valid JSON after concurrent writes",
-        );
+        serde_json::from_str::<serde_json::Value>(&content)
+            .expect("result-cache.json must be valid JSON after concurrent writes");
     }
 }
 
