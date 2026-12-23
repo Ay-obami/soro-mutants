@@ -4065,7 +4065,11 @@ fn run() -> Result<()> {
             let timeouts = Timeouts::resolve(timeout, compile_timeout, test_timeout);
             let retries = test_retries.unwrap_or(0);
             let mut test_command = resolve_runner_command(runner, &test_command)?;
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
             if !package.is_empty() {
+                validate_package_scope(&package, &test_command, &root, test_dir.as_deref())?;
                 // #183: validate package names before they become shell words.
                 let package_words = command::package_words(&package)?;
                 if runner == Runner::Nextest && test_command == "cargo nextest run" {
@@ -4080,9 +4084,6 @@ fn run() -> Result<()> {
             metadata.operator_filters = operator.clone();
             metadata.excluded_operators = exclude_operator.clone();
             metadata.production_only = production_only;
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
             let scratch_root = resolve_scratch_root(&root, scratch_dir.as_deref())?;
             if scratch_dir.is_some() {
                 metadata.scratch_dir = Some(scratch_root.display().to_string());
@@ -9156,6 +9157,123 @@ fn copy_wasm_fixtures(root: &Path, destination: &Path, ignored: &[PathBuf]) -> R
     Ok(())
 }
 
+/// Split simple shell commands into words, respecting quotes and separators.
+/// Opaque wrappers remain opaque: only direct Cargo invocations are checked.
+fn package_scope_commands(command: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_some() {
+            word.push(ch);
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') && !words.is_empty() {
+                commands.push(std::mem::take(&mut words));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
+}
+
+fn validate_package_scope(
+    package: &[String],
+    test_command: &str,
+    root: &Path,
+    test_dir: Option<&Path>,
+) -> Result<()> {
+    use std::collections::BTreeSet;
+    let selected: BTreeSet<&str> = package.iter().map(String::as_str).collect();
+    let selected_list = selected.iter().copied().collect::<Vec<_>>().join(", ");
+    let mut changed_dir = false;
+    for words in package_scope_commands(test_command) {
+        let mut index = 0;
+        if words.first().is_some_and(|w| w == "env") {
+            index += 1;
+        }
+        while words
+            .get(index)
+            .is_some_and(|w| w.contains('=') && !w.starts_with('-'))
+        {
+            index += 1;
+        }
+        let Some(program) = words.get(index) else {
+            continue;
+        };
+        if program == "cd" {
+            changed_dir = true;
+            continue;
+        }
+        let executable = Path::new(program)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or(program);
+        if executable != "cargo" && executable != "cargo.exe" {
+            continue;
+        }
+        if changed_dir {
+            bail!("package selection conflict: --test-command changes directory before Cargo, so its package scope cannot be verified");
+        }
+        let mut explicit = BTreeSet::new();
+        let mut manifest = None;
+        let mut args = words[index + 1..].iter();
+        while let Some(word) = args.next() {
+            match word.as_str() {
+                "--" => break,
+                "--workspace" | "--all" | "--exclude" => bail!("package selection conflict: --package selects [{selected_list}] but --test-command widens the Cargo scope"),
+                "-p" | "--package" => {
+                    let value = args.next().ok_or_else(|| anyhow::anyhow!("package selection conflict: missing Cargo package value"))?;
+                    explicit.insert(value.as_str());
+                }
+                "--manifest-path" => {
+                    manifest = Some(args.next().ok_or_else(|| anyhow::anyhow!("package selection conflict: missing Cargo manifest path"))?.as_str());
+                }
+                _ if word.starts_with("--exclude=") => bail!("package selection conflict: --test-command uses --exclude"),
+                _ if word.starts_with("--package=") => { explicit.insert(&word["--package=".len()..]); }
+                _ if word.starts_with("--manifest-path=") => { manifest = Some(&word["--manifest-path=".len()..]); }
+                _ if word.starts_with("-p") && word.len() > 2 => { explicit.insert(&word[2..]); }
+                _ => {}
+            }
+        }
+        if !explicit.is_empty() && explicit != selected {
+            bail!("package selection conflict: --package selects [{selected_list}] but --test-command selects [{}]", explicit.iter().copied().collect::<Vec<_>>().join(", "));
+        }
+        if let Some(manifest) = manifest {
+            if explicit.is_empty() {
+                bail!("package selection conflict: --manifest-path requires the matching Cargo -p selection");
+            }
+            let cwd = test_dir.map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+            let actual = cwd.join(manifest).canonicalize().ok();
+            let expected = root.join("Cargo.toml").canonicalize().ok();
+            if actual.is_none() || actual != expected {
+                bail!("package selection conflict: --manifest-path does not identify the selected workspace manifest");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_runner_command(runner: Runner, test_command: &str) -> Result<String> {
     let resolved = match runner {
         Runner::CargoTest => test_command.to_owned(),
@@ -11034,6 +11152,64 @@ mod tests {
             .unwrap()
             .contains("pub fn value() -> i32 { 1 }"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_scope_accepts_matching_and_unscoped_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q",
+            "cargo nextest run",
+            "cargo test -q -p package-a",
+            "cargo test -q --package package-a",
+            "cargo test -q --package=package-a",
+            "cargo test -q -ppackage-a",
+            "cargo test -q --manifest-path Cargo.toml -p package-a",
+            "./scripts/test.sh",
+            "./scripts/test.sh --package custom-script-argument",
+            "env RUST_LOG=info cargo test -p package-a",
+            "echo 'cargo test -p package-b' && cargo test -p package-a",
+            // Package-looking words after `--` belong to the test binary.
+            "cargo test -q -p package-a -- -p package-b",
+        ] {
+            assert!(
+                validate_package_scope(&package, command, Path::new("."), None).is_ok(),
+                "{command}"
+            );
+        }
+        let both = vec!["package-b".to_owned(), "package-a".to_owned()];
+        assert!(validate_package_scope(
+            &both,
+            "cargo test -q -p package-a -p package-b",
+            Path::new("."),
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn package_scope_rejects_contradictory_commands() {
+        let package = vec!["package-a".to_owned()];
+        for command in [
+            "cargo test -q -p package-b",
+            "cargo test -q --package=package-b",
+            "cargo test -q -p package-a -p package-b",
+            "cargo test -q --workspace",
+            "cargo test -q --all",
+            "cargo test -q --manifest-path contracts/Cargo.toml",
+            "cargo test -q --manifest-path=contracts/Cargo.toml",
+            "cargo test -p package-a --manifest-path ../other/Cargo.toml",
+            "cargo test -p package-a -- -p ignored; cargo test -p package-b",
+            "cd ../other && cargo test -p package-a",
+        ] {
+            let error = validate_package_scope(&package, command, Path::new("."), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("package selection conflict"),
+                "{command}: {error}"
+            );
+        }
     }
 
     #[test]

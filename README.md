@@ -360,6 +360,7 @@ During test execution:
 - When using the default test command (`cargo test -q`), `-p <package>` is automatically appended for each selected package for both baseline and mutant test execution.
 - When using `cargo nextest` (`--runner nextest`), `-p <package>` is similarly passed to `cargo nextest run`.
 - When an explicit custom `--test-command` is provided, Soro Mutants executes the user's custom command as specified, while mutation discovery remains scoped strictly to the selected packages.
+- Direct Cargo commands in a custom `--test-command` are checked against `--package`: explicit selections must match, workspace-wide selections are rejected, and `--manifest-path` must identify the selected workspace manifest with a matching `-p`. A command that changes directory before Cargo is rejected because its scope cannot be verified. Matching selections are not appended twice. Opaque scripts are run as written; their internal package selection cannot be inspected.
 
 ### Cache isolation and invalidation
 
