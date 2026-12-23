@@ -101,6 +101,11 @@ fn cache_warnings_and_notes_are_prefixed() {
         "fn check(user: Address) { user.require_auth(); }\n",
     )
     .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='diagnostic-cache'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
     let target = root.join("cache");
     let run = || {
         cli(&[

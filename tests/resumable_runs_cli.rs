@@ -297,6 +297,16 @@ fn concurrent_runs_sharing_a_progress_file_fail_loudly() {
         "first run should still hold the progress lock"
     );
 
+    let clean = Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
+        .arg("clean")
+        .arg(fixture)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .expect("clean should start");
+    assert!(!clean.status.success(), "clean must refuse an active run");
+    assert!(lock_path.exists(), "clean must preserve the active lock");
+
     let _ = first.kill();
     let _ = first.wait();
 }

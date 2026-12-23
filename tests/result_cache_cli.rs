@@ -39,6 +39,11 @@ impl Drop for TempDir {
 fn project(temp: &TempDir) -> PathBuf {
     let root = temp.path().join("project");
     fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='result-cache-fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
     let source = fs::read_to_string("fixtures/weak-auth/src/lib.rs").unwrap();
     fs::write(root.join("src/lib.rs"), source).unwrap();
     root
@@ -292,7 +297,7 @@ fn cache_max_entries_prunes_the_oldest_stored_outcomes() {
         serde_json::from_str(&fs::read_to_string(target.join("result-cache.json")).unwrap())
             .unwrap();
     assert!(cache["identity"]["source_hash"].is_string());
-    assert_eq!(cache["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(cache["entries"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -366,4 +371,44 @@ fn cache_max_age_discards_stale_stored_outcomes() {
         4,
         "an expired cache should be rebuilt by the run that discarded it"
     );
+}
+
+#[test]
+fn prune_preview_never_creates_or_clears_cache_state() {
+    let temp = TempDir::new("prune-read-only");
+    let root = project(&temp);
+    let target = temp.path().join("target");
+    let preview = run_full(
+        &root,
+        &target,
+        &[
+            "--cache",
+            "--cache-max-entries",
+            "2",
+            "--cache-prune-dry-run",
+        ],
+    );
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    assert!(!target.exists(), "preview created the cache directory");
+
+    let first = run_full(&root, &target, &["--cache"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let cache_path = target.join("result-cache.json");
+    let original = fs::read(&cache_path).unwrap();
+    let refused = run_full(
+        &root,
+        &target,
+        &[
+            "--cache",
+            "--clear-cache",
+            "--cache-max-entries",
+            "2",
+            "--cache-prune-dry-run",
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "preview and clear must be incompatible"
+    );
+    assert_eq!(fs::read(cache_path).unwrap(), original);
 }

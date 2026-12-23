@@ -6,7 +6,7 @@
 
 [duplicate-crates]
 # syn 2.x is our direct AST/span-locations API. syn 3.x is required by
-# clap_derive 4.6.7 and serde_derive 1.0.229 and cannot be removed by us
+# clap_derive 4.6.7 and serde_derive 1.0.230 and cannot be removed by us
 # without dropping those dependencies. Recheck when either is upgraded.
 # owner: maintainers; review by 2026-12-31.
 allow = ["syn"]
