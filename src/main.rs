@@ -264,6 +264,9 @@ enum Commands {
         /// Emit machine-readable JSON on stdout.
         #[arg(long)]
         json: bool,
+        /// Emit a structured baseline failure object when used with --json.
+        #[arg(long, requires = "json")]
+        json_baseline_failure: bool,
         /// Emit a Markdown report suitable for issues and pull requests.
         #[arg(long, conflicts_with_all = ["json", "html"])]
         markdown: bool,
@@ -628,6 +631,10 @@ type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 
 #[derive(Clone, Debug, Serialize)]
 struct SelectionMetadata {
+    packages: Vec<String>,
+    diff_base: Option<String>,
+    changed_functions: bool,
+    excluded_paths: Vec<String>,
     operator_filter: Option<String>,
     file_filter: Option<String>,
     function_filter: Option<String>,
@@ -644,8 +651,16 @@ impl SelectionMetadata {
         function_filter: Option<&str>,
         shard: Option<Shard>,
         sampling: Option<SamplingMetadata>,
+        packages: &[String],
+        diff_base: Option<&str>,
+        changed_functions: bool,
+        excluded_paths: &[String],
     ) -> Option<Self> {
-        if operator_filter.is_none()
+        if packages.is_empty()
+            && diff_base.is_none()
+            && !changed_functions
+            && excluded_paths.is_empty()
+            && operator_filter.is_none()
             && file_filter.is_none()
             && function_filter.is_none()
             && shard.is_none()
@@ -654,6 +669,10 @@ impl SelectionMetadata {
             return None;
         }
         Some(Self {
+            packages: packages.to_vec(),
+            diff_base: diff_base.map(str::to_owned),
+            changed_functions,
+            excluded_paths: excluded_paths.to_vec(),
             operator_filter: operator_filter.map(str::to_owned),
             file_filter: file_filter.map(str::to_owned),
             function_filter: function_filter.map(str::to_owned),
@@ -666,6 +685,13 @@ impl SelectionMetadata {
 
 #[derive(Debug, Serialize)]
 struct RunMetadata {
+    tool_version: &'static str,
+    build_revision: Option<&'static str>,
+    target_triple: &'static str,
+    packages: Vec<String>,
+    diff_base: Option<String>,
+    changed_functions: bool,
+    excluded_paths: Vec<String>,
     rustc_version: Option<String>,
     cargo_version: Option<String>,
     test_command: String,
@@ -694,6 +720,13 @@ impl RunMetadata {
         shard: Option<Shard>,
     ) -> Self {
         Self {
+            tool_version: env!("CARGO_PKG_VERSION"),
+            build_revision: option_env!("SORO_MUTANTS_BUILD_REVISION"),
+            target_triple: env!("SORO_MUTANTS_TARGET"),
+            packages: Vec::new(),
+            diff_base: None,
+            changed_functions: false,
+            excluded_paths: Vec::new(),
             rustc_version: tool_version("rustc"),
             cargo_version: tool_version("cargo"),
             test_command: redact_environment_secrets(test_command),
@@ -1067,6 +1100,7 @@ fn test_report(results: &[MutantResult]) -> TestReport<'_> {
         by_operator: Some(summary_by_operator(results)),
         by_file: Some(summary_by_file(results)),
         by_function: Some(summary_by_function(results)),
+        by_file_and_function: Some(report::summary_by_file_and_function(results)),
     }
 }
 
@@ -2923,6 +2957,10 @@ fn run() -> Result<()> {
                                     function.as_deref(),
                                     shard,
                                     sampling,
+                                    &package,
+                                    diff_base.as_deref(),
+                                    changed_functions,
+                                    &selection_filters.exclude_globs,
                                 ),
                             )
                         })?
@@ -2991,6 +3029,10 @@ fn run() -> Result<()> {
                     function.as_deref(),
                     None,
                     None,
+                    &[],
+                    None,
+                    false,
+                    &[],
                 ),
                 json,
                 count_only,
@@ -3021,6 +3063,7 @@ fn run() -> Result<()> {
             jobs,
             timing,
             json,
+            json_baseline_failure,
             markdown,
             html,
             sarif,
@@ -3074,6 +3117,10 @@ fn run() -> Result<()> {
                 .iter()
                 .map(|glob| glob.glob().to_string())
                 .collect::<Vec<_>>();
+            metadata.packages = package.clone();
+            metadata.diff_base = diff_base.clone();
+            metadata.changed_functions = changed_functions;
+            metadata.excluded_paths = exclude_globs.clone();
             let selection_filters = SelectionFilters {
                 package: &package,
                 operator: operator.as_deref(),
@@ -3324,9 +3371,29 @@ fn run() -> Result<()> {
                     if let Some(code) = baseline_execution.exit_code {
                         message.push_str(&format!("; exit code: {code}"));
                     }
+                    if json_baseline_failure {
+                        let failure = serde_json::json!({
+                            "schema_version": REPORT_SCHEMA_VERSION,
+                            "phase": "baseline",
+                            "status": "failed",
+                            "classification": kind.label(),
+                            "exit_code": baseline_execution.exit_code
+                        });
+                        writeln!(report, "{}", serde_json::to_string_pretty(&failure)?)?;
+                    }
                     return Err(BaselineFailure::new(message).into());
                 }
                 ProcessResult::Timeout => {
+                    if json_baseline_failure {
+                        let failure = serde_json::json!({
+                            "schema_version": REPORT_SCHEMA_VERSION,
+                            "phase": "baseline",
+                            "status": "failed",
+                            "classification": "timeout",
+                            "timeout_seconds": timeouts.test
+                        });
+                        writeln!(report, "{}", serde_json::to_string_pretty(&failure)?)?;
+                    }
                     return Err(BaselineFailure::new(format!(
                         "baseline tests timed out after {}s (effective timeout from {}) in {} using `{}`; mutation results were not created",
                         timeouts.test,
@@ -7188,6 +7255,9 @@ fn print_operators(report: &mut dyn Write) -> Result<()> {
 #[derive(Serialize)]
 struct OperatorsReport {
     schema_version: u32,
+    tool_version: &'static str,
+    build_revision: Option<&'static str>,
+    target_triple: &'static str,
     operators: Vec<OperatorDescription>,
 }
 
@@ -7201,6 +7271,9 @@ impl OperatorsReport {
     fn current() -> Self {
         Self {
             schema_version: 1,
+            tool_version: env!("CARGO_PKG_VERSION"),
+            build_revision: option_env!("SORO_MUTANTS_BUILD_REVISION"),
+            target_triple: env!("SORO_MUTANTS_TARGET"),
             operators: BUILTIN_OPERATORS
                 .iter()
                 .map(|(id, description)| OperatorDescription { id, description })
