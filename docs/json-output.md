@@ -173,3 +173,10 @@ count after filters, changed-file selection, sampling, sharding and suppression.
 after the initial operator, file and function filters. `filtered_out` is the
 remaining number excluded by selection. These fields reconcile as candidates
 = filtered_out + directive_suppressed + equivalent_suppressed + selected.
+
+### Cross-format outcome consistency
+
+Text, JSON, Markdown, and HTML describe the same outcome set. The semantic score
+uses killed and survived mutants as its denominator; unviable and timed-out
+mutants are not counted as kills. SARIF reports surviving mutants as findings,
+so its result count can be lower than the total in the other formats.

@@ -70,14 +70,65 @@ fn collect_use(tree: &UseTree, path: &mut Vec<String>, output: &mut BTreeMap<Str
     }
 }
 
+fn imported_names(tree: &UseTree, names: &mut Vec<String>) {
+    match tree {
+        UseTree::Path(path) => imported_names(&path.tree, names),
+        UseTree::Name(name) => names.push(name.ident.to_string()),
+        UseTree::Rename(name) => names.push(name.rename.to_string()),
+        UseTree::Group(group) => {
+            for child in &group.items {
+                imported_names(child, names);
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
+}
+
 fn collect_reexports(items: &[Item], module: &mut Vec<String>, output: &mut Reexports) {
     let mut local = BTreeMap::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
     for item in items {
         if let Item::Use(import) = item {
             if matches!(import.vis, Visibility::Public(_)) && import.leading_colon.is_none() {
-                collect_use(&import.tree, &mut Vec::new(), &mut local);
+                let mut found = BTreeMap::new();
+                collect_use(&import.tree, &mut Vec::new(), &mut found);
+                for (name, kind) in found {
+                    if local.insert(name.clone(), kind).is_some() {
+                        ambiguous.insert(name);
+                    }
+                }
             }
         }
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    for item in items {
+        if let Item::Use(import) = item {
+            let mut names = Vec::new();
+            imported_names(&import.tree, &mut names);
+            for name in names {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+    }
+    ambiguous.extend(
+        counts
+            .into_iter()
+            .filter_map(|(name, count)| (count > 1).then_some(name)),
+    );
+    for item in items {
+        let name = match item {
+            Item::Struct(v) => Some(v.ident.to_string()),
+            Item::Enum(v) => Some(v.ident.to_string()),
+            Item::Union(v) => Some(v.ident.to_string()),
+            Item::Type(v) => Some(v.ident.to_string()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            ambiguous.insert(name);
+        }
+    }
+    for name in ambiguous {
+        local.remove(&name);
     }
     output.insert(module.clone(), local);
     for item in items {
@@ -174,6 +225,72 @@ impl VisitMut for Normalizer {
 pub fn normalize(file: &mut syn::File) {
     let mut reexports = BTreeMap::new();
     collect_reexports(&file.items, &mut Vec::new(), &mut reexports);
+    let mut normalizer = Normalizer {
+        reexports,
+        scope: Vec::new(),
+    };
+    normalizer.visit_file_mut(file);
+}
+
+/// Follow unambiguous sibling module declarations contained in the project root.
+pub fn normalize_with_external(
+    file: &mut syn::File,
+    source_path: &std::path::Path,
+    root: &std::path::Path,
+    exclusions: &globset::GlobSet,
+) {
+    let mut reexports = BTreeMap::new();
+    collect_reexports(&file.items, &mut Vec::new(), &mut reexports);
+    if let Some(parent) = source_path.parent() {
+        let file_name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let module_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+            parent.to_path_buf()
+        } else if let Some(stem) = source_path.file_stem() {
+            parent.join(stem)
+        } else {
+            parent.to_path_buf()
+        };
+        for item in &file.items {
+            let Item::Mod(module) = item else { continue };
+            if module.content.is_some() || module.attrs.iter().any(|a| a.path().is_ident("path")) {
+                continue;
+            }
+            let name = module.ident.to_string();
+            let flat = module_dir.join(format!("{name}.rs"));
+            let nested = module_dir.join(&name).join("mod.rs");
+            let path = match (flat.is_file(), nested.is_file()) {
+                (true, false) => flat,
+                (false, true) => nested,
+                _ => continue,
+            };
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical.starts_with(root) {
+                continue;
+            }
+            let relative = canonical.strip_prefix(root).unwrap_or(&canonical);
+            if relative
+                .ancestors()
+                .any(|path| !path.as_os_str().is_empty() && exclusions.is_match(path))
+            {
+                continue;
+            }
+            let Ok(input) = std::fs::File::open(&canonical) else {
+                continue;
+            };
+            let Ok(source) = crate::parser::read_bounded_source(input, &canonical) else {
+                continue;
+            };
+            let Ok(child) = syn::parse_file(&source) else {
+                continue;
+            };
+            collect_reexports(&child.items, &mut vec![name], &mut reexports);
+        }
+    }
     let mut normalizer = Normalizer {
         reexports,
         scope: Vec::new(),
