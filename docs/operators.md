@@ -276,6 +276,12 @@ For a direct accessor rooted at an explicit `Env` parameter, `env.storage().pers
 
 The guard intentionally excludes locals, aliases, helper-returned storage handles, and unrelated methods with the same names. Some substitutions are not type-compatible with the downstream operation; those mutants are intentionally generated and the normal compile-viability phase classifies them as `UNVIABLE` rather than treating them as test failures.
 
+## STORAGE-003 — omit explicit storage removal
+
+Recognizes a standalone `remove(&key)` call (exactly one argument) on a Soroban `instance`, `persistent`, or `temporary` storage accessor rooted at an explicit `Env` parameter, including simple locals initialized directly from those accessors, and replaces the call with `()`. This tests whether deletion postconditions (absence of the key after removal) are actually asserted; a survivor is a test gap, not proof of vulnerability.
+
+Arbitrary `remove` methods on non-SDK receivers, helper-returned handles, and aliases of recognized locals are ignored.
+
 ## TTL-001 — remove TTL extension
 
 Recognizes `extend_ttl(...)` only when it is called on a Soroban `instance`, `persistent`, or `temporary` storage accessor, including simple locals and explicitly typed locals initialized directly from those accessors, and replaces the call expression with `()`.
