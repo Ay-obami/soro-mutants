@@ -26,6 +26,10 @@ Examples:
 - `fixtures/weak-auth-args` / `fixtures/strong-auth-args` (for AUTH-003)
 - `fixtures/weak-token-amount` / `fixtures/strong-token-amount` (for TOKEN-003)
 - `fixtures/weak-ttl-lifecycle` / `fixtures/strong-ttl-lifecycle` (for TTL-002, TTL-003)
+- `fixtures/weak-storage-fallback` / `fixtures/strong-storage-fallback` (for STORAGE-002)
+- `fixtures/weak-ttl-key` / `fixtures/strong-ttl-key` (for TTL-004)
+- `fixtures/weak-instance-restore` / `fixtures/strong-instance-restore` (instance TTL-001..003, host limitation)
+- `fixtures/weak-event-tuple` / `fixtures/strong-event-tuple` (for EVENT-006)
 
 ### 2. Equivalence / False-Positive Suppression Fixtures
 Used to verify that semantic suppressions and equivalence recognizers avoid generating no-op or invalid mutants.

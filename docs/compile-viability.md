@@ -18,8 +18,8 @@ The compile-only fixture suite verifies that representative mutants for all oper
 Located under `fixtures/compile-only/`:
 - `fixtures/compile-only/auth`: Covers `AUTH-001` through `AUTH-005` (authorization removal, receiver substitution, arg vector replacement, helper bypass, admin substitution).
 - `fixtures/compile-only/token`: Covers `TOKEN-001` through `TOKEN-004` (transfer swap, allowance swap, multi-client receivers).
-- `fixtures/compile-only/event`: Covers `EVENT-001` through `EVENT-005` (events publish, contractevent publications, event fields).
-- `fixtures/compile-only/storage`: Covers `STORAGE-001` and `TTL-001` through `TTL-003` (storage instance/persistent/temporary classes, TTL extensions).
+- `fixtures/compile-only/event`: Covers `EVENT-001` through `EVENT-006` (events publish, contractevent publications, event fields).
+- `fixtures/compile-only/storage`: Covers `STORAGE-001`, `STORAGE-002` and `TTL-001` through `TTL-004` (storage instance/persistent/temporary classes, TTL extensions).
 
 ## Running Locally
 

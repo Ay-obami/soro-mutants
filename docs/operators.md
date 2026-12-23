@@ -276,6 +276,26 @@ For a direct accessor rooted at an explicit `Env` parameter, `env.storage().pers
 
 The guard intentionally excludes locals, aliases, helper-returned storage handles, and unrelated methods with the same names. Some substitutions are not type-compatible with the downstream operation; those mutants are intentionally generated and the normal compile-viability phase classifies them as `UNVIABLE` rather than treating them as test failures.
 
+## STORAGE-002 — change an explicit storage read fallback
+
+Recognizes `<accessor>.get(&key).unwrap_or(<integer literal>)` where `<accessor>` is a direct `env.storage().instance()/persistent()/temporary()` chain rooted at an explicit `Env` parameter, or a simple local or parameter already recognized as a Soroban storage accessor. The read must carry explicit numeric evidence: either a `get::<K, N>` turbofish whose value type `N` is a primitive integer, or an integer-suffixed fallback literal such as `0u64`.
+
+Only the fallback literal changes. A non-zero default becomes `0` and a zero default becomes `1`, keeping any type suffix:
+
+```rust
+env.storage().persistent().get::<u32, u32>(&user).unwrap_or(7)
+```
+
+becomes:
+
+```rust
+env.storage().persistent().get::<u32, u32>(&user).unwrap_or(0)
+```
+
+A test that reads a key that was never written and asserts the documented default kills the mutant. A test that only reads keys it stored lets it survive.
+
+Ignored on purpose: `unwrap_or_else(..)` closures, `unwrap_or_default()`, non-literal or negative fallbacks, untyped reads such as `get(&key).unwrap_or(5)` with no turbofish or suffix, non-numeric value types, `let x: u32 = ...` annotations (not used as evidence), and `get` on receivers that are not recognized storage accessors (`Vec::get`, maps, custom caches). A survivor shows a test gap around missing keys. It does not prove the default is wrong.
+
 ## TTL-001 — remove TTL extension
 
 Recognizes `extend_ttl(...)` only when it is called on a Soroban `instance`, `persistent`, or `temporary` storage accessor, including simple locals and explicitly typed locals initialized directly from those accessors, and replaces the call expression with `()`.
@@ -289,6 +309,24 @@ Arbitrary methods named `extend_ttl` are ignored. The operator asks whether test
 Recognizes direct Soroban event publication through `.events().publish(...)` when `.events()` is called on an explicit `Env` / `&Env` function parameter, and replaces the publication with `()`.
 
 Generic objects that happen to expose `.events().publish(...)` are ignored. It does not yet cover every typed event abstraction or event accessors stored in locals/fields.
+
+## EVENT-006 — reorder legacy publication data
+
+For a direct legacy `env.events().publish(topics, (a, b, ..))` call on an explicit `Env` parameter whose data argument is a tuple literal, Soro Mutants swaps each adjacent pair of elements when every element is `name`, `&name`, `(name)` or `name.clone()` for an explicitly typed function parameter and all of them have identical declared type text. One mutant is emitted per adjacent pair of distinct parameters, left to right. Only the tuple expression is rewritten, from the original element texts.
+
+```rust
+env.events().publish((symbol_short!("xfer"),), (from, to));
+```
+
+becomes:
+
+```rust
+env.events().publish((symbol_short!("xfer"),), (to, from));
+```
+
+The swapped tuple has the same type, so it compiles. A test comparing `env.events().all()` with the exact expected `(contract, topics, data)` kills it. A test that only counts events lets it survive.
+
+Heterogeneous tuples (for example `(Address, i128)`) are ignored entirely, along with single-element tuples, repeated identical elements, literals, locals, expressions, non-tuple data, typed `#[contractevent]` publication, and `publish` on receivers other than `env.events()`. `Events::publish` is deprecated in soroban-sdk 25.x, and fixtures that use it allow the deprecation lint. A survivor shows consumer-facing data order is not asserted. It is not proof of a vulnerability.
 
 ## EVENT-002 — suppress direct typed event publication
 
@@ -434,6 +472,26 @@ For recognized Soroban `instance().extend_ttl(threshold, target)` and keyed `per
 - **TTL-003:** change only the extension target to the original threshold (shortens the requested post-renewal lifetime).
 
 Both substitutions are `u32`-compatible and preserve keys, source spans and deterministic IDs. Identical replacements are skipped. These are lifecycle-policy checks, not generic arithmetic mutations. Tests should control ledger minimum TTL and sequence and assert remaining TTL, not just a function's return value. Depending on the host's initial TTL and the chosen parameters, either candidate may be observationally equivalent; Soro Mutants does not claim to prove equivalence. Compile-invalid mutations are classified `UNVIABLE` by the standard separate compile gate.
+
+## TTL-004 — extend the TTL of another compatible key
+
+For a keyed `persistent()/temporary().extend_ttl(key, threshold, target)` call on a recognized storage accessor, where `key` is `name`, `&name`, `(name)` or `name.clone()` and `name` is an explicitly typed function parameter, Soro Mutants substitutes each other parameter whose declared type text is identical (whitespace ignored), in parameter order. Only the key identifier changes. The receiver, any `&`, the threshold and the target stay as they are.
+
+```rust
+fn save(env: Env, primary: Symbol, backup: Symbol, value: u32) {
+    env.storage().persistent().extend_ttl(&primary, 100, 1000);
+}
+```
+
+may become `extend_ttl(&backup, 100, 1000)`. A test that asserts `get_ttl(&primary)` after the call, and ideally that unrelated keys keep their own lifetime, kills it.
+
+Type compatibility is purely syntactic: `Symbol` and `&Symbol`, aliases, and generic or inferred types are treated as different and never swapped. Instance `extend_ttl(threshold, target)` has no key and is skipped. Locals, literal keys such as `&DataKey::Admin`, parameters shadowed by a `let`, and same-named methods on other receivers are ignored. A survivor shows the tests do not tie the extension to the intended key. It is not proof of a lifecycle vulnerability.
+
+## Instance TTL restoration in host tests (fixture assessment)
+
+`fixtures/weak-instance-restore` and `fixtures/strong-instance-restore` (pinned to `soroban-sdk =25.3.0`) assess whether the existing TTL operators can be observed on `env.storage().instance().extend_ttl(threshold, target)` under host tests. No new operator is added. With `set_min_persistent_entry_ttl(10)`, the strong test asserts `env.deployer().get_contract_instance_ttl(&id) >= 900` after the call, and that kills TTL-001, TTL-002 and TTL-003. A test that only checks the return value lets all three survive.
+
+Known host limitation, recorded as a pinned assertion in the strong fixture: once the ledger sequence passes the instance's live-until ledger, the SDK 25.3.0 test host still serves the instance. `client.value()` succeeds and the reported instance TTL is back at the minimum (`9` here). Archival and restoration are therefore not observable by invoking the contract in host tests, and Soro Mutants makes no claim about archived-state or restoration behaviour on a real network. Assert remaining TTL inside the live window instead.
 
 ## CALL-003 — bypass a generated contract-client return mismatch check
 

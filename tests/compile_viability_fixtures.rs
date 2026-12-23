@@ -80,6 +80,31 @@ fn compile_only_storage_fixture_mutants_reach_compile_gate() {
 }
 
 #[test]
+#[ignore = "requires Soroban SDK Rust 1.91; CI runs this target explicitly"]
+fn compile_only_storage_fallback_and_ttl_key_mutants_reach_compile_gate() {
+    assert_fixture_reaches_compile_gate(
+        "fixtures/compile-only/storage",
+        "STORAGE-002",
+        Some("read_fallback"),
+    );
+    assert_fixture_reaches_compile_gate(
+        "fixtures/compile-only/storage",
+        "TTL-004",
+        Some("extend_keys"),
+    );
+}
+
+#[test]
+#[ignore = "requires Soroban SDK Rust 1.91; CI runs this target explicitly"]
+fn compile_only_event_tuple_mutants_reach_compile_gate() {
+    assert_fixture_reaches_compile_gate(
+        "fixtures/compile-only/event",
+        "EVENT-006",
+        Some("emit_pair"),
+    );
+}
+
+#[test]
 fn compile_viability_regression_detects_malformed_rust() {
     assert!(syn::parse_file("fn broken() { let value = ; }").is_err());
 }
