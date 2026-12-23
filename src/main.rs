@@ -1381,6 +1381,7 @@ struct FunctionState {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bytesn32_params: Vec<String>,
     env_params: Vec<String>,
     local_bindings: std::collections::HashSet<String>,
 }
@@ -1403,6 +1404,7 @@ struct LexicalScope {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bytesn32_params: Vec<String>,
     env_params: Vec<String>,
 }
 
@@ -1638,6 +1640,7 @@ struct SemanticVisitor<'a> {
     contract_client_vars: Vec<String>,
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
+    bytesn32_params: Vec<String>,
     env_params: Vec<String>,
     typed_event_structs: std::collections::HashSet<String>,
     typed_event_topic_fields: std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -1675,6 +1678,7 @@ impl<'a> SemanticVisitor<'a> {
             contract_client_vars: Vec::new(),
             storage_accessor_vars: Vec::new(),
             numeric_params: Vec::new(),
+            bytesn32_params: Vec::new(),
             env_params: Vec::new(),
             typed_event_structs: std::collections::HashSet::new(),
             typed_event_topic_fields: std::collections::HashMap::new(),
@@ -1752,6 +1756,7 @@ impl<'a> SemanticVisitor<'a> {
             contract_client_vars: self.contract_client_vars.clone(),
             storage_accessor_vars: self.storage_accessor_vars.clone(),
             numeric_params: self.numeric_params.clone(),
+            bytesn32_params: self.bytesn32_params.clone(),
             env_params: self.env_params.clone(),
         }
     }
@@ -1764,6 +1769,7 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars = scope.contract_client_vars;
         self.storage_accessor_vars = scope.storage_accessor_vars;
         self.numeric_params = scope.numeric_params;
+        self.bytesn32_params = scope.bytesn32_params;
         self.env_params = scope.env_params;
     }
 
@@ -1775,6 +1781,7 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars.retain(|value| value != name);
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
+        self.bytesn32_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
     }
 
@@ -1870,6 +1877,10 @@ impl<'a> SemanticVisitor<'a> {
                 &mut self.numeric_params,
                 numeric_params(&normalized),
             ),
+            bytesn32_params: std::mem::replace(
+                &mut self.bytesn32_params,
+                bytesn32_params(&normalized),
+            ),
             env_params: std::mem::replace(&mut self.env_params, env_params(&normalized)),
         }
     }
@@ -1884,6 +1895,7 @@ impl<'a> SemanticVisitor<'a> {
         self.contract_client_vars = previous.contract_client_vars;
         self.storage_accessor_vars = previous.storage_accessor_vars;
         self.numeric_params = previous.numeric_params;
+        self.bytesn32_params = previous.bytesn32_params;
         self.env_params = previous.env_params;
         self.local_bindings = previous.local_bindings;
     }
@@ -1983,6 +1995,53 @@ impl<'a> SemanticVisitor<'a> {
                     ),
                 );
             }
+        }
+    }
+
+    fn push_nested_result_branch_mutants(&mut self, pat: &syn::Pat) {
+        let syn::Pat::TupleStruct(outer) = pat else {
+            return;
+        };
+        let Some(outer_name) = outer
+            .path
+            .segments
+            .last()
+            .map(|segment| ident_unraw(&segment.ident))
+        else {
+            return;
+        };
+        if matches!(outer_name.as_str(), "Ok" | "Err") {
+            let alternate = if outer_name == "Ok" { "Err" } else { "Ok" };
+            self.push_mutant(
+                "CALL-004",
+                outer.path.span(),
+                alternate.to_owned(),
+                format!(
+                    "invert outer try_invoke_contract Result branch ({outer_name} <-> {alternate})"
+                ),
+            );
+        }
+        let Some(syn::Pat::TupleStruct(inner)) = outer.elems.first() else {
+            return;
+        };
+        let Some(inner_name) = inner
+            .path
+            .segments
+            .last()
+            .map(|segment| ident_unraw(&segment.ident))
+        else {
+            return;
+        };
+        if matches!(inner_name.as_str(), "Ok" | "Err") {
+            let alternate = if inner_name == "Ok" { "Err" } else { "Ok" };
+            self.push_mutant(
+                "CALL-004",
+                inner.path.span(),
+                alternate.to_owned(),
+                format!(
+                    "invert inner try_invoke_contract Result branch ({inner_name} <-> {alternate})"
+                ),
+            );
         }
     }
 
@@ -2088,6 +2147,59 @@ impl<'a> SemanticVisitor<'a> {
             start_byte: first_start,
             end_byte: second_end,
         });
+    }
+
+    fn push_transfer_from_spender_mutants(&mut self, node: &ExprMethodCall) {
+        if self.outside_selected_entrypoint() {
+            return;
+        }
+        let Some(first) = node.args.first() else {
+            return;
+        };
+        let Expr::Reference(spender_ref) = first else {
+            return;
+        };
+        if spender_ref.mutability.is_some() {
+            return;
+        }
+        let Some(original) = receiver_ident(&spender_ref.expr) else {
+            return;
+        };
+        if !contains_ident(&self.address_params, &original) {
+            return;
+        }
+
+        let protected = node
+            .args
+            .iter()
+            .skip(1)
+            .filter_map(|arg| {
+                if let Expr::Reference(reference) = arg {
+                    receiver_ident(&reference.expr)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for alternate in self
+            .address_params
+            .iter()
+            .filter(|name| !same_ident(name, &original))
+            .filter(|name| {
+                !protected
+                    .iter()
+                    .any(|protected| same_ident(protected, name))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            self.push_mutant(
+                "TOKEN-005",
+                spender_ref.span(),
+                format!("&{alternate}"),
+                format!("transfer_from spender {alternate} instead of {original}"),
+            );
+        }
     }
 
     /// AUTH-005: substitute a recoverable stored admin/owner authority.
@@ -2643,6 +2755,11 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
         visit::visit_expr(self, &node.expr);
+        if is_explicit_try_invoke_contract(&node.expr, &self.env_params) {
+            for arm in &node.arms {
+                self.push_nested_result_branch_mutants(&arm.pat);
+            }
+        }
         let option_address = receiver_ident(&node.expr)
             .is_some_and(|name| contains_ident(&self.address_option_params, &name));
 
@@ -2776,6 +2893,37 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        let deployer_constructor = matches!(
+            method_name.as_str(),
+            "with_address" | "with_current_contract"
+        ) && ((method_name == "with_address" && node.args.len() == 2)
+            || (method_name == "with_current_contract" && node.args.len() == 1));
+        if deployer_constructor
+            && is_explicit_deployer_constructor(&node.receiver, &self.env_params)
+        {
+            let salt_index = if method_name == "with_address" { 1 } else { 0 };
+            if let Some(Expr::Reference(salt_ref)) = node.args.iter().nth(salt_index) {
+                if let Some(original) = receiver_ident(&salt_ref.expr) {
+                    if contains_ident(&self.bytesn32_params, &original) {
+                        for alternate in self
+                            .bytesn32_params
+                            .iter()
+                            .filter(|name| !same_ident(name, &original))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                        {
+                            self.push_mutant(
+                                "DEPLOY-001",
+                                salt_ref.span(),
+                                format!("&{alternate}"),
+                                format!("deploy with {alternate} instead of salt {original}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if receiver_ident(&node.receiver)
             .is_some_and(|name| contains_ident(&self.contract_client_vars, &name))
         {
@@ -2878,6 +3026,9 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 || is_aliased_token_constructor(&node.receiver, &self.sdk_aliases)
             {
                 self.push_allowance_role_swap(node, role_a, role_b);
+                if method_name == "transfer_from" {
+                    self.push_transfer_from_spender_mutants(node);
+                }
             }
         }
 
@@ -7407,6 +7558,50 @@ fn numeric_params(sig: &Signature) -> Vec<String> {
         .collect()
 }
 
+fn bytesn32_params(sig: &Signature) -> Vec<String> {
+    sig.inputs
+        .iter()
+        .filter_map(|input| match input {
+            FnArg::Typed(pat_type) if type_is_bytesn32(&pat_type.ty) => {
+                match pat_type.pat.as_ref() {
+                    Pat::Ident(ident) => Some(ident.ident.to_string()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn type_is_bytesn32(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => {
+            let Some(segment) = path.path.segments.last() else {
+                return false;
+            };
+            if !ident_eq(&segment.ident, "BytesN") {
+                return false;
+            }
+            let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+                return false;
+            };
+            arguments.args.iter().any(|argument| match argument {
+                syn::GenericArgument::Type(Type::Path(number)) => number
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| ident_eq(&segment.ident, "32")),
+                syn::GenericArgument::Const(syn::Expr::Lit(lit)) => {
+                    matches!(&lit.lit, syn::Lit::Int(number) if number.base10_digits() == "32")
+                }
+                _ => false,
+            })
+        }
+        Type::Reference(reference) => type_is_bytesn32(&reference.elem),
+        _ => false,
+    }
+}
+
 fn type_is_numeric_primitive(ty: &Type) -> bool {
     match ty {
         Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
@@ -7521,6 +7716,23 @@ fn is_token_client_constructor(expr: &Expr) -> bool {
         Expr::Reference(reference) => is_token_client_constructor(&reference.expr),
         _ => false,
     }
+}
+
+fn is_explicit_try_invoke_contract(expr: &Expr, env_params: &[String]) -> bool {
+    let Expr::MethodCall(call) = expr else {
+        return false;
+    };
+    ident_eq(&call.method, "try_invoke_contract")
+        && receiver_ident(&call.receiver).is_some_and(|name| contains_ident(env_params, &name))
+}
+
+fn is_explicit_deployer_constructor(expr: &Expr, env_params: &[String]) -> bool {
+    let Expr::MethodCall(deployer) = expr else {
+        return false;
+    };
+    ident_eq(&deployer.method, "deployer")
+        && deployer.args.is_empty()
+        && receiver_ident(&deployer.receiver).is_some_and(|name| contains_ident(env_params, &name))
 }
 
 fn is_generated_contract_client_constructor(expr: &Expr) -> bool {
