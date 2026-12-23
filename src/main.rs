@@ -5629,32 +5629,39 @@ fn is_test_only_attr(attr: &syn::Attribute) -> bool {
     false
 }
 
-/// Inclusive line ranges of top-level `#[cfg(test)]` modules and `#[test]`
-/// functions. Nested items inside non-test modules are not inspected.
-fn test_only_line_ranges(file: &syn::File) -> Vec<(usize, usize)> {
+/// Byte ranges of test-only modules and functions, including nested items.
+fn test_only_ranges(source: &str, file: &syn::File) -> Vec<(usize, usize)> {
     use syn::spanned::Spanned;
-    struct TestRanges(Vec<(usize, usize)>);
-    impl<'ast> Visit<'ast> for TestRanges {
+    struct TestRanges<'a> {
+        source: &'a str,
+        ranges: Vec<(usize, usize)>,
+    }
+    impl<'ast> Visit<'ast> for TestRanges<'_> {
         fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
             if item.attrs.iter().any(is_test_only_attr) {
-                let span = item.span();
-                self.0.push((span.start().line, span.end().line));
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
             } else {
                 visit::visit_item_mod(self, item);
             }
         }
         fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
             if item.attrs.iter().any(is_test_only_attr) {
-                let span = item.span();
-                self.0.push((span.start().line, span.end().line));
+                if let Some((start, end, _)) = span_to_offsets(self.source, item.span()) {
+                    self.ranges.push((start, end));
+                }
             } else {
                 visit::visit_item_fn(self, item);
             }
         }
     }
-    let mut visitor = TestRanges(Vec::new());
+    let mut visitor = TestRanges {
+        source,
+        ranges: Vec::new(),
+    };
     visitor.visit_file(file);
-    visitor.0
+    visitor.ranges
 }
 
 /// Parses `allow(OPERATOR) reason: TEXT` after the directive prefix.
@@ -5938,7 +5945,7 @@ fn discover_mutants_detailed(
         // this parsed file. Never consult other modules, crates, or glob imports.
         sdk_reexports::normalize(&mut syntax);
         let test_ranges = if production_only {
-            test_only_line_ranges(&syntax)
+            test_only_ranges(&source, &syntax)
         } else {
             Vec::new()
         };
@@ -5954,7 +5961,7 @@ fn discover_mutants_detailed(
             file_mutants.retain(|m| {
                 !test_ranges
                     .iter()
-                    .any(|(start, end)| (*start..=*end).contains(&m.span.line))
+                    .any(|(start, end)| (*start..*end).contains(&m.start_byte))
             });
         }
         mutants.extend(file_mutants);
@@ -10515,18 +10522,16 @@ mod selection_profile_tests {
         assert!(is_test_only_path(Path::new("tests/foo.rs")));
         assert!(is_test_only_path(Path::new("src/foo_tests.rs")));
         assert!(!is_test_only_path(Path::new("src/foo.rs")));
-        let file = syn::parse_file(
-            "pub fn live() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n#[test]\nfn top() {}\n",
-        )
-        .expect("fixture should parse");
-        let ranges = test_only_line_ranges(&file);
+        let source = "pub fn live() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n#[test]\nfn top() {}\n";
+        let file = syn::parse_file(source).expect("fixture should parse");
+        let ranges = test_only_ranges(source, &file);
         assert_eq!(ranges.len(), 2);
         assert!(!ranges
             .iter()
-            .any(|(start, end)| (*start..=*end).contains(&1)));
+            .any(|(start, end)| (*start..*end).contains(&source.find("live").unwrap())));
         assert!(ranges
             .iter()
-            .any(|(start, end)| (*start..=*end).contains(&3)));
+            .any(|(start, end)| (*start..*end).contains(&source.find("mod tests").unwrap())));
     }
 
     #[test]
@@ -10547,14 +10552,27 @@ mod selection_profile_tests {
 mod maintainer_nested_test_regression {
     use super::*;
     #[test]
+    fn same_line_production_code_is_not_excluded() {
+        let source = "#[cfg(test)] mod tests { fn helper() {} } fn production() {}";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_ranges(source, &syntax);
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("helper").unwrap())));
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&source.find("production").unwrap())));
+    }
+
+    #[test]
     fn nested_cfg_test_modules_are_excluded() {
         let source = "mod outer {\n #[cfg(test)]\n mod tests {\n  fn test_only() {}\n }\n}\n";
         let syntax = syn::parse_file(source).unwrap();
-        let ranges = test_only_line_ranges(&syntax);
+        let ranges = test_only_ranges(&source, &syntax);
         assert!(
             ranges
                 .iter()
-                .any(|(start, end)| (*start..=*end).contains(&4)),
+                .any(|(start, end)| (*start..*end).contains(&source.find("fn test_only").unwrap())),
             "nested test module not detected: {ranges:?}"
         );
     }
