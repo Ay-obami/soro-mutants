@@ -38,6 +38,7 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     ("CALL-001", "replace direct Env::invoke_contract dependency address with another typed Address parameter"),
     ("CALL-002", "replace a generated contract-client call argument with another compatible typed parameter"),
     ("CALL-003", "remove a supported generated contract-client return mismatch check"),
+    ("CALL-004", "invert a generated contract-client return equality check"),
     (
         "EVENT-001",
         "remove a Soroban event publication (env.events().publish(...))",
