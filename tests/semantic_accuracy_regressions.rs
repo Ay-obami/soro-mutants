@@ -579,3 +579,22 @@ fn reexport_modules_resolve_relative_to_the_declaring_file() {
     assert_eq!(count(&mutants, "AUTH-001"), 1, "{mutants:#?}");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn nested_local_env_does_not_mask_qualified_sdk_env() {
+    let root = project(
+        r#"
+        mod fake {
+            struct Env;
+            fn local(env: Env) { env.events().publish(("topic",), 1); }
+            fn qualified(env: soroban_sdk::Env) { env.events().publish(("topic",), 1); }
+        }
+    "#,
+    );
+    let mutants = list(&root);
+    assert_eq!(count(&mutants, "EVENT-001"), 1, "{mutants:#?}");
+    assert!(mutants
+        .iter()
+        .any(|m| m["function"].as_str().unwrap_or("").ends_with("qualified")));
+    fs::remove_dir_all(root).unwrap();
+}
