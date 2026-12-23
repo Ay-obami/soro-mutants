@@ -174,6 +174,18 @@ pub fn parse_exclude_glob(value: &str) -> Result<Glob, String> {
         })
 }
 
+/// Parse and build an include-path glob (`--include-path`).
+///
+/// Uses the same syntax as `--exclude-path`: project-relative, `/`-separated,
+/// `*` does not cross directories, `**` does.
+pub fn parse_include_glob(value: &str) -> Result<Glob, String> {
+    parse_exclude_glob(value).map_err(|message| {
+        message
+            .replacen("exclude-path glob", "include-path glob", 1)
+            .replacen("exclude glob pattern", "include glob pattern", 1)
+    })
+}
+
 /// Shard selection specifier (1-based index and total count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shard {

@@ -9,7 +9,8 @@ mod sdk_reexports;
 use anyhow::{bail, Context, Result};
 use cargo_soro_mutants::{
     filters::{
-        parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard,
+        parse_exclude_glob, parse_file_filter, parse_function_filter, parse_include_glob,
+        parse_operator, Shard,
     },
     operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
     parser::{self, MAX_RUST_SOURCE_BYTES, MAX_RUST_SYNTAX_NESTING},
@@ -93,6 +94,12 @@ impl TypedValueParser for OperatorValueParser {
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Read project defaults from this JSON config file (see docs/project-config.md).
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Ignore any project config file, including soro-mutants.json in the project root.
+    #[arg(long, global = true, conflicts_with = "config")]
+    no_config: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -124,6 +131,9 @@ enum Commands {
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
@@ -193,6 +203,9 @@ enum Commands {
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
         exclude_path: Vec<globset::Glob>,
+        /// Only select source files matching a project-relative glob (repeatable); exclusions still win.
+        #[arg(long, value_name = "GLOB", value_parser = parse_include_glob)]
+        include_path: Vec<globset::Glob>,
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
@@ -347,6 +360,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Print the package names discovered under PATH, one per line (used by shell completion).
+    #[command(hide = true)]
+    CompletePackages {
+        /// Cargo project or workspace to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Generate shell completion scripts on stdout.
     Completions {
         /// Target shell (bash, zsh, fish, or powershell).
@@ -387,7 +407,7 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
 
     if matches!(shell, CompletionShell::Bash) {
         let script = String::from_utf8_lossy(&output);
-        return script
+        let mut script = script
             .replace(
                 r#"COMPREPLY=($(compgen -f "${cur}"))"#,
                 r#"COMPREPLY=()
@@ -396,9 +416,89 @@ fn completion_script(shell: CompletionShell) -> Vec<u8> {
                     done < <(compgen -f -- "${cur}")"#,
             )
             .into_bytes();
+        script.extend_from_slice(BASH_PACKAGE_COMPLETION.as_bytes());
+        return script;
+    }
+
+    if matches!(shell, CompletionShell::Fish) {
+        output.extend_from_slice(FISH_PACKAGE_COMPLETION.as_bytes());
     }
 
     output
+}
+
+/// Bash wrapper completing `-p`/`--package` with packages discovered by
+/// `complete-packages`, which reads `cargo metadata --no-deps` (no build
+/// scripts run) or falls back to parsing manifests. Other words use the
+/// generated completion unchanged.
+const BASH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+_cargo_soro_mutants_dynamic() {
+    local cur prev root word i completion names
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    case "$prev" in
+        -p|--package)
+            root="."
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                word="${COMP_WORDS[i]}"
+                case "$word" in
+                    -*) continue ;;
+                esac
+                if [[ -d "$word" ]]; then
+                    root="$word"
+                    break
+                fi
+            done
+            names=$(cargo-soro-mutants complete-packages "$root" 2>/dev/null)
+            COMPREPLY=()
+            while IFS= read -r completion; do
+                COMPREPLY+=("$completion")
+            done < <(compgen -W "$names" -- "$cur")
+            return 0
+            ;;
+    esac
+    _cargo-soro-mutants "$@"
+}
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _cargo_soro_mutants_dynamic -o nosort -o bashdefault -o default cargo-soro-mutants
+else
+    complete -F _cargo_soro_mutants_dynamic -o bashdefault -o default cargo-soro-mutants
+fi
+"#;
+
+/// Fish completion of discovered packages for `-p`/`--package` of the current directory.
+const FISH_PACKAGE_COMPLETION: &str = r#"
+# Dynamic workspace package-name completion for -p/--package.
+complete -c cargo-soro-mutants -n "__fish_seen_subcommand_from list test" -s p -l package -x -a "(cargo-soro-mutants complete-packages . 2>/dev/null)"
+"#;
+
+/// Package names safe to hand to a shell word list: no whitespace, quotes or
+/// leading dash.
+fn completion_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Sorted, de-duplicated discovered package names for shell completion.
+///
+/// Never executes build scripts and never writes to the project. A path that
+/// does not exist or has no Cargo manifest yields no names.
+fn completion_package_names(root: &Path) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = cargo_soro_mutants::workspace::discover_packages(&root)
+        .into_iter()
+        .map(|package| package.name)
+        .filter(|name| completion_safe_package_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
@@ -438,6 +538,34 @@ fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
         builder.add(pattern);
     }
     builder.build().context("cannot build exclude-path matcher")
+}
+
+/// Builds the `--include-path` matcher; `None` means no include filter is active.
+fn inclusion_set(patterns: &[globset::Glob]) -> Result<Option<GlobSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(pattern.clone());
+    }
+    builder
+        .build()
+        .map(Some)
+        .context("cannot build include-path matcher")
+}
+
+/// Keeps only mutants whose project-relative path matches an include glob.
+/// Separators are normalized to `/`, and exclusions have already been applied
+/// during discovery, so an excluded path stays excluded.
+fn retain_included(mutants: Vec<Mutant>, include: Option<&GlobSet>) -> Vec<Mutant> {
+    let Some(include) = include else {
+        return mutants;
+    };
+    mutants
+        .into_iter()
+        .filter(|mutant| include.is_match(normalized_report_path(&mutant.file)))
+        .collect()
 }
 
 fn normalized_report_path(path: &Path) -> String {
@@ -2565,6 +2693,7 @@ struct SelectionFilters<'a> {
     package: &'a [String],
     operator: Option<&'a str>,
     exclude_globs: Vec<String>,
+    include_globs: Vec<String>,
     shard: Option<Shard>,
     sample: Option<SampleSpec>,
     file: Option<&'a str>,
@@ -2591,6 +2720,11 @@ impl SelectionFilters<'_> {
             self.exclude_globs
                 .iter()
                 .map(|glob| format!("--exclude-path {glob}")),
+        );
+        filters.extend(
+            self.include_globs
+                .iter()
+                .map(|glob| format!("--include-path {glob}")),
         );
         filters
     }
@@ -2668,14 +2802,24 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn parse_cli(args: Vec<OsString>) -> Cli {
     let mut command = Cli::command();
     if env::var_os("NO_COLOR").is_some() {
         // Apply before parsing so help and argument errors also honor NO_COLOR.
         command = command.color(ColorChoice::Never);
     }
-    let matches = command.get_matches_from(normalized_args());
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let matches = command.get_matches_from(args);
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
+
+fn run() -> Result<()> {
+    let args = normalized_args();
+    let mut cli = parse_cli(args.clone());
+    if let Some(configured) = project_config_args(&args, &cli)? {
+        // Config values are injected as ordinary options, so CLI flags that
+        // were given explicitly still win.
+        cli = parse_cli(configured);
+    }
 
     let mut stdout = output::stdout();
     match cli.command {
@@ -2684,6 +2828,7 @@ fn run() -> Result<()> {
             package,
             operator,
             exclude_path,
+            include_path,
             shard,
             sample,
             sample_seed,
@@ -2712,6 +2857,10 @@ fn run() -> Result<()> {
                         .iter()
                         .map(|glob| glob.glob().to_string())
                         .collect(),
+                    include_globs: include_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
                     shard,
                     sample,
                     file: file.as_deref(),
@@ -2732,6 +2881,7 @@ fn run() -> Result<()> {
                     function.as_deref(),
                     &exclusion_set(exclude_path)?,
                 )?;
+                let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
                 let after_discovery = mutants.len();
                 let mutants = filter_changed_mutants(
                     &root,
@@ -2851,6 +3001,7 @@ fn run() -> Result<()> {
             package,
             operator,
             exclude_path,
+            include_path,
             shard,
             sample,
             sample_seed,
@@ -2927,6 +3078,10 @@ fn run() -> Result<()> {
                 package: &package,
                 operator: operator.as_deref(),
                 exclude_globs: exclude_globs.clone(),
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard,
                 sample,
                 file: file.as_deref(),
@@ -2947,6 +3102,7 @@ fn run() -> Result<()> {
                 function.as_deref(),
                 &exclusion_set(exclude_path)?,
             )?;
+            let mutants = retain_included(mutants, inclusion_set(&include_path)?.as_ref());
             let after_discovery = mutants.len();
             let mutants = filter_changed_mutants(
                 &root,
@@ -3056,6 +3212,10 @@ fn run() -> Result<()> {
                 function: function.clone(),
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
                 exclude_globs,
+                include_globs: include_path
+                    .iter()
+                    .map(|glob| glob.glob().to_string())
+                    .collect(),
                 shard: shard.map(|value| format!("{}/{}", value.index, value.total)),
                 sample: sample.map(|value| format!("{}@{}", value.count, value.seed)),
                 changed_file: changed_file
@@ -3445,6 +3605,11 @@ fn run() -> Result<()> {
                 )?;
             } else {
                 print_operators(&mut stdout)?;
+            }
+        }
+        Commands::CompletePackages { path } => {
+            for name in completion_package_names(&path) {
+                writeln!(stdout, "{name}")?;
             }
         }
         Commands::Completions { shell } => {
@@ -4721,6 +4886,195 @@ fn report_writer(output: Option<&Path>) -> Result<Box<dyn Write>> {
     }
 }
 
+/// File name looked up in the project root when `--config` is not given.
+const PROJECT_CONFIG_FILE: &str = "soro-mutants.json";
+const PROJECT_CONFIG_VERSION: u32 = 1;
+
+/// Versioned project defaults (`docs/project-config.md`). Unknown keys are
+/// rejected, and no key can carry a command to execute.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectConfig {
+    version: u32,
+    #[serde(default)]
+    package: Vec<String>,
+    operator: Option<String>,
+    #[serde(default)]
+    exclude_path: Vec<String>,
+    #[serde(default)]
+    include_path: Vec<String>,
+    file: Option<String>,
+    function: Option<String>,
+    runner: Option<String>,
+    timeout: Option<String>,
+    jobs: Option<u16>,
+}
+
+fn load_project_config(path: &Path) -> Result<ProjectConfig> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("cannot read project config {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if value.get("test_command").is_some() {
+        bail!(
+            "invalid project config {}: test_command is not allowed in a config file; pass --test-command explicitly",
+            path.display()
+        );
+    }
+    let config: ProjectConfig = serde_json::from_value(value)
+        .map_err(|error| anyhow::anyhow!("invalid project config {}: {error}", path.display()))?;
+    if config.version != PROJECT_CONFIG_VERSION {
+        bail!(
+            "unsupported project config version {} in {} (supported: {})",
+            config.version,
+            path.display(),
+            PROJECT_CONFIG_VERSION
+        );
+    }
+    if let Some(operator) = &config.operator {
+        parse_operator(operator).map_err(|message| {
+            anyhow::anyhow!("invalid project config {}: {message}", path.display())
+        })?;
+    }
+    if let Some(runner) = &config.runner {
+        if !matches!(runner.as_str(), "cargo-test" | "nextest") {
+            bail!(
+                "invalid project config {}: runner must be cargo-test or nextest, got {runner:?}",
+                path.display()
+            );
+        }
+    }
+    Ok(config)
+}
+
+/// True when the command line already sets one of these flags (long form,
+/// `--flag=value`, or a short flag with an attached value). Stops at `--`.
+fn cli_sets_flag(args: &[OsString], long: &str, short: Option<char>) -> bool {
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        if arg == "--" {
+            break;
+        }
+        if arg == long || arg.starts_with(&format!("{long}=")) {
+            return true;
+        }
+        if let Some(short) = short {
+            if !arg.starts_with("--") && arg.starts_with(&format!("-{short}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl ProjectConfig {
+    /// Options this config contributes for a `list` or `test` run, as
+    /// `--flag=value` words in a fixed order. A flag the command line already
+    /// sets is skipped, so CLI values always take precedence.
+    fn as_args(&self, is_test: bool, cli_args: &[OsString]) -> Vec<OsString> {
+        let mut out: Vec<OsString> = Vec::new();
+        let mut add = |flag: &str, short: Option<char>, values: Vec<&str>| {
+            if values.is_empty() || cli_sets_flag(cli_args, flag, short) {
+                return;
+            }
+            for value in values {
+                out.push(OsString::from(format!("{flag}={value}")));
+            }
+        };
+        add(
+            "--package",
+            Some('p'),
+            self.package.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--operator",
+            None,
+            self.operator.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--exclude-path",
+            None,
+            self.exclude_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--include-path",
+            None,
+            self.include_path.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--file",
+            None,
+            self.file.iter().map(String::as_str).collect(),
+        );
+        add(
+            "--function",
+            None,
+            self.function.iter().map(String::as_str).collect(),
+        );
+        if is_test {
+            add(
+                "--runner",
+                None,
+                self.runner.iter().map(String::as_str).collect(),
+            );
+            add(
+                "--timeout",
+                None,
+                self.timeout.iter().map(String::as_str).collect(),
+            );
+            let jobs = self.jobs.map(|jobs| jobs.to_string());
+            add(
+                "--jobs",
+                Some('j'),
+                jobs.iter().map(String::as_str).collect(),
+            );
+        }
+        out
+    }
+}
+
+/// Returns the argument list with project-config defaults spliced in right
+/// after the `list`/`test` subcommand, or `None` when no config applies.
+///
+/// `--no-config` skips the lookup entirely; `--config PATH` must exist; without
+/// either, `soro-mutants.json` in the project root is used when present.
+fn project_config_args(args: &[OsString], cli: &Cli) -> Result<Option<Vec<OsString>>> {
+    let (path, is_test) = match &cli.command {
+        Commands::List { path, .. } => (path, false),
+        Commands::Test { path, .. } => (path, true),
+        _ => return Ok(None),
+    };
+    if cli.no_config {
+        return Ok(None);
+    }
+    let config_path = match &cli.config {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let candidate = path.join(PROJECT_CONFIG_FILE);
+            if !candidate.is_file() {
+                return Ok(None);
+            }
+            candidate
+        }
+    };
+    let config = load_project_config(&config_path)?;
+    let Some(subcommand) = args
+        .iter()
+        .skip(1)
+        .position(|arg| arg == "list" || arg == "test")
+        .map(|index| index + 1)
+    else {
+        return Ok(None);
+    };
+    let injected = config.as_args(is_test, &args[subcommand + 1..]);
+    if injected.is_empty() {
+        return Ok(None);
+    }
+    let mut configured = args.to_vec();
+    configured.splice(subcommand + 1..subcommand + 1, injected);
+    Ok(Some(configured))
+}
+
 fn normalized_args() -> Vec<OsString> {
     let mut args: Vec<OsString> = env::args_os().collect();
     if args
@@ -5905,6 +6259,12 @@ fn receiver_ident(expr: &Expr) -> Option<String> {
             .map(|segment| segment.ident.to_string()),
         Expr::Reference(reference) => receiver_ident(&reference.expr),
         Expr::Paren(paren) => receiver_ident(&paren.expr),
+        // `(*client)` reaches the same binding. The receiver is still matched
+        // by name against known typed bindings, so a deref of an unknown smart
+        // pointer (`*boxed`) is never recognized.
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_ident(&unary.expr)
+        }
         _ => None,
     }
 }
@@ -7854,6 +8214,90 @@ mod tests {
     }
 
     #[test]
+    fn project_config_fills_only_options_the_command_line_leaves_unset() {
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{"version":1,"package":["a","b"],"operator":"AUTH-001","include_path":["src/**"],"runner":"nextest","jobs":3}"#,
+        )
+        .unwrap();
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Nothing set on the command line: every config key applies, in fixed order.
+        assert_eq!(
+            config.as_args(true, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**",
+                "--runner=nextest",
+                "--jobs=3",
+            ])
+        );
+        // Explicit CLI flags (long, `=`, and attached short forms) win.
+        assert_eq!(
+            config.as_args(
+                true,
+                &args(&[
+                    ".",
+                    "--operator",
+                    "TTL-001",
+                    "-pvault",
+                    "--runner=cargo-test",
+                    "-j2"
+                ])
+            ),
+            args(&["--include-path=src/**"])
+        );
+        // `list` has no runner options, so those keys are not injected.
+        assert_eq!(
+            config.as_args(false, &args(&["."])),
+            args(&[
+                "--package=a",
+                "--package=b",
+                "--operator=AUTH-001",
+                "--include-path=src/**"
+            ])
+        );
+        // Flags after `--` are not options.
+        assert!(cli_sets_flag(
+            &args(&["--operator", "X"]),
+            "--operator",
+            None
+        ));
+        assert!(!cli_sets_flag(
+            &args(&["--", "--operator"]),
+            "--operator",
+            None
+        ));
+    }
+
+    #[test]
+    fn project_config_rejects_unknown_keys_commands_and_bad_versions() {
+        let dir = std::env::temp_dir().join(format!("soro-config-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let error = |text: &str| {
+            load_project_config(&write("case.json", text))
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert!(load_project_config(&write("ok.json", r#"{"version":1,"package":["a"]}"#)).is_ok());
+        assert!(error(r#"{"version":1,"bogus":true}"#).contains("invalid project config"));
+        assert!(error(r#"{"version":2}"#).contains("unsupported project config version 2"));
+        assert!(error(r#"{"version":1,"test_command":"rm -rf /"}"#)
+            .contains("test_command is not allowed"));
+        assert!(error(r#"{"version":1,"operator":"NOPE-1"}"#).contains("unknown operator"));
+        assert!(error(r#"{"version":1,"runner":"make"}"#).contains("runner must be"));
+        assert!(error("{").contains("invalid project config"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clean_removes_only_generated_state() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8214,6 +8658,60 @@ mod tests {
         );
 
         assert!(mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn parenthesized_and_dereferenced_known_accessor_gets_ttl_mutant() {
+        let parenthesized = mutations_for(
+            r#"
+            fn keep_alive(env: Env, key: DataKey) {
+                let persistent = env.storage().persistent();
+                (persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert_eq!(
+            parenthesized
+                .iter()
+                .filter(|m| m.operator == "TTL-001")
+                .count(),
+            1
+        );
+
+        let dereferenced = mutations_for(
+            r#"
+            fn keep_alive(persistent: &soroban_sdk::storage::Persistent, key: DataKey) {
+                (*persistent).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        let removal = dereferenced
+            .iter()
+            .find(|m| m.operator == "TTL-001")
+            .expect("deref of a known typed accessor should be recognized");
+        assert!(removal.original.contains("(*persistent)"));
+    }
+
+    #[test]
+    fn dereferenced_unknown_smart_pointer_gets_no_ttl_mutant() {
+        let mutants = mutations_for(
+            r#"
+            fn keep_alive(cache: Box<Cache>, boxed: Box<soroban_sdk::storage::Persistent>, key: DataKey) {
+                (*cache).extend_ttl(&key, 100, 1000);
+                (*boxed).extend_ttl(&key, 100, 1000);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "TTL-001"));
+    }
+
+    #[test]
+    fn deref_receiver_ident_unwraps_only_plain_bindings() {
+        let ident = |source: &str| receiver_ident(&syn::parse_str::<Expr>(source).unwrap());
+        assert_eq!(ident("(*client)").as_deref(), Some("client"));
+        assert_eq!(ident("*&client").as_deref(), Some("client"));
+        assert_eq!(ident("*self.client"), None);
+        assert_eq!(ident("-value"), None);
     }
 
     #[test]
