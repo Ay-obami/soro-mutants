@@ -171,6 +171,28 @@ When `complete` is `false`, outcome counts and any score computed from them desc
 
 When `test --timing` is set, `metadata.timing` holds run-level phase durations in milliseconds: `discovery_ms`, `baseline_ms`, `mutant_wall_ms`, `compile_ms`, and `test_ms`. Each result then has `timing` with `total_ms`, and `compile_ms` and `test_ms` when those gates ran. Both fields are absent without the flag, so existing consumers are unaffected. The values vary between runs.
 
+### File-qualified function summaries and build identity
+
+The additive by_file_and_function map groups counts first by normalized
+project-relative file and then by qualified function name. The existing
+by_function map remains available for consumers that rely on aggregate names.
+
+Test metadata and operators JSON include the tool_version, target_triple and
+build_revision. Build revision is null unless SORO_MUTANTS_BUILD_REVISION
+is supplied when building. The build identity contains no timestamp.
+
+### Selection metadata and baseline failures
+
+List and test metadata record requested packages, diff base, changed-function
+mode and excluded path globs when filtering is active. An empty packages list
+means the whole workspace was selected.
+
+With test --json --json-baseline-failure, baseline test failures and
+timeouts emit a structured failure object with phase, classification and
+exit code or timeout. It contains no mutation results or score, and does
+not include raw command output. The command still exits with the normal
+baseline-failure status.
+
 ### Discovery counts
 
 Project `list --json` reports `discovery_counts`; `test --json` includes the

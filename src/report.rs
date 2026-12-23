@@ -213,6 +213,25 @@ pub fn summary_by_function<R: ReportRecord>(results: &[R]) -> BTreeMap<String, O
     map
 }
 
+/// File-qualified function counts, preserving identically named functions
+/// from different source files as separate entries.
+pub fn summary_by_file_and_function<R: ReportRecord>(
+    results: &[R],
+) -> BTreeMap<String, BTreeMap<String, OutcomeCounts>> {
+    let mut files: BTreeMap<String, BTreeMap<String, OutcomeCounts>> = BTreeMap::new();
+    for result in results {
+        if let Some(function) = result.function() {
+            files
+                .entry(result.file())
+                .or_default()
+                .entry(function.to_owned())
+                .or_default()
+                .record(result.outcome());
+        }
+    }
+    files
+}
+
 /// Equivalence-suppression block shared by the list and test envelopes.
 #[derive(Serialize)]
 pub struct JsonSuppression<'a, D> {
@@ -248,6 +267,8 @@ pub struct JsonTestReport<'a, Record = ReportResult, Metadata = ReportMetadata, 
     pub by_file: Option<BTreeMap<String, OutcomeCounts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_function: Option<BTreeMap<String, OutcomeCounts>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_file_and_function: Option<BTreeMap<String, BTreeMap<String, OutcomeCounts>>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -298,6 +319,7 @@ pub fn serialize_json(
         by_operator: None,
         by_file: None,
         by_function: None,
+        by_file_and_function: None,
     };
     serde_json::to_string_pretty(&report).map_err(|e| format!("JSON serialization error: {e}"))
 }
@@ -315,6 +337,7 @@ pub fn serialize_json_with_breakdowns(
         by_operator: Some(summary_by_operator(results)),
         by_file: Some(summary_by_file(results)),
         by_function: Some(summary_by_function(results)),
+        by_file_and_function: Some(summary_by_file_and_function(results)),
     };
     serde_json::to_string_pretty(&report).map_err(|e| format!("JSON serialization error: {e}"))
 }
@@ -474,6 +497,18 @@ mod scalability_tests {
         assert_eq!(counts.viable(), 4);
         assert_eq!(counts.score(), 50.0);
         assert_eq!(OutcomeCounts::default().score(), 0.0);
+    }
+
+    #[test]
+    fn qualified_functions_do_not_merge_across_files() {
+        let mut records = synthetic_results(2);
+        records[0].mutant.function = Some("same".into());
+        records[1].mutant.function = Some("same".into());
+        let qualified = summary_by_file_and_function(&records);
+        assert_eq!(qualified.len(), 2);
+        assert_eq!(qualified["src/contract_000.rs"]["same"].killed, 1);
+        assert_eq!(qualified["src/contract_001.rs"]["same"].survived, 1);
+        assert_eq!(summary_by_function(&records)["same"].generated, 2);
     }
 
     #[test]
