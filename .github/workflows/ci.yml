@@ -36,6 +36,11 @@ jobs:
         run: .github/scripts/check-runtime-budget.sh 30 cargo test --bin cargo-soro-mutants property_source_replacements_preserve_bytes_outside_selected_range
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Validate report JSON schemas
+        run: |
+          python3 -m pip install jsonschema==4.26.0
+          cargo build --bin cargo-soro-mutants
+          python3 .github/scripts/check-report-schemas.py
       - name: Verify operator matrix and canonical documentation
         run: python3 .github/scripts/check-operator-docs.py
       - name: Package
