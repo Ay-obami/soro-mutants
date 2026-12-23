@@ -30,4 +30,16 @@ impl TokenCompileViabilityContract {
         client_a.transfer(&from, &to, &amount);
         client_b.transfer(&to, &from, &amount);
     }
+
+    pub fn do_approve(
+        env: Env,
+        token: Address,
+        owner: Address,
+        spender: Address,
+        amount: i128,
+        expiration_ledger: u32,
+    ) {
+        let client = token::Client::new(&env, &token);
+        client.approve(&owner, &spender, &amount, &expiration_ledger);
+    }
 }

@@ -1,6 +1,6 @@
 # Fixture Coverage Matrix
 
-This document tracks fixture test coverage for all 23 built-in semantic mutation operators in Soro Mutants.
+This document tracks fixture test coverage for all 27 built-in semantic mutation operators in Soro Mutants.
 
 ## Matrix Overview
 
@@ -31,11 +31,15 @@ Coverage dimensions tracked:
 | **EVENT-003** | Replace Address field in typed event with another Address | `fixtures/weak-event-actor` | Single-address event structs | `fixtures/weak-event-actor` | `fixtures/strong-event-actor` | Viable | Yes |
 | **EVENT-004** | Replace numeric field in typed event with zero | `fixtures/weak-event-value` | Non-numeric event fields | `fixtures/weak-event-value` | `fixtures/strong-event-value` | Viable | Yes |
 | **EVENT-005** | Replace typed event topic Address with another Address | `fixtures/weak-event-topic` | Non-topic struct fields | `fixtures/weak-event-topic` | `fixtures/strong-event-topic` | Viable | Yes |
+| **EVENT-006** | Replace typed event topic symbol literal with another valid symbol | `fixtures/weak-event-topic-symbol` | Non-topic and non-Symbol symbol values | `fixtures/weak-event-topic-symbol` | `fixtures/strong-event-topic-symbol` | Viable | Yes |
+| **EVENT-007** | Invert boolean field in typed event at publication | `fixtures/weak-event-boolean` | Non-event and incompatible fields | `fixtures/weak-event-boolean` | `fixtures/strong-event-boolean` | Viable | Yes |
 | **STORAGE-001** | Replace direct storage class accessor with another storage class | `fixtures/weak-storage-class` | Non-storage instance calls | `fixtures/weak-storage-class` | `fixtures/strong-storage-class` | Viable | Yes |
 | **TOKEN-001** | Swap sender and recipient of token transfer | `fixtures/equivalence-negative` | `fixtures/equivalence-positive` | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
 | **TOKEN-002** | Swap owner and spender Address of token allowance call | `fixtures/weak-token-allowance` | Identical owner/spender | `fixtures/weak-token-allowance` | `fixtures/strong-token-allowance` | Viable | Yes |
 | **TOKEN-003** | Replace typed token transfer amount with zero or one | `fixtures/weak-token-amount` | Non-transfer amount calls | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
 | **TOKEN-004** | Replace token client receiver with another in-scope token client | `fixtures/weak-token-client` | Single-client scopes | `fixtures/weak-token-client` | `fixtures/strong-token-client` | Viable | Yes |
+| **TOKEN-005** | Remove standalone typed token-client approve statement | `fixtures/weak-token-allowance` | Unrelated or embedded approve calls | `fixtures/weak-token-allowance` | `fixtures/strong-token-allowance` | Viable | Yes |
+| **TOKEN-006** | Replace typed token approve expiration ledger with zero | `fixtures/weak-token-allowance` | Unsupported expiration signatures | `fixtures/weak-token-allowance` | `fixtures/strong-token-allowance` | Viable | Yes |
 | **TTL-001** | Remove an `extend_ttl()` call on storage accessor | `fixtures/weak-ttl-lifecycle` | Generic non-Soroban methods | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
 | **TTL-002** | Renew storage TTL even when remaining lifetime exceeds threshold | `fixtures/weak-ttl-lifecycle` | Unrelated numeric bounds | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
 | **TTL-003** | Shorten storage TTL extension target to its threshold | `fixtures/weak-ttl-lifecycle` | Inverted threshold/target | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
@@ -78,9 +82,10 @@ The boundary follows the pinned SDK token interface: an entry expires when
 See the [25.3.0 token interface](https://github.com/stellar/rs-soroban-sdk/blob/v25.3.0/soroban-sdk/src/token.rs)
 and [ledger test utilities](https://github.com/stellar/rs-soroban-sdk/blob/v25.3.0/soroban-sdk/src/testutils.rs).
 
-These are baseline SDK allowance-policy assertions, distinct from swapping
-the owner/spender arguments. There is no new allowance-expiration mutation
-operator, changed TOKEN-002 meaning, or security finding.
+These SDK allowance-policy assertions also back **TOKEN-005** (removing the
+standalone `approve` statement) and **TOKEN-006** (replacing the typed
+`u32` expiration ledger argument with `&0`) without changing the approved
+amount. They remain distinct from swapping the owner/spender arguments.
 
 ```bash
 cargo test --locked --manifest-path fixtures/strong-token-allowance/Cargo.toml

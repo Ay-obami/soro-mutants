@@ -107,6 +107,14 @@ jobs:
             weak: weak-event-topic
             strong: strong-event-topic
             expected: EVENT-005
+          - name: event-topic-symbol
+            weak: weak-event-topic-symbol
+            strong: strong-event-topic-symbol
+            expected: EVENT-006
+          - name: event-boolean
+            weak: weak-event-boolean
+            strong: strong-event-boolean
+            expected: EVENT-007
           - name: token-amount
             weak: weak-token-amount
             strong: strong-token-amount
@@ -115,6 +123,10 @@ jobs:
             weak: weak-token-allowance
             strong: strong-token-allowance
             expected: TOKEN-002
+          - name: token-approve-expiration
+            weak: weak-token-allowance
+            strong: strong-token-allowance
+            expected: TOKEN-005,TOKEN-006
           - name: token-client
             weak: weak-token-client
             strong: strong-token-client
