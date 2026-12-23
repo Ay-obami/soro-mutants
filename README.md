@@ -189,6 +189,20 @@ cargo soro-mutants test /path/to/project \
   --test-command 'cargo test -q -p phoenix-pool admin_change'
 ```
 
+Without Bash, name the program and pass each argument literally. See
+[direct execution](docs/process-execution.md#direct-execution-without-bash):
+
+```bash
+cargo soro-mutants test . --test-program cargo --test-arg=test --test-arg=-q
+```
+
+Replay one mutant after unrelated edits, using the `replay_fingerprint` from a JSON
+report. See [mutant replay](docs/mutant-replay.md):
+
+```bash
+cargo soro-mutants test . --fingerprint 0123456789abcdef
+```
+
 ### Common CI workflows
 
 Run a focused mutation gate for files changed in a pull request:

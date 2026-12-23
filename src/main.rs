@@ -218,6 +218,9 @@ enum Commands {
         /// With --diff-base, select only functions intersecting changed lines.
         #[arg(long, requires = "diff_base")]
         changed_functions: bool,
+        /// Select the one mutant with this replay_fingerprint from `list --json`; fails on no or several matches.
+        #[arg(long, value_name = "HEX", value_parser = parse_replay_fingerprint, conflicts_with_all = ["shard", "sample"])]
+        fingerprint: Option<String>,
         /// Emit machine-readable JSON on stdout.
         #[arg(long)]
         json: bool,
@@ -358,6 +361,9 @@ enum Commands {
         /// With --diff-base, select only functions intersecting changed lines.
         #[arg(long, requires = "diff_base")]
         changed_functions: bool,
+        /// Select the one mutant with this replay_fingerprint from `list --json`; fails on no or several matches.
+        #[arg(long, value_name = "HEX", value_parser = parse_replay_fingerprint, conflicts_with_all = ["shard", "sample"])]
+        fingerprint: Option<String>,
         /// Run the configured test command from this directory relative to PATH.
         #[arg(long)]
         test_dir: Option<PathBuf>,
@@ -747,6 +753,9 @@ struct Mutant {
     original: String,
     replacement: String,
     description: String,
+    /// Line-independent identity accepted by `--fingerprint`; see [`replay_fingerprint`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    replay_fingerprint: String,
     #[serde(skip)]
     start_byte: usize,
     #[serde(skip)]
@@ -1977,6 +1986,14 @@ impl<'a> SemanticVisitor<'a> {
 
         self.mutants.push(Mutant {
             id: String::new(),
+            replay_fingerprint: replay_fingerprint(
+                operator,
+                &self.file,
+                self.current_function.as_deref(),
+                self.source,
+                start..end,
+                &replacement,
+            ),
             operator: operator.to_string(),
             file: self.file.clone(),
             function: self.current_function.clone(),
@@ -2043,6 +2060,14 @@ impl<'a> SemanticVisitor<'a> {
         let method = ident_unraw(&node.method);
         self.mutants.push(Mutant {
             id: String::new(),
+            replay_fingerprint: replay_fingerprint(
+                "TOKEN-002",
+                &self.file,
+                self.current_function.as_deref(),
+                self.source,
+                first_start..second_end,
+                &replacement,
+            ),
             operator: "TOKEN-002".to_owned(),
             file: self.file.clone(),
             function: self.current_function.clone(),
@@ -3229,6 +3254,7 @@ fn run() -> Result<()> {
             changed_file,
             diff_base,
             changed_functions,
+            fingerprint,
             json,
             count_only,
             explain_skipped,
@@ -3297,6 +3323,7 @@ fn run() -> Result<()> {
                     diff_base.as_deref(),
                     changed_functions,
                 )?;
+                let mutants = select_fingerprint(mutants, fingerprint.as_deref())?;
                 let (mutants, sampling) = select_sample(mutants, sample);
                 let after_changed = mutants.len();
                 let mutants = select_shard(mutants, shard);
@@ -3423,6 +3450,7 @@ fn run() -> Result<()> {
             changed_file,
             diff_base,
             changed_functions,
+            fingerprint,
             test_dir,
             target_dir,
             scratch_dir,
@@ -3555,6 +3583,7 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
+            let mutants = select_fingerprint(mutants, fingerprint.as_deref())?;
             let (mutants, sampling) = select_sample(mutants, sample);
             let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
@@ -3684,6 +3713,7 @@ fn run() -> Result<()> {
                     .collect(),
                 diff_base: diff_base.clone(),
                 changed_functions,
+                fingerprint,
                 jobs: usize::from(jobs),
                 scratch_dir: scratch_dir
                     .as_ref()
@@ -8370,6 +8400,78 @@ fn mutant_fingerprint(mutant: &Mutant) -> String {
     hasher.hex()
 }
 
+/// Identity of one edit that survives unrelated source changes.
+///
+/// Unlike [`mutant_fingerprint`], it contains no line, column, or ID. It covers
+/// the operator, file, enclosing function, replacement, and the source lines the
+/// edit touches, with whitespace runs collapsed so re-indenting does not matter.
+/// Two identical edits share a fingerprint on purpose: an ordinal would silently
+/// point at a different edit once another copy is added above it.
+fn replay_fingerprint(
+    operator: &str,
+    file: &Path,
+    function: Option<&str>,
+    source: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+) -> String {
+    let line_start = source[..range.start].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = source[range.end..]
+        .find('\n')
+        .map_or(source.len(), |at| range.end + at);
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut hasher = DeterministicHasher::new();
+    hasher.write_str(operator);
+    hasher.write_str(&normalized_report_path(file));
+    hasher.write_str(function.unwrap_or_default());
+    hasher.write_str(&collapse(&source[line_start..range.start]));
+    hasher.write_str(&collapse(&source[range.clone()]));
+    hasher.write_str(&collapse(&source[range.end..line_end]));
+    hasher.write_str(&collapse(replacement));
+    hasher.hex()
+}
+
+fn parse_replay_fingerprint(value: &str) -> std::result::Result<String, String> {
+    if value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(
+            "expected the 16 hexadecimal digits of a replay_fingerprint from `list --json`"
+                .to_owned(),
+        )
+    }
+}
+
+/// Keep exactly the mutant named by `--fingerprint`. No match and more than one
+/// match are errors, so a replay never runs a different edit or nothing at all.
+fn select_fingerprint(mutants: Vec<Mutant>, fingerprint: Option<&str>) -> Result<Vec<Mutant>> {
+    let Some(fingerprint) = fingerprint else {
+        return Ok(mutants);
+    };
+    let considered = mutants.len();
+    let matching: Vec<Mutant> = mutants
+        .into_iter()
+        .filter(|mutant| mutant.replay_fingerprint == fingerprint)
+        .collect();
+    match matching.len() {
+        0 => bail!(
+            "no mutant matches --fingerprint {fingerprint} ({considered} mutant(s) considered); the edited line, function, or file may have changed, or another filter excludes it"
+        ),
+        1 => Ok(matching),
+        count => {
+            let locations = matching
+                .iter()
+                .map(|mutant| format!("{} {}", mutant.id, mutant_location(mutant)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "ambiguous --fingerprint {fingerprint}: {count} identical edits match ({locations}); make the source lines distinct to replay one of them"
+            )
+        }
+    }
+}
+
 fn sorted_results(results: &[MutantResult]) -> Vec<&MutantResult> {
     let mut ordered: Vec<&MutantResult> = results.iter().collect();
     ordered.sort_by(|a, b| {
@@ -9626,6 +9728,7 @@ mod tests {
         let marker = "{ 1 }";
         let start_byte = source.find(marker).unwrap() + 2;
         let mutant = Mutant {
+            replay_fingerprint: String::new(),
             id: "M-CLEANUP".into(),
             operator: "TEST".into(),
             file: PathBuf::from("src/lib.rs"),
@@ -9775,6 +9878,7 @@ mod tests {
             original: "user.require_auth()".into(),
             replacement: "()".into(),
             description: "remove user.require_auth()".into(),
+            replay_fingerprint: String::new(),
             start_byte: 35,
             end_byte: 54,
         }
@@ -9959,6 +10063,7 @@ mod tests {
                 original: original.into(),
                 replacement: "()".into(),
                 description: "remove <auth> & \"verify\"\t'it'\x0b".into(),
+                replay_fingerprint: String::new(),
                 start_byte: 0,
                 end_byte: 0,
             },

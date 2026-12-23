@@ -34,7 +34,8 @@ fn list_json_preserves_discovered_fields_and_ids() {
     assert_eq!(auth_mutants[1]["id"], "M0002");
     assert_eq!(auth_mutants[1]["operator"], "AUTH-002");
     for mutant in auth_mutants {
-        assert_eq!(mutant.as_object().unwrap().len(), 8);
+        assert_eq!(mutant.as_object().unwrap().len(), 9);
+        assert_eq!(mutant["replay_fingerprint"].as_str().unwrap().len(), 16);
         assert_eq!(mutant["file"], "src/lib.rs");
         assert_eq!(mutant["function"], "change_admin");
         assert_eq!(mutant["span"]["line"], 11);
