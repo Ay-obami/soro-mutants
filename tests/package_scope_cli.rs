@@ -15,6 +15,8 @@ fn conflicting_package_in_test_command_is_rejected_before_baseline() {
         "cargo test -q -p package-b",
         "cargo test -q --workspace",
         "cargo test -q --manifest-path Cargo.toml",
+        "cargo test -p package-a --manifest-path ../other/Cargo.toml",
+        "cargo test -p package-a -- -p ignored; cargo test -p package-b",
     ] {
         let output = run(&[
             "-p",

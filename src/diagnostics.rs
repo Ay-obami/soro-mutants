@@ -12,9 +12,11 @@
 //! environment secrets redacted, so call sites cannot forget to do so.
 
 use crate::redaction::redact_environment_secrets;
+use serde::Serialize;
 use std::{
+    fmt,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Severity of a diagnostic, which determines its stderr prefix.
@@ -196,6 +198,131 @@ pub(crate) fn report_empty_selection(selection: &EmptySelection) {
     }
 }
 
+/// Version of the machine-readable discovery diagnostic document.
+pub(crate) const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+
+/// Stable diagnostic codes for discovery JSON output.
+pub(crate) mod codes {
+    pub(crate) const MALFORMED_SOURCE: &str = "malformed_source";
+    pub(crate) const EMPTY_SELECTION: &str = "empty_selection";
+    pub(crate) const NO_SOURCE_FILES: &str = "no_source_files";
+    pub(crate) const INVALID_DISCOVERY_INPUT: &str = "invalid_discovery_input";
+}
+
+/// One machine-readable discovery diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct Diagnostic {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) path: Option<String>,
+}
+
+/// Opt-in JSON document written to stderr by `list --diagnostics json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct DiagnosticReport {
+    pub(crate) schema_version: u32,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
+/// Marker error used after JSON diagnostics have already been written.
+#[derive(Debug)]
+pub(crate) struct JsonDiagnosticsEmitted;
+
+impl fmt::Display for JsonDiagnosticsEmitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "json diagnostics emitted")
+    }
+}
+
+impl std::error::Error for JsonDiagnosticsEmitted {}
+
+fn relative_diagnostic_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|left, right| {
+        left.code
+            .cmp(right.code)
+            .then(left.path.cmp(&right.path))
+            .then(left.message.cmp(&right.message))
+    });
+}
+
+/// Build deterministic discovery diagnostics from selection facts.
+///
+/// Malformed sources are always represented. Empty-selection notes are included
+/// only when `selection_empty` is true, matching the human-readable default that
+/// explains empty results without treating a successful match as a diagnostic.
+pub(crate) fn discovery_diagnostics(
+    selection: &EmptySelection,
+    selection_empty: bool,
+) -> DiagnosticReport {
+    let mut diagnostics = Vec::new();
+
+    if selection.files_scanned == 0 && selection.unparsable_files.is_empty() {
+        diagnostics.push(Diagnostic {
+            code: codes::NO_SOURCE_FILES,
+            message: "no Rust source files were found; check the project path, --package, and --exclude-path".to_owned(),
+            path: None,
+        });
+    }
+
+    for path in &selection.unparsable_files {
+        let rendered = relative_diagnostic_path(path);
+        diagnostics.push(Diagnostic {
+            code: codes::MALFORMED_SOURCE,
+            message: format!("Rust source file could not be parsed and was skipped: {rendered}"),
+            path: Some(rendered),
+        });
+    }
+
+    if selection_empty {
+        for (level, message) in explain_empty_selection(selection) {
+            if level == Level::Note {
+                diagnostics.push(Diagnostic {
+                    code: codes::EMPTY_SELECTION,
+                    message,
+                    path: None,
+                });
+            }
+        }
+    }
+
+    sort_diagnostics(&mut diagnostics);
+    DiagnosticReport {
+        schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+        diagnostics,
+    }
+}
+
+/// Build a fatal discovery diagnostic from an error, without leaking extra paths.
+pub(crate) fn fatal_discovery_diagnostics(error: &anyhow::Error, path: &Path) -> DiagnosticReport {
+    let message = redact_environment_secrets(&format!("{error:#}"));
+    let rendered = relative_diagnostic_path(path);
+    let path = if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered)
+    };
+    DiagnosticReport {
+        schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+        diagnostics: vec![Diagnostic {
+            code: codes::INVALID_DISCOVERY_INPUT,
+            message,
+            path,
+        }],
+    }
+}
+
+/// Write a diagnostic JSON document to stderr.
+pub(crate) fn emit_json_report(report: &DiagnosticReport) -> anyhow::Result<()> {
+    let mut stderr = io::stderr();
+    serde_json::to_writer_pretty(&mut stderr, report)?;
+    writeln!(stderr)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +440,48 @@ mod tests {
         assert!(lines[0]
             .1
             .contains("all 2 candidate mutant(s) were suppressed"));
+    }
+
+    #[test]
+    fn json_diagnostics_use_stable_codes_and_relative_paths() {
+        let selection = EmptySelection {
+            files_scanned: 1,
+            unparsable_files: vec![PathBuf::from("src/b.rs"), PathBuf::from("src/a.rs")],
+            ..base()
+        };
+        let report = discovery_diagnostics(&selection, true);
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.diagnostics[0].code, codes::EMPTY_SELECTION);
+        let malformed: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|item| item.code == codes::MALFORMED_SOURCE)
+            .collect();
+        assert_eq!(malformed.len(), 2);
+        assert_eq!(malformed[0].path.as_deref(), Some("src/a.rs"));
+        assert_eq!(malformed[1].path.as_deref(), Some("src/b.rs"));
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert!(encoded["diagnostics"][0]["code"].is_string());
+        assert!(encoded["diagnostics"][0]["message"].is_string());
+        assert!(encoded["diagnostics"][0].get("path").is_some());
+    }
+
+    #[test]
+    fn json_diagnostic_order_is_deterministic() {
+        let selection = EmptySelection {
+            files_scanned: 0,
+            unparsable_files: vec![PathBuf::from("src/z.rs"), PathBuf::from("src/m.rs")],
+            candidates: 2,
+            discovery_filters: vec!["--operator AUTH-001".into()],
+            filters: vec!["--operator AUTH-001".into()],
+            ..base()
+        };
+        let first = discovery_diagnostics(&selection, true);
+        let second = discovery_diagnostics(&selection, true);
+        assert_eq!(first, second);
+        let codes: Vec<_> = first.diagnostics.iter().map(|item| item.code).collect();
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        assert_eq!(codes, sorted);
     }
 }
