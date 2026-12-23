@@ -3013,6 +3013,22 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        if method_name == "remove"
+            && node.args.len() == 1
+            && is_ttl_receiver(
+                &node.receiver,
+                &self.storage_accessor_vars,
+                &self.env_params,
+            )
+        {
+            self.push_mutant(
+                "STORAGE-003",
+                node.span(),
+                "()".to_string(),
+                "remove explicit Soroban storage removal".to_string(),
+            );
+        }
+
         if method_name == "extend_ttl"
             && is_ttl_receiver(
                 &node.receiver,
@@ -11256,6 +11272,36 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "STORAGE-001"));
+    }
+
+    #[test]
+    fn discovers_storage_remove_omission_mutant() {
+        let mutants = mutations_for(
+            r#"
+            fn clear(env: Env, key: DataKey) {
+                env.storage().persistent().remove(&key);
+                env.storage().instance().remove(&key);
+                let temporary = env.storage().temporary();
+                temporary.remove(&key);
+            }
+            "#,
+        );
+        let found: Vec<_> = mutants.iter().filter(|m| m.operator == "STORAGE-003").collect();
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|m| m.replacement == "()"));
+    }
+
+    #[test]
+    fn storage_remove_omission_ignores_non_sdk_receivers() {
+        let mutants = mutations_for(
+            r#"
+            fn clear(cache: Cache, key: DataKey) {
+                cache.remove(&key);
+                cache.storage().persistent().remove(&key);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "STORAGE-003"));
     }
 
     #[test]
