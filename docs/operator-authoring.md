@@ -33,7 +33,8 @@ snippet as an exhaustive implementation.
 ## 2. Recognize conservatively with syn
 
 Built-in discovery is implemented in `src/main.rs` using `syn` AST
-visitors. Follow an existing operator from `BUILTIN_OPERATORS` to the
+visitors. Follow an existing operator from `BUILTIN_OPERATORS`
+(`src/operators.rs`) to the
 matching visitor and candidate construction code.
 
 - Locate the narrowly supported AST shape and capture enough contextual
@@ -70,7 +71,10 @@ compatibility discussion.
 
 ## 4. Document and wire it
 
-Update `BUILTIN_OPERATORS`, the corresponding recognizer,
+Add the ID and description to `BUILTIN_OPERATORS` in `src/operators.rs`. That
+table is the only registry: `--operator` validation, shell completions, the
+`operators` command, SARIF rules, and the filter parsers derive from it.
+Update the corresponding recognizer,
 [`docs/operators.md`](operators.md), representative fixtures and tests.
 Update README's current-operators section only when the new operator is
 actually implemented. Keep the CLI help/operator list aligned.

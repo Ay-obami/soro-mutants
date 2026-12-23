@@ -120,3 +120,23 @@ fn launch_failures_still_abort_and_are_never_recorded_as_killed() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resume_reexecutes_outcomes_whose_retry_details_are_not_stored() {
+    let root = fixture("resume-retry");
+    let command = "case \"$PWD\" in *.soro-mutants-worktree*) n=$(cat soro-retry-counter 2>/dev/null || echo 0); n=$((n+1)); printf '%s' \"$n\" > soro-retry-counter; [ \"$n\" -ge 2 ] ;; *) true ;; esac";
+    for extra in [&[][..], &["--resume"][..]] {
+        let mut args = vec!["--test-command", command, "--test-retries", "1", "--json"];
+        args.extend_from_slice(extra);
+        let output = run(&root, &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["results"][0]["retry"]["attempts"], 2, "{report}");
+        assert_eq!(report["results"][0]["retry"]["flaky"], true, "{report}");
+    }
+    let _ = fs::remove_dir_all(root);
+}

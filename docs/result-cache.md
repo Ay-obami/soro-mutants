@@ -39,16 +39,17 @@ match the current run. These are the complete inputs to the key:
 | `cargo_version` | Cargo identity reported by `cargo --version` |
 | `packages` | `--package` selection |
 | `operator` | `--operator` filter |
-| `file`, `function` | Source filters |
+| `file`, `function` | Source filters: the sorted, de-duplicated `--file` and `--function` selectors (each may be repeated) |
 | `test_dir` | Working directory for the test command |
 | `exclude_globs` | `--exclude-path` patterns |
 | `shard` | `--shard INDEX/TOTAL` selection |
+| `sample` | `--sample` and `--sample-seed` selection |
 | `changed_file`, `diff_base`, `changed_functions` | Changed-selection configuration |
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |
 | `test_retries` | Extra test-command attempts per mutant (`--test-retries`); retries can change outcomes for flaky tests |
-| format `version` | Cache schema version; unknown versions are discarded |
+| format `version` | Cache schema version (currently `2`; version 1 stored single `file`/`function` strings); unknown versions are discarded |
 
 Within a matching identity, an individual mutant is matched by
 `operator + file + line + original + replacement`. The displayed `id` is
@@ -123,8 +124,16 @@ cargo soro-mutants test fixtures/weak-auth \
 # Editing a source file or changing --test-command forces fresh execution.
 ```
 
+## Implementation boundary
+
+`src/result_cache.rs` owns storage: the file format, identity comparison, integrity
+digest, and atomic writes. The runner in `src/main.rs` owns policy: whether the cache
+is enabled, that `TIMEOUT` is never stored, when to save, and what to print.
+
 ## Regression coverage
 
+- Unit tests in `src/result_cache.rs` cover the file format and every reason for
+  rejecting a stored cache. Run them with `cargo test --bin cargo-soro-mutants result_cache`.
 - [`tests/result_cache_cli.rs`](../tests/result_cache_cli.rs) covers repeated
   hits, invalidation on test-command and source changes, `--no-cache`,
   `--clear-cache`, and tampered-entry (contamination) detection.
@@ -134,3 +143,22 @@ cargo soro-mutants test fixtures/weak-auth \
 A cache hit is not a new measurement; it is the reuse of an earlier result
 whose complete identity matched. It must never be presented as a fresh
 verification of a changed environment.
+
+### Conservative reuse and concurrent writes
+
+Persistent result reuse is disabled when a workspace build script is detected,
+when a workspace package has a path dependency, or when offline Cargo metadata
+cannot establish the dependency information. Build scripts and path dependencies
+can read inputs outside the source tree; the diagnostic explains why reuse was
+skipped. This policy does not apply to runs that did not request `--cache`.
+Cargo configuration files from the workspace ancestors and Cargo home are part
+of the cache identity, so changes invalidate prior results.
+
+Cache writes use an exclusive lock and merge compatible stored entries before
+writing. If a lock already exists, the write is skipped and a contention warning
+is emitted; the run still completes. A lock left by a terminated writer can be
+removed manually after confirming no writer is active.
+
+Retry-enabled runs and infrastructure outcomes are re-executed rather than
+reused from the existing outcome-only cache or progress records. This preserves
+retry, timeout-phase, and failure-reason details in the generated report.

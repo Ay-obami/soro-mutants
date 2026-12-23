@@ -57,7 +57,22 @@ fn zero_mutant_reports_across_all_formats() {
         0
     );
 
-    // 6. GitHub step summary mode
+    // 6. CSV mode
+    let csv_out = run(&["test", target, "--operator", non_matching_op, "--csv"]);
+    assert!(csv_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&csv_out.stdout),
+        "fingerprint,id,operator,file,line,column,end_line,end_column,location,function,outcome,description,original,replacement\r\n"
+    );
+
+    // 7. JUnit XML mode
+    let junit_out = run(&["test", target, "--operator", non_matching_op, "--junit"]);
+    assert!(junit_out.status.success());
+    let junit = String::from_utf8_lossy(&junit_out.stdout);
+    assert!(junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(junit.contains("tests=\"0\" failures=\"0\" errors=\"0\" skipped=\"0\""));
+
+    // 8. GitHub step summary mode
     let temp_dir = std::env::temp_dir();
     let summary_file = temp_dir.join(format!(
         "soro-summary-test-{}-{}",

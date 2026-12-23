@@ -90,3 +90,25 @@ fn default_run_executes_every_mutant_without_a_partial_flag() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn saved_reports_identify_a_partial_run() {
+    let root = fixture("formats");
+    for (flag, marker) in [
+        ("--markdown", "Partial run"),
+        ("--html", "Partial run"),
+        ("--sarif", "partialRun"),
+        ("--csv", "partial_run"),
+        ("--junit", "partial_run"),
+    ] {
+        let output = run(&root, &["--fail-fast", flag]);
+        assert!(
+            output.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(marker), "{flag}: {report}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
