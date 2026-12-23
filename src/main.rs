@@ -2877,6 +2877,28 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        // #287: omit a standalone SDK storage write. Only a two-argument
+        // `set(key, value)` on a recognized Soroban storage accessor (direct
+        // `env.storage().<class>()`, a simple local initialized from one, or
+        // an explicitly typed accessor parameter) counts; a custom `set`
+        // on any other receiver is ignored. Replacing the whole call with
+        // `()` leaves adjacent statements untouched.
+        if method_name == "set"
+            && node.args.len() == 2
+            && is_ttl_receiver(
+                &node.receiver,
+                &self.storage_accessor_vars,
+                &self.env_params,
+            )
+        {
+            self.push_mutant(
+                "STORAGE-002",
+                node.span(),
+                "()".to_string(),
+                "remove Soroban storage set() write".to_string(),
+            );
+        }
+
         // Only mutate a direct env.invoke_contract call with a simple typed
         // Address parameter as its first argument. Avoid arbitrary typed inference.
         if method_name == "invoke_contract"
@@ -11256,6 +11278,44 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "STORAGE-001"));
+    }
+
+    #[test]
+    fn storage_set_omission_targets_recognized_accessors_only() {
+        let mutants = mutations_for(
+            r#"
+            fn write(env: Env, key: u32, value: u32) {
+                env.storage().instance().set(&key, &value);
+                env.storage().persistent().set(&key, &value);
+                env.storage().temporary().set(&key, &value);
+                let persistent = env.storage().persistent();
+                persistent.set(&key, &value);
+            }
+            fn typed(persistent: &soroban_sdk::storage::Persistent, key: u32, value: u32) {
+                persistent.set(&key, &value);
+            }
+            "#,
+        );
+        let omission: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "STORAGE-002")
+            .collect();
+        assert_eq!(omission.len(), 5);
+        assert!(omission.iter().all(|m| m.replacement == "()"));
+    }
+
+    #[test]
+    fn storage_set_omission_ignores_custom_set_lookalikes() {
+        let mutants = mutations_for(
+            r#"
+            fn write(env: Env, cache: Cache, key: u32, value: u32) {
+                cache.set(&key, &value);
+                cache.storage().persistent().set(&key, &value);
+                env.storage().persistent().set(&key);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "STORAGE-002"));
     }
 
     #[test]
