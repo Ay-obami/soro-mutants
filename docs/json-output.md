@@ -161,3 +161,10 @@ When `complete` is `false`, outcome counts and any score computed from them desc
 ## Timing fields
 
 When `test --timing` is set, `metadata.timing` holds run-level phase durations in milliseconds: `discovery_ms`, `baseline_ms`, `mutant_wall_ms`, `compile_ms`, and `test_ms`. Each result then has `timing` with `total_ms`, and `compile_ms` and `test_ms` when those gates ran. Both fields are absent without the flag, so existing consumers are unaffected. The values vary between runs.
+
+### Cross-format outcome consistency
+
+Text, JSON, Markdown, and HTML describe the same outcome set. The semantic score
+uses killed and survived mutants as its denominator; unviable and timed-out
+mutants are not counted as kills. SARIF reports surviving mutants as findings,
+so its result count can be lower than the total in the other formats.
