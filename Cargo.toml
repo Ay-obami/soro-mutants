@@ -19,6 +19,7 @@ include = [
     "CONTRIBUTING.md",
     "SECURITY.md",
     "docs/**",
+    "schemas/**",
 ]
 
 [workspace]

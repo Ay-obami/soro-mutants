@@ -22,7 +22,7 @@ cargo soro-mutants test . --test-command 'cargo test -q --no-default-features --
 # compile gate: cargo test --no-run -q --no-default-features --features extra
 ```
 
-The same preservation applies to a `cargo nextest run` test command, whose feature selection is compiled through `cargo test --no-run` with the same flags. A test command without a recognizable `cargo test` invocation declines compile-gate inference and runs entirely in the test phase. Regression coverage lives in `tests/compile_gate_cargo_features_cli.rs`:
+The same preservation applies to a `cargo nextest run` test command, whose feature selection is compiled through `cargo test --no-run` with the same flags. A test command without a recognizable `cargo test` invocation runs entirely in the test phase, unless it contains the legacy `--no-run` compile-command marker. Regression coverage lives in `tests/compile_gate_cargo_features_cli.rs`:
 
 ```bash
 cargo test --test compile_gate_cargo_features_cli

@@ -1,31 +1,6 @@
+use cargo_soro_mutants::operators::BUILTIN_OPERATOR_IDS;
 use std::fs;
 use std::path::Path;
-
-const KNOWN_OPERATOR_IDS: &[&str] = &[
-    "AUTH-001",
-    "AUTH-002",
-    "AUTH-003",
-    "AUTH-004",
-    "AUTH-005",
-    "AUTH-006",
-    "AUTH-007",
-    "CALL-001",
-    "CALL-002",
-    "CALL-003",
-    "EVENT-001",
-    "EVENT-002",
-    "EVENT-003",
-    "EVENT-004",
-    "EVENT-005",
-    "STORAGE-001",
-    "TOKEN-001",
-    "TOKEN-002",
-    "TOKEN-003",
-    "TOKEN-004",
-    "TTL-001",
-    "TTL-002",
-    "TTL-003",
-];
 
 #[test]
 fn fixture_coverage_matrix_covers_all_known_operators() {
@@ -37,7 +12,7 @@ fn fixture_coverage_matrix_covers_all_known_operators() {
 
     let content = fs::read_to_string(matrix_path).expect("read fixture coverage matrix");
 
-    for id in KNOWN_OPERATOR_IDS {
+    for id in BUILTIN_OPERATOR_IDS {
         assert!(
             content.contains(id),
             "docs/fixture-coverage-matrix.md must document operator {id}"
