@@ -96,6 +96,7 @@ impl CompletedMutant {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CacheRejection {
     Malformed { path: PathBuf },
+    Corrupt { path: PathBuf, reason: String },
     UnsupportedVersion { version: u32, path: PathBuf },
     IdentityMismatch,
     IntegrityFailure,
@@ -106,6 +107,9 @@ impl fmt::Display for CacheRejection {
         match self {
             Self::Malformed { path } => {
                 write!(formatter, "ignoring malformed cache at {}", path.display())
+            }
+            Self::Corrupt { path, reason } => {
+                write!(formatter, "ignoring {reason} at {}", path.display())
             }
             Self::UnsupportedVersion { version, path } => write!(
                 formatter,
@@ -144,7 +148,9 @@ impl Drop for CacheWriteLock {
 pub(crate) struct ResultCache {
     path: PathBuf,
     identity: ResultCacheIdentity,
-    entries: Vec<CompletedMutant>,
+    pub(crate) entries: Vec<CompletedMutant>,
+    retention_age: Option<u64>,
+    retention_max: Option<u64>,
 }
 
 impl ResultCache {
@@ -165,6 +171,8 @@ impl ResultCache {
             path: path.to_path_buf(),
             identity,
             entries: Vec::new(),
+            retention_age: None,
+            retention_max: None,
         };
         if !path.exists() {
             return Ok((cache, None));
@@ -181,10 +189,41 @@ impl ResultCache {
     }
 
     fn accept(&self, content: &str) -> Result<Vec<CompletedMutant>, CacheRejection> {
-        let file: CacheFile =
-            serde_json::from_str(content).map_err(|_| CacheRejection::Malformed {
-                path: self.path.clone(),
-            })?;
+        let file: CacheFile = serde_json::from_str(content).map_err(|error| {
+            let reason = if error.classify() == serde_json::error::Category::Eof {
+                Some("truncated cache file")
+            } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
+                let invalid =
+                    value
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| {
+                                !matches!(
+                                    entry.get("outcome").and_then(|v| v.as_str()),
+                                    Some("KILLED" | "SURVIVED" | "UNVIABLE" | "TIMEOUT")
+                                )
+                            })
+                        });
+                if invalid {
+                    Some("cache entry with an invalid outcome value")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                CacheRejection::Corrupt {
+                    path: self.path.clone(),
+                    reason: reason.to_owned(),
+                }
+            } else {
+                CacheRejection::Malformed {
+                    path: self.path.clone(),
+                }
+            }
+        })?;
         if file.version != RESULT_CACHE_VERSION {
             return Err(CacheRejection::UnsupportedVersion {
                 version: file.version,
@@ -198,6 +237,11 @@ impl ResultCache {
             return Err(CacheRejection::IntegrityFailure);
         }
         Ok(file.entries)
+    }
+
+    pub(crate) fn set_retention(&mut self, age: Option<u64>, max: Option<u64>) {
+        self.retention_age = age;
+        self.retention_max = max;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -241,7 +285,18 @@ impl ResultCache {
                 })
             }
         };
-        let mut entries = match fs::read_to_string(&self.path) {
+        let expired = self.retention_age.is_some_and(|limit| {
+            fs::metadata(&self.path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > limit)
+        });
+        let mut entries = match if expired {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        } else {
+            fs::read_to_string(&self.path)
+        } {
             Ok(content) => match self.accept(&content) {
                 Ok(entries) => entries,
                 Err(CacheRejection::IdentityMismatch) => {
@@ -265,6 +320,12 @@ impl ResultCache {
             } else {
                 entries.push(entry.clone());
             }
+        }
+        if let Some(max) = self.retention_max {
+            let excess = entries
+                .len()
+                .saturating_sub(usize::try_from(max).unwrap_or(usize::MAX));
+            entries.drain(..excess);
         }
         let json = serde_json::to_string_pretty(&CacheFile {
             version: RESULT_CACHE_VERSION,
@@ -489,7 +550,10 @@ mod tests {
         for (content, expected) in [
             (
                 "{".to_owned(),
-                CacheRejection::Malformed { path: path.clone() },
+                CacheRejection::Corrupt {
+                    path: path.clone(),
+                    reason: "truncated cache file".to_owned(),
+                },
             ),
             (
                 valid.replace("\"version\": 2", "\"version\": 9"),

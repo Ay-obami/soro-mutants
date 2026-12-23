@@ -242,6 +242,18 @@ cargo soro-mutants test /path/to/project --test-retries 2
 
 Both options are opt-in: baseline gating, original checkout integrity, and default behavior are unchanged.
 
+### Overall run budget
+
+`--run-budget DURATION` sets a wall-clock ceiling for mutant execution that is independent of the per-phase timeouts (the baseline always runs first and is not counted):
+
+```bash
+cargo soro-mutants test /path/to/project \
+  --test-timeout 60 \
+  --run-budget 1h
+```
+
+When the budget elapses, no new mutants are scheduled (mutants already in flight finish), every completed outcome stays checkpointed in the progress file, and the run reports the unfinished count separately: on stderr as `run budget reached: N mutant(s) were not executed` and in the text summary as `Unfinished: N (run budget reached)`. The exit status stays 0; rerun with `--resume` to execute the remainder.
+
 ### Parallel mutant execution
 
 Mutants run serially by default. Use `--jobs N` (or `-j N`) to execute up to N mutants concurrently:
@@ -374,7 +386,21 @@ cargo soro-mutants test . --operator AUTH-001 --cache
 # Disable reads/writes, or delete stored results before a run.
 cargo soro-mutants test . --no-cache
 cargo soro-mutants test . --cache --clear-cache
+
+# Bound the cache (opt-in): keep at most 500 outcomes, or drop outcomes
+# whose cache file was last written more than 7 days ago.
+cargo soro-mutants test . --cache --cache-max-entries 500
+cargo soro-mutants test . --cache --cache-max-age 7d
+
+# Preview what retention would remove without touching the cache or running mutants.
+cargo soro-mutants test . --cache --cache-max-entries 500 --cache-prune-dry-run
 ```
+
+Retention bounds are off by default. Pruning rewrites only the stored
+`entries`: the cache identity, `cache-identity.json`, and the Cargo build
+caches are never touched, and the oldest entries are evicted first so
+eviction is deterministic. Each action is reported on stderr
+(`result cache pruned: ...` or `result cache expired: ...`).
 
 The key includes source identity, the full workspace, lockfile and toolchain
 files, the resolved test command, rustc/cargo versions, all selection filters,
@@ -399,7 +425,8 @@ cargo soro-mutants test /path/to/project --resume --progress-file /path/to/progr
 - Only mutants with valid completed results are skipped upon resume; interrupted or partially completed mutants are re-executed.
 - Resuming is refused with a clear diagnostic if the source code, toolchain, test command, operator configuration, or workspace changes between runs.
 - Malformed or incompatible progress files are rejected safely.
-- The progress file is automatically cleaned up when running `cargo soro-mutants clean`.
+- Concurrent runs sharing one progress file are refused with `another run is already using progress file ...`: each run holds an exclusive `<progress-file>.lock` (an advisory OS lock on Unix, removed with the run on Windows) for its whole lifetime, so two runs can never silently overwrite each other's checkpoint.
+- `cargo soro-mutants clean` removes the progress file and refuses to run while its default progress path is locked. On Unix the empty lock file is retained so its lock remains safe across runs.
 
 ### Versioned mutation corpus manifest
 
@@ -506,7 +533,7 @@ disk, still exit 1.
 | `3` | Clean baseline test command failed or timed out; mutation outcomes cannot be trusted. |
 | `4` | Opt-in `--min-score` threshold failed; actual semantic score is below the requested minimum. |
 
-Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work.
+Treat these as command-level statuses, not codes for individual mutant outcomes. Existing scripts checking only zero versus nonzero continue to work. A `--run-budget` stop is not an error: it exits `0` and reports the unfinished count separately.
 
 ### Discovery filters and CI shards
 

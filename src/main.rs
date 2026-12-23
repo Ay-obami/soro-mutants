@@ -399,6 +399,9 @@ enum Commands {
         /// Timeout in seconds for baseline and mutant test commands.
         #[arg(long, value_parser = parse_duration, allow_hyphen_values = true)]
         test_timeout: Option<u64>,
+        /// Overall wall-clock budget for mutant execution; when it elapses, no new mutants are scheduled and unfinished mutants are reported separately.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, allow_hyphen_values = true)]
+        run_budget: Option<u64>,
         /// Number of mutants to execute concurrently (1 keeps serial execution).
         /// Each worker uses its own scratch worktree and Cargo target directory.
         #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
@@ -474,6 +477,15 @@ enum Commands {
         /// Clear persistent mutation results under --target-dir before starting this run.
         #[arg(long)]
         clear_cache: bool,
+        /// Discard stored outcomes older than DURATION when loading the cache (requires --cache).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, requires = "cache")]
+        cache_max_age: Option<u64>,
+        /// Keep at most N stored outcomes, evicting the oldest first (requires --cache).
+        #[arg(long, value_name = "N", requires = "cache")]
+        cache_max_entries: Option<u64>,
+        /// Report what retention pruning would remove, then exit without running mutants.
+        #[arg(long, requires = "cache")]
+        cache_prune_dry_run: bool,
     },
     /// Remove Soro Mutants scratch and build-cache directories.
     Clean {
@@ -1128,6 +1140,94 @@ fn save_progress_atomic(path: &Path, progress: &RunProgress) -> Result<()> {
     Ok(())
 }
 
+/// `<progress-file>.lock`, the sibling lock file guarding `progress_path`.
+fn lock_path_for(progress_path: &Path) -> PathBuf {
+    let mut name = progress_path
+        .file_name()
+        .map_or_else(|| OsString::from("progress.json"), OsString::from);
+    name.push(".lock");
+    progress_path.with_file_name(name)
+}
+
+/// Exclusive ownership of a progress file for the lifetime of one run.
+///
+/// Two runs sharing a progress path must never silently overwrite each other's
+/// checkpoint. On Unix the lock is an advisory `flock` held on an open
+/// descriptor, so the kernel releases it even when the process crashes and a
+/// stale lock can never block a later run. On Windows the lock file's existence
+/// is the lock; it is removed when the run finishes.
+#[cfg(unix)]
+struct ProgressLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        use rustix::fs::{flock, FlockOperation};
+
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("cannot open progress lock at {}", lock_path.display()))?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => bail!(
+                "another run is already using progress file at {}",
+                progress_path.display()
+            ),
+            Err(error) => Err(error)
+                .with_context(|| format!("cannot lock progress file at {}", lock_path.display())),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ProgressLock {
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl ProgressLock {
+    fn acquire(progress_path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(progress_path);
+        if let Some(parent) = progress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                drop(file);
+                Ok(Self { path: lock_path })
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+                "another run is already using progress file at {} (lock file: {}; delete it when no run is active)",
+                progress_path.display(),
+                lock_path.display()
+            ),
+            Err(error) => Err(error).with_context(|| {
+                format!("cannot create progress lock at {}", lock_path.display())
+            }),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProgressLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Default)]
 struct DeterministicHasher(u64);
 
@@ -1332,6 +1432,118 @@ fn open_result_cache(path: &Path, identity: ResultCacheIdentity) -> Result<Resul
         diagnostics::warning(&format!("result cache miss: {reason}"));
     }
     Ok(cache)
+}
+
+/// Opt-in retention bounds for the persistent result cache.
+#[derive(Clone, Copy, Debug, Default)]
+struct CacheRetention {
+    max_age_seconds: Option<u64>,
+    max_entries: Option<u64>,
+}
+
+impl CacheRetention {
+    fn is_active(self) -> bool {
+        self.max_age_seconds.is_some() || self.max_entries.is_some()
+    }
+}
+
+/// What retention would remove from a cache, computed without modifying it.
+struct CachePrunePlan {
+    /// The cache file is older than `max_age_seconds`, so every entry goes.
+    expired: bool,
+    /// Entries beyond `max_entries`, counted from the oldest first.
+    evict: usize,
+    total: usize,
+}
+
+/// Whole-file age in seconds, or `None` when the timestamp is unavailable.
+fn cache_file_age_seconds(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(elapsed.as_secs())
+}
+
+/// Deterministic eviction: expiry drops every entry; size keeps the newest
+/// `max_entries` and evicts the remainder from the oldest first. The stored
+/// identity is never part of the plan, so pruning cannot invalidate it.
+fn plan_cache_prune(
+    cache: &ResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> CachePrunePlan {
+    let total = cache.entries.len();
+    let expired = retention
+        .max_age_seconds
+        .is_some_and(|max_age| cache_file_age_seconds(cache_path).is_some_and(|age| age > max_age));
+    let evict = if expired {
+        0
+    } else {
+        retention.max_entries.map_or(0, |max| {
+            total.saturating_sub(usize::try_from(max).unwrap_or(usize::MAX))
+        })
+    };
+    CachePrunePlan {
+        expired,
+        evict,
+        total,
+    }
+}
+
+/// Apply a prune plan in memory; the end-of-run save persists it. Only
+/// `entries` change: identity files and Cargo caches are never touched.
+fn apply_cache_prune(cache: &mut ResultCache, plan: &CachePrunePlan) {
+    if plan.expired {
+        cache.entries.clear();
+    } else if plan.evict > 0 {
+        cache.entries.drain(..plan.evict);
+    } else {
+        return;
+    }
+}
+
+/// Dry-run output for retention pruning, modeled on `clean --dry-run`.
+fn report_cache_prune(
+    report: &mut dyn Write,
+    cache: &ResultCache,
+    cache_path: &Path,
+    retention: CacheRetention,
+) -> Result<()> {
+    if !cache_path.exists() {
+        writeln!(report, "No result cache found at {}.", cache_path.display())?;
+        return Ok(());
+    }
+    if cache.entries.is_empty() {
+        writeln!(
+            report,
+            "No stored outcomes found at {}.",
+            cache_path.display()
+        )?;
+        return Ok(());
+    }
+    let plan = plan_cache_prune(cache, cache_path, retention);
+    if plan.expired {
+        writeln!(
+            report,
+            "Would discard {} stored outcome(s) from {} (older than {}s)",
+            plan.total,
+            cache_path.display(),
+            retention.max_age_seconds.unwrap_or_default()
+        )?;
+    } else if plan.evict > 0 {
+        writeln!(
+            report,
+            "Would prune {} stored outcome(s) from {}, keeping the newest {}",
+            plan.evict,
+            cache_path.display(),
+            plan.total - plan.evict
+        )?;
+    } else {
+        writeln!(
+            report,
+            "Result cache is within the retention limits; nothing to prune"
+        )?;
+    }
+    Ok(())
 }
 
 /// Infrastructure outcomes carry phase/reason details that the current
@@ -3491,7 +3703,7 @@ impl SelectionFilters<'_> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    match run_entrypoint() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             if error
@@ -3509,6 +3721,24 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+}
+
+// Windows' default main-thread stack is too small for the CLI dispatcher in
+// debug builds. Keep errors and panics identical while providing room for it.
+#[cfg(windows)]
+fn run_entrypoint() -> Result<()> {
+    let worker = std::thread::Builder::new()
+        .name("soro-mutants-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?;
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(not(windows))]
+fn run_entrypoint() -> Result<()> {
+    run()
 }
 
 fn parse_cli(args: Vec<OsString>) -> Cli {
@@ -3771,6 +4001,7 @@ fn run() -> Result<()> {
             timeout,
             compile_timeout,
             test_timeout,
+            run_budget,
             jobs,
             fail_fast,
             test_retries,
@@ -3795,7 +4026,19 @@ fn run() -> Result<()> {
             cache,
             no_cache,
             clear_cache,
+            cache_max_age,
+            cache_max_entries,
+            cache_prune_dry_run,
         } => {
+            if cache_max_entries == Some(0) {
+                bail!("--cache-max-entries must be greater than zero");
+            }
+            if cache_prune_dry_run && cache_max_age.is_none() && cache_max_entries.is_none() {
+                bail!("--cache-prune-dry-run requires --cache-max-age or --cache-max-entries");
+            }
+            if cache_prune_dry_run && (!cache || no_cache || clear_cache) {
+                bail!("--cache-prune-dry-run requires --cache and cannot be combined with --clear-cache");
+            }
             let operator = normalize_selectors(operator);
             let exclude_operator = normalize_selectors(exclude_operator);
             validate_operator_selection(&operator, &exclude_operator)?;
@@ -4048,6 +4291,26 @@ fn run() -> Result<()> {
                 test_retries: retries,
             };
 
+            // A preview must not acquire locks, clear caches, or initialize Cargo state.
+            if cache_prune_dry_run {
+                let cache_file = ResultCache::path_in(&cache_base);
+                let result_cache = open_result_cache(&cache_file, result_identity)?;
+                return report_cache_prune(
+                    &mut report,
+                    &result_cache,
+                    &cache_file,
+                    CacheRetention {
+                        max_age_seconds: cache_max_age,
+                        max_entries: cache_max_entries,
+                    },
+                );
+            }
+
+            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
+            // Acquired before any progress or cache state is touched so two
+            // runs sharing this path fail loudly instead of overwriting it.
+            let _progress_lock = ProgressLock::acquire(&progress_path)?;
+
             validate_and_isolate_cache(
                 &cache_base,
                 &baseline_target_dir,
@@ -4055,15 +4318,6 @@ fn run() -> Result<()> {
                 &parallel_mutant_root,
                 &current_identity,
             )?;
-
-            let progress_path = progress_file.unwrap_or_else(|| cache_base.join("progress.json"));
-            let mut progress = if resume {
-                load_and_validate_progress(&progress_path, &current_identity)?
-            } else {
-                let prog = RunProgress::new(current_identity);
-                save_progress_atomic(&progress_path, &prog)?;
-                prog
-            };
 
             let cache_file = ResultCache::path_in(&cache_base);
             if clear_cache && cache_file.exists() {
@@ -4099,6 +4353,45 @@ fn run() -> Result<()> {
                     diagnostics::note("persistent result cache disabled");
                 }
                 None
+            };
+
+            let retention = CacheRetention {
+                max_age_seconds: cache_max_age,
+                max_entries: cache_max_entries,
+            };
+            if let Some(result_cache) = &mut result_cache {
+                result_cache.set_retention(cache_max_age, cache_max_entries);
+            }
+            if let Some(result_cache) = result_cache.as_mut().filter(|_| retention.is_active()) {
+                let plan = plan_cache_prune(result_cache, &cache_file, retention);
+                if plan.expired {
+                    apply_cache_prune(result_cache, &plan);
+                    diagnostics::warning(&format!(
+                        "result cache expired: discarded {} stored outcome(s) older than {}s at {}",
+                        plan.total,
+                        retention.max_age_seconds.unwrap_or_default(),
+                        cache_file.display()
+                    ));
+                } else if plan.evict > 0 {
+                    apply_cache_prune(result_cache, &plan);
+                    diagnostics::note(&format!(
+                        "result cache pruned: removed {} of {} stored outcome(s), keeping the newest {}",
+                        plan.evict,
+                        plan.total,
+                        plan.total - plan.evict
+                    ));
+                }
+                if plan.expired || plan.evict > 0 {
+                    result_cache.save()?;
+                }
+            }
+
+            let mut progress = if resume {
+                load_and_validate_progress(&progress_path, &current_identity)?
+            } else {
+                let prog = RunProgress::new(current_identity);
+                save_progress_atomic(&progress_path, &prog)?;
+                prog
             };
             let mut cache_hits = 0usize;
             let mut cache_misses = 0usize;
@@ -4251,6 +4544,7 @@ fn run() -> Result<()> {
                     scratch_root: &scratch_root,
                     jobs: usize::from(jobs),
                     timing,
+                    run_budget,
                     fail_fast,
                     retries,
                 },
@@ -4291,9 +4585,27 @@ fn run() -> Result<()> {
                 }
             }
 
-            if !fail_fast && outcome_slots.iter().any(Option::is_none) {
+            let unfinished = outcome_slots.iter().filter(|x| x.is_none()).count();
+            let budget_stopped = unfinished > 0
+                && run_budget.is_some()
+                && !(fail_fast
+                    && outcome_slots
+                        .iter()
+                        .flatten()
+                        .any(|x| matches!(x, Outcome::Survived)));
+            if budget_stopped {
+                diagnostics::warning(&format!(
+                    "run budget reached: {unfinished} mutant(s) were not executed"
+                ));
+            }
+            if !fail_fast && run_budget.is_none() && outcome_slots.iter().any(Option::is_none) {
                 bail!("mutation execution ended without an outcome");
             }
+            let stop_reason = if budget_stopped {
+                "run budget reached"
+            } else {
+                "stopped after first surviving mutant"
+            };
             let total_mutants = outcome_slots.len();
             let partial_run = outcome_slots.iter().any(Option::is_none);
             let results = mutants
@@ -4421,15 +4733,18 @@ fn run() -> Result<()> {
                 if partial_run {
                     writeln!(
                         report,
-                        "Partial run: stopped after first surviving mutant; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only."
+                        "Partial run: {stop_reason}; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only."
                     )?;
+                }
+                if budget_stopped {
+                    writeln!(report, "  Unfinished: {unfinished} (run budget reached)")?;
                 }
                 print_summary(&mut report, &results, metadata.sampling.as_ref())?;
                 print_suppression_summary(&mut report, &suppressed)?;
             }
             if partial_run && (markdown || html || sarif || csv || junit) {
                 diagnostics::note(&format!(
-                    "partial run: stopped after first surviving mutant; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only"
+                    "partial run: {stop_reason}; executed {executed_mutants} of {total_mutants} mutants; the score covers executed mutants only"
                 ));
             }
             if !suppressed.is_empty() && (markdown || html || sarif || csv || junit) {
@@ -8240,6 +8555,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     let parallel = parallel_target_root(root, target_dir);
     let base = target_dir_base(root, target_dir);
     let progress = base.join("progress.json");
+    let progress_lock = lock_path_for(&progress);
     let identity = base.join("cache-identity.json");
     let result_cache = ResultCache::path_in(&base);
     let target_root = baseline.parent().unwrap_or(root);
@@ -8265,7 +8581,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     // Determine this without mutating anything, so a dry run is accurate.
     if target_dir.is_none() {
         let default_root = root.join(".soro-mutants-target");
-        if default_root.is_dir() {
+        if default_root.is_dir() && !progress_lock.exists() {
             let entries = fs::read_dir(&default_root)
                 .with_context(|| format!("failed to inspect {}", default_root.display()))?
                 .collect::<std::io::Result<Vec<_>>>()?;
@@ -8277,6 +8593,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
                             | "mutants-shared"
                             | "mutants-parallel"
                             | "progress.json"
+                            | "progress.json.lock"
                             | "cache-identity.json"
                             | "result-cache.json"
                     )
@@ -8295,6 +8612,15 @@ fn clean_generated_state(
     target_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<PathBuf>> {
+    let default_progress = target_dir_base(root, target_dir).join("progress.json");
+    let lock_path = lock_path_for(&default_progress);
+    // Never unlink a Unix lock inode: another process could then acquire a new
+    // inode at the same path while this lock is still held.
+    let _progress_lock = if !dry_run && lock_path.exists() {
+        Some(ProgressLock::acquire(&default_progress)?)
+    } else {
+        None
+    };
     let paths = managed_cleanup_paths(root, target_dir)?;
     if !dry_run {
         for path in &paths {
@@ -8336,13 +8662,16 @@ struct ExecutionSettings<'a> {
     scratch_root: &'a Path,
     jobs: usize,
     timing: bool,
+    /// Overall wall-clock budget in seconds for the execution phase (`None`
+    /// runs every mutant to completion).
+    run_budget: Option<u64>,
     /// `--fail-fast`: stop scheduling after the first surviving mutant.
     fail_fast: bool,
     /// Extra test-command attempts allowed per mutant (`--test-retries`).
     retries: u16,
 }
 
-/// Execute every mutant and return their outcomes in input order.
+/// Execute mutants and return their outcomes in input order.
 ///
 /// `on_result` is called on the calling thread, in input order, as soon as the
 /// next outcome in sequence is available. Output is therefore identical for
@@ -8358,6 +8687,10 @@ struct ExecutionSettings<'a> {
 /// `.soro-mutants-worktree/worker-N` and its own Cargo target directory under
 /// `mutants-parallel/worker-N`, so concurrent mutants never share source files
 /// or build output, and no worker can write to the baseline cache.
+///
+/// When `--run-budget` elapses, no further mutant is scheduled: in-flight
+/// mutants finish and every already-reported outcome stays checkpointed. The
+/// corresponding slots of unscheduled mutants are returned as `None`.
 fn execute_mutants(
     root: &Path,
     mutants: &[Mutant],
@@ -8369,6 +8702,9 @@ fn execute_mutants(
         mpsc,
     };
 
+    let deadline = settings
+        .run_budget
+        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
     let (baseline_target, serial_target) = target_dirs(root, settings.target_dir);
     let mut ignored = soro_target_base(root, settings.target_dir)
         .into_iter()
@@ -8382,6 +8718,9 @@ fn execute_mutants(
         let scratch = settings.scratch_root.to_path_buf();
         let mut executions: Vec<Option<MutantExecution>> = vec![None; mutants.len()];
         for (index, mutant) in mutants.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             let execution = execute_mutant(
                 root,
                 mutant,
@@ -8403,7 +8742,10 @@ fn execute_mutants(
                 break;
             }
         }
-        if !settings.fail_fast && executions.iter().any(Option::is_none) {
+        if !settings.fail_fast
+            && settings.run_budget.is_none()
+            && executions.iter().any(Option::is_none)
+        {
             bail!("mutant execution ended without an outcome");
         }
         return Ok(executions);
@@ -8435,6 +8777,9 @@ fn execute_mutants(
             let (next, stop, ignored) = (&next, &stop, &ignored);
             scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::SeqCst);
                     let Some(mutant) = mutants.get(index) else {
                         break;
@@ -8505,7 +8850,7 @@ fn execute_mutants(
         return Err(error);
     }
     cleanup?;
-    if !settings.fail_fast && slots.iter().any(Option::is_none) {
+    if !settings.fail_fast && settings.run_budget.is_none() && slots.iter().any(Option::is_none) {
         bail!("parallel mutant execution ended without an outcome");
     }
     Ok(slots)
@@ -13007,6 +13352,7 @@ mod tests {
                     scratch_root: &root.join(pathguard::SCRATCH_NAME),
                     jobs,
                     timing: false,
+                    run_budget: None,
                     fail_fast: false,
                     retries: 0,
                 },

@@ -70,6 +70,12 @@ cacheable; `TIMEOUT` is never cached because it depends on host load.
 - When the identity, version, or integrity digest does not match, the whole
   cache is discarded: stderr reports a specific `result cache miss: ...`
   reason, and a fresh cache is written at the end of the run.
+- A corrupt file is discarded the same way with a reason that names the
+  corruption: `ignoring truncated cache file ...` for a truncated write,
+  `ignoring cache entry with an invalid outcome value ...` for an unknown
+  `outcome`, and `ignoring malformed cache ...` otherwise. Corrupt outcomes are
+  never counted as hits; the run re-executes every mutant and the next save
+  repairs the file.
 - `--clear-cache` removes the stored file before the run starts.
 
 ## Invalidation rules
@@ -82,11 +88,37 @@ Any change to an identity input above invalidates the cache. In particular:
   exclusion, shard, changed-selection setting, or `test_dir` changes;
 - the rustc/cargo version or relevant execution environment variables change;
 - compile/test timeouts or concurrency change;
-- the cache format version changes, the JSON is malformed, or the entries
-  digest does not match.
+- the cache format version changes, the JSON is malformed or truncated, an
+  entry carries an invalid outcome value, or the entries digest does not match.
 
 Because invalidation is conservative, a change to an unrelated field causes
 extra executions rather than a stale reuse. This is intentional.
+
+## Retention and pruning (opt-in)
+
+Two independent bounds keep `result-cache.json` bounded. Both are **off by
+default** and only apply together with `--cache`:
+
+- `--cache-max-age DURATION` — a cache file whose last write is older than
+  DURATION is discarded on load (the age comes from the file timestamp).
+- `--cache-max-entries N` — at most N stored outcomes are kept; the oldest
+  entries (first recorded) are evicted first, so eviction is deterministic.
+  N must be greater than zero.
+
+`--cache-prune-dry-run` reports what the active bounds would remove
+(`Would prune ...` / `Would discard ...`) and exits without modifying the
+cache or running mutants. It requires at least one retention bound.
+
+Pruning rewrites only the `entries` array: the stored `identity`,
+`cache-identity.json`, and the baseline/mutant Cargo caches are never touched,
+so a pruned cache stays valid for the same identity. Each applied action is
+reported on stderr (`result cache pruned: ...` / `result cache expired: ...`).
+
+```bash
+cargo soro-mutants test /path/to/project --cache --cache-max-entries 500
+cargo soro-mutants test /path/to/project --cache --cache-max-age 7d
+cargo soro-mutants test /path/to/project --cache --cache-max-entries 500 --cache-prune-dry-run
+```
 
 ## Disabling and clearing
 
@@ -136,7 +168,9 @@ is enabled, that `TIMEOUT` is never stored, when to save, and what to print.
   rejecting a stored cache. Run them with `cargo test --bin cargo-soro-mutants result_cache`.
 - [`tests/result_cache_cli.rs`](../tests/result_cache_cli.rs) covers repeated
   hits, invalidation on test-command and source changes, `--no-cache`,
-  `--clear-cache`, and tampered-entry (contamination) detection.
+  `--clear-cache`, tampered-entry (contamination) detection, recovery from
+  truncated or invalid-outcome cache files, and `--cache-max-entries`,
+  `--cache-max-age`, and `--cache-prune-dry-run` retention behavior.
 - [`tests/cache_isolation_cli.rs`](../tests/cache_isolation_cli.rs) covers the
   separate baseline/mutant build-cache isolation rules.
 
