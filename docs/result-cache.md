@@ -142,3 +142,18 @@ is enabled, that `TIMEOUT` is never stored, when to save, and what to print.
 A cache hit is not a new measurement; it is the reuse of an earlier result
 whose complete identity matched. It must never be presented as a fresh
 verification of a changed environment.
+
+### Conservative reuse and concurrent writes
+
+Persistent result reuse is disabled when a workspace build script is detected,
+when a workspace package has a path dependency, or when offline Cargo metadata
+cannot establish the dependency information. Build scripts and path dependencies
+can read inputs outside the source tree; the diagnostic explains why reuse was
+skipped. This policy does not apply to runs that did not request `--cache`.
+Cargo configuration files from the workspace ancestors and Cargo home are part
+of the cache identity, so changes invalidate prior results.
+
+Cache writes use an exclusive lock and merge compatible stored entries before
+writing. If a lock already exists, the write is skipped and a contention warning
+is emitted; the run still completes. A lock left by a terminated writer can be
+removed manually after confirming no writer is active.

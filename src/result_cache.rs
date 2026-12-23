@@ -23,6 +23,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) workspace_source_hash: String,
     pub(crate) lockfile_hash: String,
     pub(crate) toolchain_file_hash: String,
+    #[serde(default)]
+    pub(crate) cargo_config_hash: String,
     pub(crate) test_command: String,
     pub(crate) rustc_version: Option<String>,
     pub(crate) cargo_version: Option<String>,
@@ -127,6 +129,14 @@ struct CacheFile {
     entries: Vec<CompletedMutant>,
 }
 
+/// The exclusive-create lock prevents concurrent read/merge/write sequences.
+struct CacheWriteLock(PathBuf);
+impl Drop for CacheWriteLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Outcomes stored for one complete run identity.
 #[derive(Debug)]
 pub(crate) struct ResultCache {
@@ -210,11 +220,55 @@ impl ResultCache {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let lock_path = self.path.with_extension("lock");
+        let _lock = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => CacheWriteLock(lock_path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::diagnostics::warning(
+                    "result cache write contention: lock exists; skipping cache write",
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot lock result cache at {}", lock_path.display())
+                })
+            }
+        };
+        let mut entries = match fs::read_to_string(&self.path) {
+            Ok(content) => match self.accept(&content) {
+                Ok(entries) => entries,
+                Err(CacheRejection::IdentityMismatch) => {
+                    crate::diagnostics::warning("result cache write contention or identity changed: replacing outcomes for a different run");
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        for entry in &self.entries {
+            let matching = entries.iter_mut().find(|old| {
+                old.operator == entry.operator
+                    && old.file == entry.file
+                    && old.line == entry.line
+                    && old.original == entry.original
+                    && old.replacement == entry.replacement
+            });
+            if let Some(existing) = matching {
+                *existing = entry.clone();
+            } else {
+                entries.push(entry.clone());
+            }
+        }
         let json = serde_json::to_string_pretty(&CacheFile {
             version: RESULT_CACHE_VERSION,
             identity: self.identity.clone(),
-            entries_hash: hash_entries(&self.entries),
-            entries: self.entries.clone(),
+            entries_hash: hash_entries(&entries),
+            entries,
         })?;
         let temporary = self
             .path
@@ -297,6 +351,85 @@ mod tests {
             start_byte: 0,
             end_byte: 16,
         }
+    }
+
+    #[test]
+    fn cache_writer_child() {
+        let Some(path) = std::env::var_os("SORO_CACHE_TEST_CHILD_PATH") else {
+            return;
+        };
+        let line: usize = std::env::var("SORO_CACHE_TEST_CHILD_LINE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut cache, _) = ResultCache::open(Path::new(&path), identity("child")).unwrap();
+        cache.record(
+            &mutant(line),
+            if line == 3 {
+                Outcome::Killed
+            } else {
+                Outcome::Survived
+            },
+        );
+        cache.save().unwrap();
+    }
+
+    #[test]
+    fn separate_processes_preserve_entries_or_report_contention() {
+        let temp = TempCache::new();
+        fs::create_dir_all(&temp.0).unwrap();
+        let launch = |line: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "result_cache::tests::cache_writer_child",
+                    "--nocapture",
+                ])
+                .env("SORO_CACHE_TEST_CHILD_PATH", temp.path())
+                .env("SORO_CACHE_TEST_CHILD_LINE", line)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let a = launch("3");
+        let b = launch("5");
+        let a = a.wait_with_output().unwrap();
+        let b = b.wait_with_output().unwrap();
+        assert!(a.status.success() && b.status.success());
+        let warnings = format!(
+            "{}{}",
+            String::from_utf8_lossy(&a.stderr),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let (stored, rejected) = ResultCache::open(&temp.path(), identity("child")).unwrap();
+        assert_eq!(rejected, None);
+        assert!(
+            (stored.find(&mutant(3)).is_some() && stored.find(&mutant(5)).is_some())
+                || warnings.contains("contention"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn independently_opened_writers_preserve_distinct_outcomes() {
+        let temp = TempCache::new();
+        let (mut first, _) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        let (mut second, _) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        first.record(&mutant(3), Outcome::Killed);
+        second.record(&mutant(5), Outcome::Survived);
+        first.save().unwrap();
+        second.save().unwrap();
+        let (saved, rejected) = ResultCache::open(&temp.path(), identity("s")).unwrap();
+        assert_eq!(rejected, None);
+        assert!(matches!(
+            saved.find(&mutant(3)).unwrap().outcome,
+            Outcome::Killed
+        ));
+        assert!(matches!(
+            saved.find(&mutant(5)).unwrap().outcome,
+            Outcome::Survived
+        ));
     }
 
     fn saved(temp: &TempCache) -> ResultCache {

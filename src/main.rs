@@ -1115,6 +1115,72 @@ impl DeterministicHasher {
     }
 }
 
+/// Build scripts can read inputs outside the source tree. Until those inputs
+/// are tracked, persistent result reuse is unsafe.
+/// Conservatively reject persistent reuse if Cargo cannot prove that no
+/// workspace package has a path dependency. Metadata is read offline.
+fn workspace_may_have_path_dependencies(root: &Path) -> bool {
+    let output = match Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(root)
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return true,
+    };
+    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return true;
+    };
+    let Some(packages) = metadata.get("packages").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    packages.iter().any(
+        |package| match package.get("dependencies").and_then(|v| v.as_array()) {
+            Some(dependencies) => dependencies.iter().any(|dependency| {
+                !dependency
+                    .get("path")
+                    .unwrap_or(&serde_json::Value::Null)
+                    .is_null()
+            }),
+            None => true,
+        },
+    )
+}
+
+fn workspace_has_build_scripts(root: &Path) -> bool {
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| !ignored_entry(e, root))
+    {
+        let Ok(entry) = entry else { return true };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == "build.rs") {
+            return true;
+        }
+        if path.file_name().is_some_and(|n| n == "Cargo.toml") {
+            let Ok(content) = fs::read_to_string(path) else {
+                return true;
+            };
+            if content.lines().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "build")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn compute_source_hash(root: &Path, package_dirs: Option<&[PathBuf]>) -> Result<String> {
     let mut hasher = DeterministicHasher::new();
     let mut files = Vec::new();
@@ -1189,6 +1255,36 @@ fn lockfile_hash(root: &Path) -> String {
 
 fn toolchain_file_hash(root: &Path) -> String {
     hash_optional_file(root, &["rust-toolchain.toml", "rust-toolchain"])
+}
+
+/// Hash Cargo configuration files discovered in the project ancestors and CARGO_HOME.
+fn cargo_config_hash(root: &Path) -> String {
+    let mut hasher = DeterministicHasher::new();
+    let mut dirs: Vec<PathBuf> = root.ancestors().map(|p| p.join(".cargo")).collect();
+    if let Some(home) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(home));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".cargo"));
+    }
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            let path = dir.join(name);
+            hasher.write_str(&path.to_string_lossy());
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    hasher.write_str("present");
+                    hasher.write(&bytes);
+                }
+                Err(error) => {
+                    hasher.write_str("unreadable-or-absent");
+                    hasher.write_str(&format!("{:?}", error.kind()));
+                }
+            }
+        }
+    }
+    hasher.hex()
 }
 
 /// Opens the persistent cache, explaining on stderr why stored results are unusable.
@@ -3859,6 +3955,7 @@ fn run() -> Result<()> {
                 workspace_source_hash,
                 lockfile_hash: lockfile_hash(&root),
                 toolchain_file_hash: toolchain_file_hash(&root),
+                cargo_config_hash: cargo_config_hash(&root),
                 test_command: test_command.clone(),
                 rustc_version: current_identity.rustc_version.clone(),
                 cargo_version: current_identity.cargo_version.clone(),
@@ -3919,7 +4016,18 @@ fn run() -> Result<()> {
                     cache_file.display()
                 ));
             }
-            let cache_enabled = cache && !no_cache;
+            let build_script = cache && !no_cache && workspace_has_build_scripts(&root);
+            if build_script {
+                diagnostics::warning(
+                    "result cache disabled: build script external inputs are not tracked",
+                );
+            }
+            let path_dependencies =
+                cache && !no_cache && workspace_may_have_path_dependencies(&root);
+            if path_dependencies {
+                diagnostics::warning("result cache disabled: path dependencies or their external inputs cannot be safely tracked");
+            }
+            let cache_enabled = cache && !no_cache && !build_script && !path_dependencies;
             let mut result_cache = if cache_enabled {
                 diagnostics::note(&format!(
                     "persistent result cache enabled at {}",

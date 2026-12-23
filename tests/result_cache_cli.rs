@@ -39,6 +39,11 @@ impl Drop for TempDir {
 fn project(temp: &TempDir) -> PathBuf {
     let root = temp.path().join("project");
     fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='result-cache-fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
     let source = fs::read_to_string("fixtures/weak-auth/src/lib.rs").unwrap();
     fs::write(root.join("src/lib.rs"), source).unwrap();
     root

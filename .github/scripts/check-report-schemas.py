@@ -66,4 +66,3 @@ with tempfile.TemporaryDirectory(prefix="soro-report-schema-") as temp:
     uris = [f["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for f in findings]
     assert "src/space%20name.rs" in uris, uris
     print("validated generated multi-result SARIF")
-
