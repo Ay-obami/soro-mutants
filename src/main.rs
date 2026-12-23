@@ -109,12 +109,65 @@ enum Runner {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum AnnotationLevel {
+    Notice,
+    #[default]
+    Warning,
+    Error,
+}
+
+impl AnnotationLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkdownOptions {
+    survivor_limit: Option<usize>,
+    source_link_base: Option<String>,
+}
+
+/// Restrict source links to immutable GitHub blob URLs and avoid URL injection.
+fn parse_source_link_base(input: &str) -> Result<String, String> {
+    let input = input.trim_end_matches('/');
+    let Some(path) = input.strip_prefix("https://github.com/") else {
+        return Err("expected an immutable https://github.com/OWNER/REPO/blob/COMMIT URL".into());
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let safe_name = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if parts.len() != 4
+        || !safe_name(parts[0])
+        || !safe_name(parts[1])
+        || parts[2] != "blob"
+        || parts[3].len() != 40
+        || !parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("source link must end with /OWNER/REPO/blob/ followed by a full 40-character commit SHA".into());
+    }
+    Ok(input.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum DiagnosticsFormat {
     #[default]
     Human,
     Json,
 }
 
+// Command arguments are parsed once; boxing individual fields would obscure the CLI model.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Discover semantic mutants without executing them.
@@ -359,6 +412,18 @@ enum Commands {
         /// Append a Markdown report to GITHUB_STEP_SUMMARY when set.
         #[arg(long)]
         github_summary: bool,
+        /// Limit survivor rows in Markdown reports and GitHub summaries.
+        #[arg(long, value_name = "COUNT")]
+        markdown_survivor_limit: Option<usize>,
+        /// Use an immutable GitHub blob URL as the base for Markdown source links.
+        #[arg(long, value_name = "URL", value_parser = parse_source_link_base)]
+        source_link_base: Option<String>,
+        /// Severity of GitHub annotations (default: warning).
+        #[arg(long, value_enum, requires = "github_annotations")]
+        annotation_level: Option<AnnotationLevel>,
+        /// Maximum GitHub annotations to emit; omitted survivors remain in reports.
+        #[arg(long, value_name = "COUNT", requires = "github_annotations")]
+        annotation_limit: Option<usize>,
         /// Fail with exit code 4 when the semantic score is below PERCENT (0–100).
         #[arg(long, value_name = "PERCENT", value_parser = parse_min_score)]
         min_score: Option<f64>,
@@ -3364,6 +3429,10 @@ fn run() -> Result<()> {
             junit,
             github_annotations,
             github_summary,
+            markdown_survivor_limit,
+            source_link_base,
+            annotation_level,
+            annotation_limit,
             min_score,
             output,
             no_progress,
@@ -3373,6 +3442,16 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            if (markdown_survivor_limit.is_some() || source_link_base.is_some())
+                && !(markdown || github_summary)
+            {
+                bail!("--markdown-survivor-limit and --source-link-base require --markdown or --github-summary");
+            }
+            let markdown_options = MarkdownOptions {
+                survivor_limit: markdown_survivor_limit,
+                source_link_base,
+            };
+            let annotation_level = annotation_level.unwrap_or_default();
             let file = normalize_selectors(file);
             let function = normalize_selectors(function);
             let sample = SampleSpec::from_options(sample, sample_seed);
@@ -3493,7 +3572,12 @@ fn run() -> Result<()> {
                         })?
                     )?;
                 } else if markdown {
-                    print_markdown_report(&mut report, &[], metadata.sampling.as_ref())?;
+                    print_markdown_report(
+                        &mut report,
+                        &[],
+                        metadata.sampling.as_ref(),
+                        &markdown_options,
+                    )?;
                 } else if html {
                     print_html_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if sarif {
@@ -3516,10 +3600,15 @@ fn run() -> Result<()> {
                     print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
                 }
                 if github_annotations {
-                    print_github_annotations(&mut std::io::stderr(), &[])?;
+                    print_github_annotations(
+                        &mut std::io::stderr(),
+                        &[],
+                        annotation_level,
+                        annotation_limit,
+                    )?;
                 }
                 if github_summary {
-                    append_github_summary(&[], metadata.sampling.as_ref())?;
+                    append_github_summary(&[], metadata.sampling.as_ref(), &markdown_options)?;
                 }
                 ensure_min_score(&[], min_score)?;
                 return Ok(());
@@ -3843,7 +3932,12 @@ fn run() -> Result<()> {
                     })?
                 )?;
             } else if markdown {
-                print_markdown_report(&mut report, &results, metadata.sampling.as_ref())?;
+                print_markdown_report(
+                    &mut report,
+                    &results,
+                    metadata.sampling.as_ref(),
+                    &markdown_options,
+                )?;
             } else if html {
                 print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if sarif {
@@ -3871,10 +3965,15 @@ fn run() -> Result<()> {
                 print_suppression_summary(&mut std::io::stderr(), &suppressed)?;
             }
             if github_annotations {
-                print_github_annotations(&mut std::io::stderr(), &results)?;
+                print_github_annotations(
+                    &mut std::io::stderr(),
+                    &results,
+                    annotation_level,
+                    annotation_limit,
+                )?;
             }
             if github_summary {
-                append_github_summary(&results, metadata.sampling.as_ref())?;
+                append_github_summary(&results, metadata.sampling.as_ref(), &markdown_options)?;
             }
             ensure_min_score(&results, min_score)?;
         }
@@ -5267,6 +5366,7 @@ fn print_platform_report(report: &mut dyn Write, policy: &PlatformReport) -> Res
 fn append_github_summary(
     results: &[MutantResult],
     sampling: Option<&SamplingMetadata>,
+    options: &MarkdownOptions,
 ) -> Result<()> {
     let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) else {
         // An explicit opt-in remains safe for local runs and non-GitHub CI.
@@ -5278,7 +5378,7 @@ fn append_github_summary(
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot append GitHub job summary at {}", path.display()))?;
-    print_markdown_report(&mut summary, results, sampling)?;
+    print_markdown_report(&mut summary, results, sampling, options)?;
     Ok(())
 }
 
@@ -8749,6 +8849,7 @@ fn print_markdown_report(
     report: &mut dyn Write,
     results: &[MutantResult],
     sampling: Option<&SamplingMetadata>,
+    options: &MarkdownOptions,
 ) -> Result<()> {
     let counts = OutcomeCounts::tally(results);
     let (score, viable) = (counts.score(), counts.viable());
@@ -8796,13 +8897,23 @@ fn print_markdown_report(
             writeln!(report, "_None._\n")?;
             continue;
         }
+        let limit = if label == "SURVIVED" {
+            options.survivor_limit.unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
         for result in results
             .iter()
             .filter(|r| outcome_label(&r.outcome) == label)
+            .take(limit)
         {
             let mutant = &result.mutant;
             let path = normalized_report_path(&mutant.file);
-            let target = encode_markdown_link_path(&path);
+            let path_target = encode_markdown_link_path(&path);
+            let target = options
+                .source_link_base
+                .as_ref()
+                .map_or(path_target.clone(), |base| format!("{base}/{path_target}"));
             let link_label = escape_markdown_link_label(&path);
             let description = mutant
                 .description
@@ -8830,6 +8941,9 @@ fn print_markdown_report(
                 "- `{}` **{}** [{}]({}{}) — {}",
                 mutant.id, mutant.operator, location_label, target, fragment, description
             )?;
+        }
+        if label == "SURVIVED" && count > limit {
+            writeln!(report, "_{} surviving mutant(s) omitted._", count - limit)?;
         }
         writeln!(report)?;
     }
@@ -8878,41 +8992,54 @@ fn escape_github_annotation_message(value: &str) -> String {
         .replace('\n', "%0A")
 }
 
-fn print_github_annotations(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_github_annotations(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    level: AnnotationLevel,
+    limit: Option<usize>,
+) -> Result<()> {
     use std::collections::BTreeSet;
-
     let mut seen = BTreeSet::new();
+    let mut emitted = 0usize;
+    let mut omitted = 0usize;
     for result in results {
         if !matches!(result.outcome, Outcome::Survived) {
             continue;
         }
         let mutant = &result.mutant;
-        let path = mutant.file.to_string_lossy().replace('\\', "/");
+        let path = normalized_report_path(&mutant.file);
         let key = (
-            mutant.id.clone(),
             path.clone(),
+            mutant.operator.clone(),
             mutant.span.line,
             mutant.span.column,
+            mutant.span.end_line,
+            mutant.span.end_column,
+            mutant.original.clone(),
+            mutant.replacement.clone(),
         );
         if !seen.insert(key) {
             continue;
         }
-        let message = format!(
-            "{} ({}) in {}: tests did not detect {} (test-quality signal, not a confirmed security issue)",
-            mutant.id,
-            mutant.operator,
-            mutant.function.as_deref().unwrap_or("<unknown function>"),
-            mutant.description
-        );
+        if limit.is_some_and(|maximum| emitted >= maximum) {
+            omitted += 1;
+            continue;
+        }
+        let message = format!("{} ({}) in {}: tests did not detect {} (test-quality signal, not a confirmed security issue)", mutant.id, mutant.operator, mutant.function.as_deref().unwrap_or("<unknown function>"), mutant.description);
         writeln!(
             report,
-            "::warning file={},line={},col={},title={}::{}",
+            "::{} file={},line={},col={},title={}::{}",
+            level.as_str(),
             escape_github_annotation_property(&path),
             mutant.span.line,
             mutant.span.column,
             escape_github_annotation_property(&format!("Surviving mutant {}", mutant.operator)),
             escape_github_annotation_message(&message)
         )?;
+        emitted += 1;
+    }
+    if omitted > 0 {
+        writeln!(report, "note: {omitted} GitHub annotation(s) omitted by the limit; complete results remain in the report")?;
     }
     Ok(())
 }
@@ -9287,11 +9414,54 @@ mod tests {
             timing: None,
         };
         let mut output = Vec::new();
-        print_github_annotations(&mut output, &[survived.clone(), survived, killed]).unwrap();
+        print_github_annotations(
+            &mut output,
+            &[survived.clone(), survived, killed],
+            AnnotationLevel::Warning,
+            None,
+        )
+        .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("file=outside-pr-diff/src/lib.rs,line=11,col=9"));
         assert!(text.contains("AUTH-001"));
+    }
+
+    #[test]
+    fn annotation_fingerprint_ignores_ids_but_preserves_distinct_edits() {
+        let first = report_mutant();
+        let mut duplicate = first.clone();
+        duplicate.id = "M9999".into();
+        let mut alternative = first.clone();
+        alternative.id = "M0002".into();
+        alternative.replacement = "different".into();
+        let results: Vec<_> = [first, duplicate, alternative]
+            .into_iter()
+            .map(|mutant| MutantResult {
+                mutant,
+                outcome: Outcome::Survived,
+                timing: None,
+            })
+            .collect();
+        let mut output = Vec::new();
+        print_github_annotations(&mut output, &results, AnnotationLevel::Error, None).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("::error "))
+                .count(),
+            2
+        );
+        let mut output = Vec::new();
+        print_github_annotations(&mut output, &results, AnnotationLevel::Notice, Some(1)).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("::notice "))
+                .count(),
+            1
+        );
+        assert!(text.contains("1 GitHub annotation(s) omitted"));
     }
 
     #[test]
