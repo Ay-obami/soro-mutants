@@ -10568,7 +10568,7 @@ mod maintainer_nested_test_regression {
     fn nested_cfg_test_modules_are_excluded() {
         let source = "mod outer {\n #[cfg(test)]\n mod tests {\n  fn test_only() {}\n }\n}\n";
         let syntax = syn::parse_file(source).unwrap();
-        let ranges = test_only_ranges(&source, &syntax);
+        let ranges = test_only_ranges(source, &syntax);
         assert!(
             ranges
                 .iter()
