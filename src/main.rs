@@ -31,7 +31,9 @@ use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
 mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard};
+use filters::{
+    parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -3008,7 +3010,11 @@ impl SelectionFilters<'_> {
     fn discovery_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
         filters.extend(self.package.iter().map(|name| format!("--package {name}")));
-        filters.extend(self.operator.iter().map(|operator| format!("--operator {operator}")));
+        filters.extend(
+            self.operator
+                .iter()
+                .map(|operator| format!("--operator {operator}")),
+        );
         filters.extend(
             self.exclude_operator
                 .iter()
@@ -3124,7 +3130,8 @@ fn run() -> Result<()> {
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
             validate_operator_selection(&operator, &exclude_operator)?;
-            let operator_identity = selection_identity(&operator, &exclude_operator, production_only);
+            let operator_identity =
+                selection_identity(&operator, &exclude_operator, production_only);
             let package_dirs = resolve_package_filter(&root, &package)?;
             let selection_filters = SelectionFilters {
                 package: &package,
@@ -3257,7 +3264,8 @@ fn run() -> Result<()> {
                 }
             }
             validate_operator_selection(&operator, &exclude_operator)?;
-            let operator_identity = selection_identity(&operator, &exclude_operator, production_only);
+            let operator_identity =
+                selection_identity(&operator, &exclude_operator, production_only);
             let mut metadata = RunMetadata::capture(
                 &test_command,
                 timeouts,
@@ -5563,7 +5571,11 @@ fn validate_operator_selection(operators: &[String], excluded: &[String]) -> Res
 /// Stable label for cache identity and reports: sorted, deduplicated operator
 /// IDs, then any exclusions and the production-only profile. A single
 /// --operator with no other options yields the same label as before.
-fn selection_identity(operators: &[String], excluded: &[String], production_only: bool) -> Option<String> {
+fn selection_identity(
+    operators: &[String],
+    excluded: &[String],
+    production_only: bool,
+) -> Option<String> {
     use std::collections::BTreeSet;
 
     let selected: BTreeSet<&str> = operators.iter().map(String::as_str).collect();
@@ -5587,10 +5599,13 @@ fn selection_identity(operators: &[String], excluded: &[String], production_only
 /// Test-only files: `tests/` or `test/` directories, `tests.rs`, `test.rs`,
 /// and `*_test.rs` / `*_tests.rs` files.
 fn is_test_only_path(relative: &Path) -> bool {
-    let in_test_dir = relative.components().any(|component| {
-        matches!(component.as_os_str().to_str(), Some("tests" | "test"))
-    });
-    let file_name = relative.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let in_test_dir = relative
+        .components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some("tests" | "test")));
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
     in_test_dir
         || file_name == "tests.rs"
         || file_name == "test.rs"
@@ -5614,20 +5629,28 @@ fn is_test_only_attr(attr: &syn::Attribute) -> bool {
 /// functions. Nested items inside non-test modules are not inspected.
 fn test_only_line_ranges(file: &syn::File) -> Vec<(usize, usize)> {
     use syn::spanned::Spanned;
-    file.items
-        .iter()
-        .filter_map(|item| {
-            let (attrs, span) = match item {
-                syn::Item::Mod(item) => (&item.attrs, item.span()),
-                syn::Item::Fn(item) => (&item.attrs, item.span()),
-                _ => return None,
-            };
-            attrs
-                .iter()
-                .any(is_test_only_attr)
-                .then(|| (span.start().line, span.end().line))
-        })
-        .collect()
+    struct TestRanges(Vec<(usize, usize)>);
+    impl<'ast> Visit<'ast> for TestRanges {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                let span = item.span();
+                self.0.push((span.start().line, span.end().line));
+            } else {
+                visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if item.attrs.iter().any(is_test_only_attr) {
+                let span = item.span();
+                self.0.push((span.start().line, span.end().line));
+            } else {
+                visit::visit_item_fn(self, item);
+            }
+        }
+    }
+    let mut visitor = TestRanges(Vec::new());
+    visitor.visit_file(file);
+    visitor.0
 }
 
 /// Parses `allow(OPERATOR) reason: TEXT` after the directive prefix.
@@ -5635,7 +5658,9 @@ fn parse_directive_operator(body: &str) -> std::result::Result<String, String> {
     let rest = body
         .strip_prefix("allow(")
         .ok_or("expected allow(OPERATOR) reason: TEXT")?;
-    let (id, rest) = rest.split_once(')').ok_or("missing ')' after the operator ID")?;
+    let (id, rest) = rest
+        .split_once(')')
+        .ok_or("missing ')' after the operator ID")?;
     let operator = parse_operator(id.trim())?;
     let reason = rest
         .trim_start()
@@ -10403,8 +10428,12 @@ mod selection_profile_tests {
         .expect("fixture should parse");
         let ranges = test_only_line_ranges(&file);
         assert_eq!(ranges.len(), 2);
-        assert!(!ranges.iter().any(|(start, end)| (*start..=*end).contains(&1)));
-        assert!(ranges.iter().any(|(start, end)| (*start..=*end).contains(&3)));
+        assert!(!ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&1)));
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&3)));
     }
 
     #[test]
@@ -10418,5 +10447,22 @@ mod selection_profile_tests {
         assert!(parse_suppression_directives(missing_reason, Path::new("src/lib.rs")).is_err());
         let unknown_operator = "// soro-mutants: allow(NOPE-999) reason: x\nfn a() {}\n";
         assert!(parse_suppression_directives(unknown_operator, Path::new("src/lib.rs")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod maintainer_nested_test_regression {
+    use super::*;
+    #[test]
+    fn nested_cfg_test_modules_are_excluded() {
+        let source = "mod outer {\n #[cfg(test)]\n mod tests {\n  fn test_only() {}\n }\n}\n";
+        let syntax = syn::parse_file(source).unwrap();
+        let ranges = test_only_line_ranges(&syntax);
+        assert!(
+            ranges
+                .iter()
+                .any(|(start, end)| (*start..=*end).contains(&4)),
+            "nested test module not detected: {ranges:?}"
+        );
     }
 }
