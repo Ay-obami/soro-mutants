@@ -1,4 +1,7 @@
 use std::process::Command;
+use std::sync::Mutex;
+
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cargo-soro-mutants"))
@@ -9,6 +12,7 @@ fn run(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn junit_report_maps_survivor_to_failure_and_is_deterministic() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
     let args = [
         "test",
         "fixtures/weak-auth",
@@ -41,6 +45,7 @@ fn junit_report_maps_survivor_to_failure_and_is_deterministic() {
 
 #[test]
 fn junit_empty_run_and_format_conflicts() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
     let output = run(&[
         "test",
         "fixtures/weak-auth",
@@ -69,6 +74,7 @@ fn junit_empty_run_and_format_conflicts() {
 
 #[test]
 fn sampled_junit_qualifies_the_score() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
     let output = run(&[
         "test",
         "fixtures/weak-auth",
