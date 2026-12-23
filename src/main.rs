@@ -5679,31 +5679,86 @@ fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(us
     if !source.contains(DIRECTIVE_PREFIX) {
         return Ok(Vec::new());
     }
-    // Token spans cover multiline literals, whose contents are not comments.
-    fn mark_literal_lines(
+    // Mask literal spans before scanning comments so strings cannot imitate
+    // either line comments or nested block-comment delimiters.
+    fn mask_literals(
+        source: &str,
         stream: proc_macro2::TokenStream,
-        lines: &mut std::collections::HashSet<usize>,
-    ) {
+        masked: &mut [u8],
+    ) -> Result<()> {
         for token in stream {
             match token {
                 proc_macro2::TokenTree::Literal(literal) => {
-                    let span = literal.span();
-                    lines.extend(span.start().line..=span.end().line);
+                    let (start, end, _) = span_to_offsets(source, literal.span())
+                        .ok_or_else(|| anyhow::anyhow!("cannot resolve literal span"))?;
+                    for byte in &mut masked[start..end] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
                 }
-                proc_macro2::TokenTree::Group(group) => mark_literal_lines(group.stream(), lines),
+                proc_macro2::TokenTree::Group(group) => {
+                    mask_literals(source, group.stream(), masked)?
+                }
                 _ => {}
             }
         }
+        Ok(())
     }
     let tokens = source
         .parse::<proc_macro2::TokenStream>()
         .map_err(|error| anyhow::anyhow!("cannot tokenize {}: {error}", relative.display()))?;
-    let mut literal_lines = std::collections::HashSet::new();
-    mark_literal_lines(tokens, &mut literal_lines);
+    let mut masked = source.as_bytes().to_vec();
+    mask_literals(source, tokens, &mut masked)?;
+    let mut code = source.as_bytes().to_vec();
+    let mut comment_lines = std::collections::HashSet::new();
+    let mut depth = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+    while index < masked.len() {
+        if masked[index] == b'\n' {
+            line += 1;
+            line_start = index + 1;
+            index += 1;
+            continue;
+        }
+        let next = masked.get(index + 1).copied();
+        if depth == 0 && masked[index] == b'/' && next == Some(b'/') {
+            if masked[line_start..index]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+            {
+                comment_lines.insert(line);
+            }
+            while index < masked.len() && masked[index] != b'\n' {
+                code[index] = b' ';
+                index += 1;
+            }
+        } else if masked[index] == b'/' && next == Some(b'*') {
+            depth += 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else if depth > 0 && masked[index] == b'*' && next == Some(b'/') {
+            depth -= 1;
+            code[index] = b' ';
+            code[index + 1] = b' ';
+            index += 2;
+        } else {
+            if depth > 0 {
+                code[index] = b' ';
+            }
+            index += 1;
+        }
+    }
+    let code = String::from_utf8(code)
+        .map_err(|error| anyhow::anyhow!("invalid comment boundaries: {error}"))?;
+    let code_lines: Vec<&str> = code.lines().collect();
     let lines: Vec<&str> = source.lines().collect();
     let mut directives = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        if literal_lines.contains(&(index + 1)) {
+        if !comment_lines.contains(&(index + 1)) {
             continue;
         }
         let Some(comment) = line.trim_start().strip_prefix("//") else {
@@ -5717,13 +5772,13 @@ fn parse_suppression_directives(source: &str, relative: &Path) -> Result<Vec<(us
             Ok(operator) => operator,
             Err(reason) => bail!("{location}: malformed soro-mutants directive: {reason}"),
         };
-        let target = lines
+        let target = code_lines
             .iter()
             .enumerate()
             .skip(index + 1)
             .find(|(_, next)| {
                 let next = next.trim();
-                !next.is_empty() && !next.starts_with("//")
+                !next.is_empty()
             })
             .map(|(target_index, _)| target_index + 1);
         match target {
@@ -10501,6 +10556,28 @@ mod maintainer_raw_string_regression {
             parse_suppression_directives(source, Path::new("src/lib.rs"))
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod maintainer_block_comment_regression {
+    use super::*;
+    #[test]
+    fn block_comment_content_is_not_a_directive() {
+        let source = "/*\n// soro-mutants: allow(AUTH-001) reason: example\n*/\nfn actual() {}\n";
+        assert!(
+            parse_suppression_directives(source, Path::new("src/lib.rs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn real_directive_skips_nested_block_comments_and_string_delimiters() {
+        let source = "const S: &str = \"/* 🦀\";\n// soro-mutants: allow(AUTH-001) reason: intended\n/* nested /* comment */ still comment */\nfn actual() {}\n";
+        assert_eq!(
+            parse_suppression_directives(source, Path::new("src/lib.rs")).unwrap(),
+            vec![(4, "AUTH-001".to_owned())]
         );
     }
 }
