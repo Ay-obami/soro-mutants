@@ -272,6 +272,8 @@ cargo soro-mutants test /path/to/project \
 
 When the budget elapses, no new mutants are scheduled (mutants already in flight finish), every completed outcome stays checkpointed in the progress file, and the run reports the unfinished count separately: on stderr as `run budget reached: N mutant(s) were not executed` and in the text summary as `Unfinished: N (run budget reached)`. The exit status stays 0; rerun with `--resume` to execute the remainder.
 
+Pass `--failure-log-dir <dir>` to save bounded, redacted logs for failed or timed-out phases.
+
 ### Parallel mutant execution
 
 Mutants run serially by default. Use `--jobs N` (or `-j N`) to execute up to N mutants concurrently:

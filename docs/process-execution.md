@@ -57,6 +57,19 @@ Soro Mutants drains child stdout and stderr continuously to avoid pipe
 deadlocks, but retains at most 8 KiB from each stream for diagnostics. This
 keeps baseline-failure messages bounded even when a command is very noisy.
 
+## Failure log artifacts (opt-in)
+
+`--failure-log-dir <dir>` writes bounded (8 KiB per stream), secret-redacted
+stdout/stderr logs for failed or timed-out phases: `baseline-test.log` for a
+failed baseline and `<mutant-id>-compile.log` / `<mutant-id>-test.log` for
+mutant phases. Passed phases write nothing, and without the flag no directory
+is created and behaviour is unchanged. Relative paths resolve against the
+current directory. The directory must not be the project root or one of its
+parents and must not be reached through a symbolic link; a
+`.soro-mutants-failure-logs` marker identifies it as managed, and existing
+contents are never deleted. Mutant IDs are reduced to a single safe file-name
+component so a log can never escape the directory.
+
 ## Timeout cleanup
 
 On Unix, each test shell is placed in its own process group. On timeout Soro

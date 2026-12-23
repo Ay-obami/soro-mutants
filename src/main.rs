@@ -384,6 +384,13 @@ enum Commands {
         /// Place mutation worktrees under DIR/.soro-mutants-worktree instead of the project root.
         #[arg(long, value_name = "DIR")]
         scratch_dir: Option<PathBuf>,
+        /// Opt in to writing bounded, redacted stdout/stderr logs for failed
+        /// or timed-out baseline, compile, and test phases under DIR, one
+        /// file per mutant and phase. Off by default; no directory is
+        /// created unless this is supplied. Relative paths resolve against
+        /// the current directory.
+        #[arg(long, value_name = "DIR")]
+        failure_log_dir: Option<PathBuf>,
         /// Command used for the clean baseline and each viable mutant.
         #[arg(long, default_value = "cargo test -q")]
         test_command: String,
@@ -4026,6 +4033,7 @@ fn run() -> Result<()> {
             test_dir,
             target_dir,
             scratch_dir,
+            failure_log_dir,
             test_command,
             compile_command,
             runner,
@@ -4135,6 +4143,7 @@ fn run() -> Result<()> {
             metadata.excluded_operators = exclude_operator.clone();
             metadata.production_only = production_only;
             let scratch_root = resolve_scratch_root(&root, scratch_dir.as_deref())?;
+            let failure_log_dir = resolve_failure_log_dir(&root, failure_log_dir.as_deref())?;
             if scratch_dir.is_some() {
                 metadata.scratch_dir = Some(scratch_root.display().to_string());
             }
@@ -4477,6 +4486,17 @@ fn run() -> Result<()> {
                     timeouts.compile,
                     &baseline_target_dir,
                 )?;
+                if compile_execution.result != ProcessResult::Passed {
+                    if let Some(dir) = failure_log_dir.as_deref() {
+                        write_failure_log(
+                            dir,
+                            "baseline",
+                            "compile",
+                            compile_command,
+                            &compile_execution,
+                        )?;
+                    }
+                }
                 match compile_execution.result {
                     ProcessResult::Passed => {}
                     ProcessResult::Failed => {
@@ -4514,6 +4534,11 @@ fn run() -> Result<()> {
                 &baseline_target_dir,
             )?;
             let baseline_ms = duration_ms(baseline_started.elapsed());
+            if baseline_execution.result != ProcessResult::Passed {
+                if let Some(dir) = failure_log_dir.as_deref() {
+                    write_failure_log(dir, "baseline", "test", &test_command, &baseline_execution)?;
+                }
+            }
             match baseline_execution.result {
                 ProcessResult::Passed => {
                     if text_progress {
@@ -4622,6 +4647,7 @@ fn run() -> Result<()> {
                 &ExecutionSettings {
                     test_dir: test_dir.as_deref(),
                     test_command: &test_command,
+                    failure_log_dir: failure_log_dir.as_deref(),
                     compile_command: compile_command.as_deref(),
                     timeouts,
                     target_dir: target_dir.as_deref(),
@@ -8739,6 +8765,7 @@ fn clean_generated_state(
 struct ExecutionSettings<'a> {
     test_dir: Option<&'a Path>,
     test_command: &'a str,
+    failure_log_dir: Option<&'a Path>,
     /// Explicit `--compile-command` override, if any (#320). When `None`,
     /// each mutant's compile gate is inferred from `test_command` as before.
     compile_command: Option<&'a str>,
@@ -8799,6 +8826,11 @@ fn execute_mutants(
     if settings.scratch_root.starts_with(root) {
         ignored.push(settings.scratch_root.to_path_buf());
     }
+    if let Some(dir) = settings.failure_log_dir {
+        if dir.starts_with(root) {
+            ignored.push(dir.to_path_buf());
+        }
+    }
     let workers = settings.jobs.max(1).min(mutants.len());
 
     if workers <= 1 {
@@ -8813,6 +8845,7 @@ fn execute_mutants(
                 mutant,
                 settings.test_dir,
                 settings.test_command,
+                settings.failure_log_dir,
                 settings.compile_command,
                 settings.timeouts,
                 &scratch,
@@ -8877,6 +8910,7 @@ fn execute_mutants(
                         mutant,
                         settings.test_dir,
                         settings.test_command,
+                        settings.failure_log_dir,
                         settings.compile_command,
                         settings.timeouts,
                         scratch,
@@ -8960,6 +8994,7 @@ fn execute_mutant(
     mutant: &Mutant,
     test_dir: Option<&Path>,
     test_command: &str,
+    failure_log_dir: Option<&Path>,
     compile_command: Option<&str>,
     timeouts: Timeouts,
     scratch: &Path,
@@ -9005,8 +9040,13 @@ fn execute_mutant(
         let mut compile_ms = None;
         if let Some(compile_command) = effective_compile_command(compile_command, test_command) {
             let compile_started = Instant::now();
-            let (compile_result, compile_kind) =
-                run_process(&scratch_cwd, &compile_command, timeouts.compile, target_dir)?;
+            let (compile_result, compile_kind) = run_process(
+                &scratch_cwd,
+                &compile_command,
+                timeouts.compile,
+                target_dir,
+                failure_log_dir.map(|dir| (dir, mutant.id.as_str(), "compile")),
+            )?;
             if timing {
                 compile_ms = Some(duration_ms(compile_started.elapsed()));
             }
@@ -9046,8 +9086,13 @@ fn execute_mutant(
         let mut failed_kinds: Vec<ProcessFailureKind> = Vec::new();
         loop {
             attempts += 1;
-            let (test_result, test_kind) =
-                run_process(&scratch_cwd, test_command, timeouts.test, target_dir)?;
+            let (test_result, test_kind) = run_process(
+                &scratch_cwd,
+                test_command,
+                timeouts.test,
+                target_dir,
+                failure_log_dir.map(|dir| (dir, mutant.id.as_str(), "test")),
+            )?;
             match test_result {
                 ProcessResult::Passed => {
                     let retry = (attempts > 1).then(|| RetryMetadata {
@@ -9777,10 +9822,16 @@ fn run_process(
     command: &str,
     timeout_seconds: u64,
     target_dir: &Path,
+    failure_log: Option<(&Path, &str, &str)>,
 ) -> Result<(ProcessResult, Option<ProcessFailureKind>)> {
     let execution = run_process_detailed(cwd, command, timeout_seconds, target_dir)?;
     if !execution.stderr.is_empty() {
         io::stderr().write_all(redact_environment_secrets(&execution.stderr).as_bytes())?;
+    }
+    if execution.result != ProcessResult::Passed {
+        if let Some((dir, mutant_id, phase)) = failure_log {
+            write_failure_log(dir, mutant_id, phase, command, &execution)?;
+        }
     }
     if let Some(kind @ (ProcessFailureKind::CommandNotFound | ProcessFailureKind::Spawn)) =
         execution.failure_kind
@@ -9794,6 +9845,137 @@ fn run_process(
     }
     Ok((execution.result, execution.failure_kind))
 }
+
+/// Resolve and prepare the opt-in `--failure-log-dir`.
+///
+/// Relative paths resolve against the current directory, like `--output`.
+/// The directory must not be the project root or one of its parents, and
+/// must not be reached through a symbolic link, so logs cannot be redirected
+/// into the original checkout or an unrelated location. A marker file marks
+/// the directory as managed by Soro Mutants; nothing already inside it is
+/// deleted.
+fn resolve_failure_log_dir(root: &Path, requested: Option<&Path>) -> Result<Option<PathBuf>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if fs::symlink_metadata(requested)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "refusing to write failure logs through symbolic link {}",
+            requested.display()
+        );
+    }
+    let dir = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("cannot resolve current directory for --failure-log-dir")?
+            .join(requested)
+    };
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("cannot create --failure-log-dir {}", dir.display()))?;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot resolve --failure-log-dir {}", dir.display()))?;
+    if dir == root || root.starts_with(&dir) {
+        bail!(
+            "--failure-log-dir {} must not be the project root or one of its parents",
+            dir.display()
+        );
+    }
+    let marker = dir.join(".soro-mutants-failure-logs");
+    if fs::symlink_metadata(&marker)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "refusing to write failure logs through symbolic link {}",
+            marker.display()
+        );
+    }
+    if !marker.exists() {
+        fs::write(&marker, "soro-mutants failure logs\n")
+            .with_context(|| format!("cannot mark --failure-log-dir {}", dir.display()))?;
+    }
+    Ok(Some(dir))
+}
+
+/// A mutant ID reduced to a single safe file-name component. IDs are
+/// generated internally today, but the log writer must stay safe if that
+/// ever changes: separators and parent references can never escape the
+/// managed directory.
+fn failure_log_stem(mutant_id: &str) -> String {
+    let stem: String = mutant_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches('.');
+    if stem.is_empty() {
+        "mutant".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+fn bounded_redacted(value: &str) -> String {
+    let redacted = redact_environment_secrets(value);
+    if redacted.len() <= PROCESS_EXCERPT_LIMIT {
+        return redacted;
+    }
+    let mut end = PROCESS_EXCERPT_LIMIT;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated]\n", &redacted[..end])
+}
+
+/// Write one bounded, redacted failure log scoped by mutant ID and phase,
+/// for example `M0001-compile.log` or `baseline-test.log`.
+fn write_failure_log(
+    dir: &Path,
+    mutant_id: &str,
+    phase: &str,
+    command: &str,
+    execution: &ProcessExecution,
+) -> Result<PathBuf> {
+    let path = dir.join(format!("{}-{phase}.log", failure_log_stem(mutant_id)));
+    if fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "refusing to write failure log through symbolic link {}",
+            path.display()
+        );
+    }
+    let result = match execution.result {
+        ProcessResult::Passed => "passed",
+        ProcessResult::Failed => "failed",
+        ProcessResult::Timeout => "timeout",
+    };
+    let exit_code = execution
+        .exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "none".to_owned());
+    let content = format!(
+        "mutant: {mutant_id}\nphase: {phase}\nresult: {result}\nexit_code: {exit_code}\ncommand: {}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        redact_environment_secrets(command),
+        bounded_redacted(&execution.stdout),
+        bounded_redacted(&execution.stderr),
+    );
+    fs::write(&path, content)
+        .with_context(|| format!("cannot write failure log {}", path.display()))?;
+    Ok(path)
+}
+
 fn print_report_banner(report: &mut dyn Write) -> Result<()> {
     writeln!(report, "{}", report::ReportMeta::current().text_line())?;
     Ok(())
@@ -11304,6 +11486,7 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -11335,6 +11518,7 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts {
                 compile: 60,
                 test: 60,
@@ -11353,6 +11537,72 @@ mod tests {
             .unwrap()
             .contains("pub fn value() -> i32 { 1 }"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failure_log_stem_cannot_escape_the_managed_directory() {
+        assert_eq!(failure_log_stem("M0001"), "M0001");
+        assert_eq!(failure_log_stem("../../etc/passwd"), "-..-etc-passwd");
+        assert_eq!(failure_log_stem(".."), "mutant");
+        assert_eq!(failure_log_stem(""), "mutant");
+        assert_eq!(failure_log_stem("a/b\\c:d"), "a-b-c-d");
+    }
+
+    #[test]
+    fn failure_log_is_bounded_and_scoped_by_mutant_and_phase() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "soro-failure-log-unit-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let execution = ProcessExecution {
+            result: ProcessResult::Failed,
+            failure_kind: Some(ProcessFailureKind::Test),
+            stdout: "x".repeat(PROCESS_EXCERPT_LIMIT * 2),
+            stderr: "boom".to_owned(),
+            exit_code: Some(101),
+        };
+        let path = write_failure_log(&dir, "M0007", "test", "cargo test -q", &execution).unwrap();
+        assert_eq!(path, dir.join("M0007-test.log"));
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("mutant: M0007"));
+        assert!(content.contains("phase: test"));
+        assert!(content.contains("exit_code: 101"));
+        assert!(content.contains("[truncated]"));
+        assert!(content.contains("boom"));
+        assert!(content.len() < PROCESS_EXCERPT_LIMIT + 1024);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_compile_phase_writes_mutant_compile_log() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "soro-failure-log-compile-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let result = run_process(
+            &dir,
+            "echo compile-stdout; echo compile-stderr >&2; exit 1",
+            10,
+            &dir.join("target"),
+            Some((&dir, "M0009", "compile")),
+        )
+        .unwrap();
+        assert_eq!(result.0, ProcessResult::Failed);
+        let log = fs::read_to_string(dir.join("M0009-compile.log")).unwrap();
+        assert!(log.contains("phase: compile"), "{log}");
+        assert!(log.contains("compile-stdout"), "{log}");
+        assert!(log.contains("compile-stderr"), "{log}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -13549,6 +13799,7 @@ mod tests {
             None,
             "cargo test -q",
             None,
+            None,
             Timeouts::resolve(30, None, None),
             &root.join(".soro-mutants-worktree"),
             &root.join(".soro-mutants-worktree"),
@@ -13725,6 +13976,7 @@ mod tests {
                 &ExecutionSettings {
                     test_dir: None,
                     test_command: "cargo test -q",
+                    failure_log_dir: None,
                     compile_command: None,
                     timeouts: Timeouts::resolve(120, None, None),
                     target_dir: Some(&cache),
