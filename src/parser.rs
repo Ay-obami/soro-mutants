@@ -1,10 +1,51 @@
 //! Robust parser and syntax validation entry points for Rust source inputs.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
 use syn::visit::Visit;
 
 /// Maximum allowable syntax delimiter nesting depth to prevent stack overflow on pathological inputs.
 pub const MAX_RUST_SYNTAX_NESTING: usize = 256;
+
+/// Maximum size of one Rust source input.
+pub const MAX_RUST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads UTF-8 source from a stream, buffering at most one byte over the limit.
+pub fn read_bounded_source(input: impl Read, filename: &Path) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_RUST_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", filename.display()))?;
+    if bytes.len() as u64 > MAX_RUST_SOURCE_BYTES {
+        return Err(format!(
+            "Rust source {} is too large; maximum supported size is {MAX_RUST_SOURCE_BYTES} bytes",
+            filename.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("{} is not valid UTF-8: {error}", filename.display()))
+}
+
+/// Validates the label given to source that does not come from a file.
+pub fn parse_virtual_filename(value: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    if value.chars().any(char::is_control) {
+        return Err("virtual filename cannot contain control characters".to_owned());
+    }
+    if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+        return Err("virtual filename must end in .rs".to_owned());
+    }
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err("virtual filename must be a relative path without '.' or '..'".to_owned());
+    }
+    Ok(path.to_path_buf())
+}
 
 /// Structured summary of safe source parsing and AST traversal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -150,4 +191,42 @@ pub fn parse_and_discover_source(
 pub fn fuzz_parse_source(data: &str) {
     let dummy_path = PathBuf::from("src/fuzz_input.rs");
     let _ = parse_and_discover_source(data, &dummy_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_reads_accept_the_limit_and_reject_one_byte_more() {
+        let name = Path::new("stdin.rs");
+        let read = |size| read_bounded_source(std::io::repeat(b' ').take(size), name);
+        assert_eq!(
+            read(MAX_RUST_SOURCE_BYTES).map(|source| source.len() as u64),
+            Ok(MAX_RUST_SOURCE_BYTES)
+        );
+        assert!(read(MAX_RUST_SOURCE_BYTES + 1)
+            .unwrap_err()
+            .contains("maximum supported size"));
+        assert!(read_bounded_source(&b"\xff"[..], name)
+            .unwrap_err()
+            .contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn virtual_filenames_must_be_plain_relative_rust_paths() {
+        for valid in ["stdin.rs", "src/auth/lib.rs"] {
+            assert_eq!(parse_virtual_filename(valid), Ok(PathBuf::from(valid)));
+        }
+        for invalid in [
+            "",
+            "lib.txt",
+            "/abs/lib.rs",
+            "../lib.rs",
+            "./lib.rs",
+            "a\nb.rs",
+        ] {
+            assert!(parse_virtual_filename(invalid).is_err(), "{invalid:?}");
+        }
+    }
 }

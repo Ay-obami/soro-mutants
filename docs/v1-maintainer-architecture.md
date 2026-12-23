@@ -25,6 +25,10 @@ CLI inputs (list/test) -- source selection and config
 | Boundary | Where it lives | Contract and failure behavior |
 | --- | --- | --- |
 | CLI and validation | `src/main.rs` Clap `Cli`/`Commands`, `run` | Validate selectors, timeouts, runner selection; invalid input returns an error |
+| Stdin preview | `preview-stdin` in `src/main.rs`, input limits in `src/parser.rs` | Discovery only; never runs Cargo or opens files |
+| Source spans and edits | `src/span.rs` | Byte-offset conversion and checked replacement; a rejected range produces no edit |
+| Result cache | `src/result_cache.rs` | File format, integrity, and atomic writes; reuse policy stays in the runner |
+| Standard output | `src/output.rs` | A closed pipe discards output; other write failures are errors |
 | Source parsing | `src/main.rs` discovery helpers, `syn` | Only parse source within selected crates; never execute input during discovery |
 | Workspace discovery | `src/workspace.rs` | Resolve `--package` names for single crates and workspaces; unknown names are typed errors |
 | Operator registry | `BUILTIN_OPERATORS` in `src/operators.rs` | Single source of IDs and descriptions for validation, completions, `operators`, SARIF, and filters |

@@ -1,7 +1,9 @@
 mod command;
 mod diagnostics;
+mod output;
 mod pathguard;
 mod redaction;
+mod result_cache;
 mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
@@ -10,12 +12,14 @@ use cargo_soro_mutants::{
         parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard,
     },
     operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
+    parser::{self, MAX_RUST_SOURCE_BYTES, MAX_RUST_SYNTAX_NESTING},
     report::{
         self, escape_html, summary_by_file, summary_by_function, summary_by_operator,
         OutcomeCounts, ReportOutcome as Outcome, ReportRecord, ReportRunTiming as RunTiming,
         ReportTiming as MutantTiming, REPORT_SCHEMA_VERSION,
     },
     sampling::{self, SampleSpec, SamplingMetadata},
+    span::{replace_source_range, source_for_span, span_to_offsets, SourceSpan},
     workspace::PackageSelection,
 };
 use clap::builder::{PossibleValue, TypedValueParser};
@@ -25,6 +29,7 @@ use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
 use proc_macro2::Span;
 use redaction::redact_environment_secrets;
+use result_cache::{CompletedMutant, ResultCache, ResultCacheIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -155,6 +160,24 @@ enum Commands {
         /// Discovery diagnostic format. `json` writes a machine-readable document to stderr.
         #[arg(long, value_enum, default_value = "human")]
         diagnostics: DiagnosticsFormat,
+    },
+    /// Discover mutants in Rust source read from stdin, without Cargo or file access.
+    PreviewStdin {
+        /// Virtual project-relative .rs path used to label results; it is never opened.
+        #[arg(long, value_name = "PATH", default_value = "stdin.rs", value_parser = parser::parse_virtual_filename)]
+        filename: PathBuf,
+        /// Only list mutants produced by this operator ID, such as AUTH-001.
+        #[arg(long, value_parser = OperatorValueParser)]
+        operator: Option<String>,
+        /// Only list mutants inside this function.
+        #[arg(long, value_parser = parse_function_filter)]
+        function: Option<String>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Print only the number of matching semantic mutants.
+        #[arg(long, conflicts_with = "json")]
+        count_only: bool,
     },
     /// Execute semantic mutants against a Cargo test suite.
     Test {
@@ -417,14 +440,6 @@ fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     builder.build().context("cannot build exclude-path matcher")
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct SourceSpan {
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
-}
-
 fn normalized_report_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -589,127 +604,11 @@ struct CacheIdentity {
     operator: Option<String>,
 }
 
-const RESULT_CACHE_VERSION: u32 = 1;
-
-/// Every input that may change a mutation outcome is part of this identity.
-/// `docs/result-cache.md` documents each field and the reason it is included.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct ResultCacheIdentity {
-    workspace_root: String,
-    source_hash: String,
-    workspace_source_hash: String,
-    lockfile_hash: String,
-    toolchain_file_hash: String,
-    test_command: String,
-    rustc_version: Option<String>,
-    cargo_version: Option<String>,
-    packages: Vec<String>,
-    operator: Option<String>,
-    file: Option<String>,
-    function: Option<String>,
-    test_dir: Option<String>,
-    exclude_globs: Vec<String>,
-    shard: Option<String>,
-    #[serde(default)]
-    sample: Option<String>,
-    changed_file: Vec<String>,
-    diff_base: Option<String>,
-    changed_functions: bool,
-    jobs: usize,
-    #[serde(default)]
-    scratch_dir: Option<String>,
-    execution_env_hash: String,
-    compile_timeout_seconds: u64,
-    test_timeout_seconds: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct PersistentResultCache {
-    version: u32,
-    identity: ResultCacheIdentity,
-    /// Digest of `entries`; any out-of-band edit invalidates the whole cache.
-    entries_hash: String,
-    entries: Vec<CompletedMutant>,
-}
-
-impl PersistentResultCache {
-    fn empty(identity: ResultCacheIdentity) -> Self {
-        Self {
-            version: RESULT_CACHE_VERSION,
-            identity,
-            entries_hash: Self::hash_entries(&[]),
-            entries: Vec::new(),
-        }
-    }
-
-    fn hash_entries(entries: &[CompletedMutant]) -> String {
-        let Ok(json) = serde_json::to_string(entries) else {
-            return "unserializable".to_owned();
-        };
-        let mut hasher = DeterministicHasher::new();
-        hasher.write_str(&json);
-        hasher.hex()
-    }
-
-    fn refresh_hash(&mut self) {
-        self.entries_hash = Self::hash_entries(&self.entries);
-    }
-
-    fn find(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.entries.iter().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        })
-    }
-
-    fn record(&mut self, mutant: &Mutant, outcome: Outcome) {
-        // Timeouts depend on host load and are never reused as cached evidence.
-        if matches!(outcome, Outcome::Timeout) {
-            return;
-        }
-        if let Some(existing) = self.entries.iter_mut().find(|entry| {
-            entry.operator == mutant.operator
-                && entry.file == mutant.file
-                && entry.line == mutant.span.line
-                && entry.original == mutant.original
-                && entry.replacement == mutant.replacement
-        }) {
-            existing.outcome = outcome;
-            existing.id = mutant.id.clone();
-        } else {
-            self.entries.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
-        }
-        self.refresh_hash();
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct RunProgress {
     version: u32,
     run_identity: CacheIdentity,
     completed: Vec<CompletedMutant>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct CompletedMutant {
-    id: String,
-    operator: String,
-    file: PathBuf,
-    line: usize,
-    original: String,
-    replacement: String,
-    outcome: Outcome,
 }
 
 impl RunProgress {
@@ -722,34 +621,18 @@ impl RunProgress {
     }
 
     fn find_completed(&self, mutant: &Mutant) -> Option<&CompletedMutant> {
-        self.completed.iter().find(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        })
+        self.completed.iter().find(|entry| entry.matches(mutant))
     }
 
     fn record_completed(&mut self, mutant: &Mutant, outcome: Outcome) {
-        if let Some(pos) = self.completed.iter().position(|c| {
-            c.operator == mutant.operator
-                && c.file == mutant.file
-                && c.line == mutant.span.line
-                && c.original == mutant.original
-                && c.replacement == mutant.replacement
-        }) {
-            self.completed[pos].outcome = outcome;
+        if let Some(entry) = self
+            .completed
+            .iter_mut()
+            .find(|entry| entry.matches(mutant))
+        {
+            entry.outcome = outcome;
         } else {
-            self.completed.push(CompletedMutant {
-                id: mutant.id.clone(),
-                operator: mutant.operator.clone(),
-                file: mutant.file.clone(),
-                line: mutant.span.line,
-                original: mutant.original.clone(),
-                replacement: mutant.replacement.clone(),
-                outcome,
-            });
+            self.completed.push(CompletedMutant::new(mutant, outcome));
         }
     }
 }
@@ -923,55 +806,18 @@ fn toolchain_file_hash(root: &Path) -> String {
     hash_optional_file(root, &["rust-toolchain.toml", "rust-toolchain"])
 }
 
-fn result_cache_path(cache_base: &Path) -> PathBuf {
-    cache_base.join("result-cache.json")
-}
-
-fn load_result_cache(path: &Path, expected: &ResultCacheIdentity) -> Result<PersistentResultCache> {
-    if !path.exists() {
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("cannot read result cache at {}", path.display()))?;
-    let cache: PersistentResultCache = match serde_json::from_str(&content) {
-        Ok(cache) => cache,
-        Err(_) => {
-            diagnostics::warning(&format!(
-                "result cache miss: ignoring malformed cache at {}",
-                path.display()
-            ));
-            return Ok(PersistentResultCache::empty(expected.clone()));
-        }
-    };
-    if cache.version != RESULT_CACHE_VERSION {
-        diagnostics::warning(&format!(
-            "result cache miss: unsupported cache version {} at {}",
-            cache.version,
-            path.display()
-        ));
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.identity != *expected {
-        diagnostics::warning("result cache miss: cache identity does not match the current run");
-        return Ok(PersistentResultCache::empty(expected.clone()));
-    }
-    if cache.entries_hash != PersistentResultCache::hash_entries(&cache.entries) {
-        diagnostics::warning("result cache miss: stored outcomes failed their integrity check");
-        return Ok(PersistentResultCache::empty(expected.clone()));
+/// Opens the persistent cache, explaining on stderr why stored results are unusable.
+fn open_result_cache(path: &Path, identity: ResultCacheIdentity) -> Result<ResultCache> {
+    let (cache, rejected) = ResultCache::open(path, identity)?;
+    if let Some(reason) = rejected {
+        diagnostics::warning(&format!("result cache miss: {reason}"));
     }
     Ok(cache)
 }
 
-fn save_result_cache(path: &Path, cache: &mut PersistentResultCache) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    cache.refresh_hash();
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let json = serde_json::to_string_pretty(&*cache)?;
-    fs::write(&tmp_path, json)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+/// Timeouts depend on host load and are never reused as cached evidence.
+fn is_cacheable(outcome: &Outcome) -> bool {
+    !matches!(outcome, Outcome::Timeout)
 }
 
 /// Environment variables that can change how a test command behaves even when
@@ -2831,6 +2677,7 @@ fn run() -> Result<()> {
     let matches = command.get_matches_from(normalized_args());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 
+    let mut stdout = output::stdout();
     match cli.command {
         Commands::List {
             path,
@@ -2950,6 +2797,54 @@ fn run() -> Result<()> {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        Commands::PreviewStdin {
+            filename,
+            operator,
+            function,
+            json,
+            count_only,
+        } => {
+            let Discovery {
+                mutants,
+                suppressed,
+                stats,
+            } = discover_stdin_source(
+                io::stdin().lock(),
+                &filename,
+                operator.as_deref(),
+                function.as_deref(),
+            )?;
+            if mutants.is_empty() {
+                let filters: Vec<String> = [("--operator", &operator), ("--function", &function)]
+                    .into_iter()
+                    .filter_map(|(flag, value)| {
+                        value.as_ref().map(|value| format!("{flag} {value}"))
+                    })
+                    .collect();
+                diagnostics::report_empty_selection(&diagnostics::EmptySelection {
+                    root: filename,
+                    discovery_filters: filters.clone(),
+                    filters,
+                    files_scanned: stats.files_scanned,
+                    candidates: stats.candidates,
+                    ..diagnostics::EmptySelection::default()
+                });
+            }
+            write_list_report(
+                &mut stdout,
+                &mutants,
+                &suppressed,
+                SelectionMetadata::capture(
+                    operator.as_deref(),
+                    None,
+                    function.as_deref(),
+                    None,
+                    None,
+                ),
+                json,
+                count_only,
+            )?;
         }
         Commands::Test {
             path,
@@ -3195,7 +3090,7 @@ fn run() -> Result<()> {
                 prog
             };
 
-            let cache_file = result_cache_path(&cache_base);
+            let cache_file = ResultCache::path_in(&cache_base);
             if clear_cache && cache_file.exists() {
                 pathguard::require_owned_cache_path(&cache_file, &cache_base)?;
                 fs::remove_file(&cache_file).with_context(|| {
@@ -3212,12 +3107,12 @@ fn run() -> Result<()> {
                     "persistent result cache enabled at {}",
                     cache_file.display()
                 ));
-                load_result_cache(&cache_file, &result_identity)?
+                Some(open_result_cache(&cache_file, result_identity)?)
             } else {
                 if no_cache {
                     diagnostics::note("persistent result cache disabled");
                 }
-                PersistentResultCache::empty(result_identity.clone())
+                None
             };
             let mut cache_hits = 0usize;
             let mut cache_misses = 0usize;
@@ -3302,7 +3197,7 @@ fn run() -> Result<()> {
                         )?;
                     }
                     outcome_slots[index] = Some(completed.outcome);
-                } else if cache_enabled {
+                } else if let Some(result_cache) = &result_cache {
                     if let Some(completed) = result_cache.find(mutant) {
                         cache_hits += 1;
                         if text_progress {
@@ -3364,9 +3259,11 @@ fn run() -> Result<()> {
                     }
                     progress.record_completed(mutant, *outcome);
                     save_progress_atomic(&progress_path, &progress)?;
-                    if cache_enabled {
-                        result_cache.record(mutant, *outcome);
-                        save_result_cache(&cache_file, &mut result_cache)?;
+                    if let Some(result_cache) = &mut result_cache {
+                        if is_cacheable(outcome) {
+                            result_cache.record(mutant, *outcome);
+                        }
+                        result_cache.save()?;
                     }
                     Ok(())
                 },
@@ -3413,12 +3310,11 @@ fn run() -> Result<()> {
                 });
             }
 
-            if cache_enabled {
-                result_cache.identity = result_identity;
-                save_result_cache(&cache_file, &mut result_cache)?;
+            if let Some(result_cache) = &mut result_cache {
+                result_cache.save()?;
                 diagnostics::note(&format!(
                     "result cache: {cache_hits} hit(s), {cache_misses} miss(es), {} stored",
-                    result_cache.entries.len()
+                    result_cache.len()
                 ));
             }
 
@@ -3476,20 +3372,24 @@ fn run() -> Result<()> {
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
             let paths = clean_generated_state(&root, target_dir.as_deref(), dry_run)?;
             if paths.is_empty() {
-                println!("No Soro Mutants generated state found.");
+                writeln!(stdout, "No Soro Mutants generated state found.")?;
             } else {
                 for path in paths {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{} {}",
                         if dry_run { "Would remove" } else { "Removed" },
                         path.display()
-                    );
+                    )?;
                 }
             }
         }
         Commands::ValidateCorpus { path } => {
             let count = validate_corpus(&path)?;
-            println!("Validated {count} corpus entries (schema version 1).");
+            writeln!(
+                stdout,
+                "Validated {count} corpus entries (schema version 1)."
+            )?;
         }
         Commands::BenchmarkMatrix {
             manifest,
@@ -3526,9 +3426,9 @@ fn run() -> Result<()> {
         Commands::CheckPlatform { json } => {
             let report = check_platform_policy()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                print_platform_report(&mut io::stdout(), &report)?;
+                print_platform_report(&mut stdout, &report)?;
             }
             if report.status == "unsupported" {
                 bail!(
@@ -3538,19 +3438,22 @@ fn run() -> Result<()> {
         }
         Commands::Operators { json } => {
             if json {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&OperatorsReport::current())?
-                );
+                )?;
             } else {
-                print_operators(&mut io::stdout())?;
+                print_operators(&mut stdout)?;
             }
         }
         Commands::Completions { shell } => {
-            io::stdout().write_all(&completion_script(shell))?;
+            stdout.write_all(&completion_script(shell))?;
         }
     }
 
+    // Surface failures that only appear when buffered output is written out.
+    stdout.flush().context("cannot write to stdout")?;
     Ok(())
 }
 
@@ -4814,7 +4717,7 @@ fn report_writer(output: Option<&Path>) -> Result<Box<dyn Write>> {
                 .with_context(|| format!("cannot create report at {}", path.display()))?;
             Ok(Box::new(file))
         }
-        None => Ok(Box::new(io::stdout())),
+        None => Ok(Box::new(output::stdout())),
     }
 }
 
@@ -5202,87 +5105,16 @@ fn discover_mutants(
     .0)
 }
 
-const MAX_RUST_SYNTAX_NESTING: usize = 256;
-
 fn validate_source_nesting(source: &str, path: &Path) -> Result<()> {
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut line_comment = false;
-    let mut block_comment = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment += 1;
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment -= 1;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        match bytes[i] {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_RUST_SYNTAX_NESTING {
-                    bail!(
-                        "Rust source nesting in {} exceeds supported depth {}",
-                        path.display(),
-                        MAX_RUST_SYNTAX_NESTING
-                    );
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
+    if parser::validate_nesting(source).is_err() {
+        bail!(
+            "Rust source nesting in {} exceeds supported depth {}",
+            path.display(),
+            MAX_RUST_SYNTAX_NESTING
+        );
     }
     Ok(())
 }
-
-const MAX_RUST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_rust_source(path: &Path) -> Result<String> {
     let metadata =
@@ -5386,23 +5218,44 @@ fn discover_mutants_detailed(
             .strip_prefix(&root)
             .unwrap_or(entry.path())
             .to_path_buf();
-        let mut syntax = match syn::parse_file(&source) {
-            Ok(file) => file,
+        match recognize_source(&source, &relative) {
+            Ok(found) => mutants.extend(found),
             Err(_) => {
                 stats.unparsable_files.push(relative);
                 continue;
             }
-        };
+        }
         stats.files_scanned += 1;
-
-        // Resolve only explicit local pub use soroban_sdk re-exports inside
-        // this parsed file. Never consult other modules, crates, or glob imports.
-        sdk_reexports::normalize(&mut syntax);
-        let mut visitor = SemanticVisitor::new(&source, relative);
-        visitor.visit_file(&syntax);
-        mutants.extend(visitor.mutants);
     }
 
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        file_filter,
+        function_filter,
+    ))
+}
+
+/// Parses one source file and returns its unfiltered candidate mutants.
+fn recognize_source(source: &str, file: &Path) -> syn::Result<Vec<Mutant>> {
+    let mut syntax = syn::parse_file(source)?;
+    // Resolve only explicit local pub use soroban_sdk re-exports inside
+    // this parsed file. Never consult other modules, crates, or glob imports.
+    sdk_reexports::normalize(&mut syntax);
+    let mut visitor = SemanticVisitor::new(source, file.to_path_buf());
+    visitor.visit_file(&syntax);
+    Ok(visitor.mutants)
+}
+
+/// Applies filters, suppression, ordering, and ID assignment.
+fn finish_discovery(
+    mut mutants: Vec<Mutant>,
+    mut stats: DiscoveryStats,
+    operator: Option<&str>,
+    file_filter: Option<&str>,
+    function_filter: Option<&str>,
+) -> Discovery {
     stats.candidates = mutants.len();
     if let Some(operator) = operator {
         mutants.retain(|m| m.operator == operator);
@@ -5435,11 +5288,44 @@ fn discover_mutants_detailed(
     }
 
     stats.unparsable_files.sort();
-    Ok(Discovery {
+    Discovery {
         mutants,
         suppressed,
         stats,
-    })
+    }
+}
+
+/// Discovers mutants in Rust source read from `input`.
+///
+/// `filename` only labels the results. No file is opened and no process is run.
+fn discover_stdin_source(
+    input: impl Read,
+    filename: &Path,
+    operator: Option<&str>,
+    function_filter: Option<&str>,
+) -> Result<Discovery> {
+    let source = parser::read_bounded_source(input, filename).map_err(anyhow::Error::msg)?;
+    validate_source_nesting(&source, filename)?;
+    let mutants = recognize_source(&source, filename).map_err(|error| {
+        let position = error.span().start();
+        anyhow::anyhow!(
+            "cannot parse {}:{}:{}: {error}",
+            filename.display(),
+            position.line,
+            position.column + 1
+        )
+    })?;
+    let stats = DiscoveryStats {
+        files_scanned: 1,
+        ..DiscoveryStats::default()
+    };
+    Ok(finish_discovery(
+        mutants,
+        stats,
+        operator,
+        None,
+        function_filter,
+    ))
 }
 
 /// Names bound anywhere in a function body (let, closure, match and loop
@@ -5993,11 +5879,6 @@ fn is_soroban_events_receiver(expr: &Expr, env_params: &[String]) -> bool {
     }
 }
 
-fn source_for_span(source: &str, span: Span) -> Option<&str> {
-    let (start, end, _) = span_to_offsets(source, span)?;
-    source.get(start..end)
-}
-
 fn swapped_transfer_replacement(source: &str, node: &ExprMethodCall) -> Option<String> {
     let receiver = source_for_span(source, node.receiver.span())?;
     let mut args = node.args.iter();
@@ -6025,58 +5906,6 @@ fn receiver_ident(expr: &Expr) -> Option<String> {
         Expr::Reference(reference) => receiver_ident(&reference.expr),
         Expr::Paren(paren) => receiver_ident(&paren.expr),
         _ => None,
-    }
-}
-
-fn span_to_offsets(source: &str, span: Span) -> Option<(usize, usize, SourceSpan)> {
-    let start = span.start();
-    let end = span.end();
-    let start_byte = line_column_to_offset(source, start.line, start.column)?;
-    let end_byte = line_column_to_offset(source, end.line, end.column)?;
-
-    // proc-macro2 line/column positions count Unicode scalar values. The
-    // mutation engine uses UTF-8 byte offsets instead; report byte columns
-    // explicitly so all consumers see one stable, documented convention.
-    source.get(start_byte..end_byte)?;
-    let first_on_start_line = line_column_to_offset(source, start.line, 0)?;
-    let first_on_end_line = line_column_to_offset(source, end.line, 0)?;
-    Some((
-        start_byte,
-        end_byte,
-        SourceSpan {
-            line: start.line,
-            column: start_byte - first_on_start_line + 1,
-            end_line: end.line,
-            end_column: end_byte - first_on_end_line + 1,
-        },
-    ))
-}
-
-fn line_column_to_offset(source: &str, target_line: usize, target_column: usize) -> Option<usize> {
-    if target_line == 0 {
-        return None;
-    }
-
-    let mut offset = 0usize;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let line_number = index + 1;
-        if line_number == target_line {
-            // Span columns count Unicode characters. Convert the character
-            // boundary to its byte index before slicing source.
-            return line
-                .char_indices()
-                .map(|(byte, _)| byte)
-                .chain(std::iter::once(line.len()))
-                .nth(target_column)
-                .map(|byte| offset + byte);
-        }
-        offset += line.len();
-    }
-
-    if target_line == source.lines().count() + 1 && target_column == 0 {
-        Some(source.len())
-    } else {
-        None
     }
 }
 
@@ -6235,7 +6064,7 @@ fn managed_cleanup_paths(root: &Path, target_dir: Option<&Path>) -> Result<Vec<P
     let base = target_dir_base(root, target_dir);
     let progress = base.join("progress.json");
     let identity = base.join("cache-identity.json");
-    let result_cache = result_cache_path(&base);
+    let result_cache = ResultCache::path_in(&base);
     let target_root = baseline.parent().unwrap_or(root);
     reject_cleanup_symlink(&scratch)?;
     reject_cleanup_symlink(target_root)?;
@@ -6757,32 +6586,6 @@ fn apply_mutant(root: &Path, mutant: &Mutant) -> Result<()> {
     Ok(())
 }
 
-fn replace_source_range(
-    source: &str,
-    start_byte: usize,
-    end_byte: usize,
-    expected: &str,
-    replacement: &str,
-) -> Result<String> {
-    if start_byte >= end_byte
-        || end_byte > source.len()
-        || !source.is_char_boundary(start_byte)
-        || !source.is_char_boundary(end_byte)
-    {
-        bail!("invalid UTF-8 source span {start_byte}..{end_byte}");
-    }
-
-    if &source[start_byte..end_byte] != expected {
-        bail!("source text does not match the selected mutation range");
-    }
-
-    let mut mutated = String::with_capacity(source.len() + replacement.len());
-    mutated.push_str(&source[..start_byte]);
-    mutated.push_str(replacement);
-    mutated.push_str(&source[end_byte..]);
-    Ok(mutated)
-}
-
 const PROCESS_EXCERPT_LIMIT: usize = 8 * 1024;
 const TERMINATION_GRACE: Duration = Duration::from_millis(300);
 
@@ -6980,6 +6783,36 @@ fn print_mutants(report: &mut dyn Write, mutants: &[Mutant]) -> Result<()> {
         )?;
         writeln!(report, "    - {}", mutant.original.trim())?;
         writeln!(report, "    + {}\n", mutant.replacement.trim())?;
+    }
+    Ok(())
+}
+
+/// Writes the result of a discovery-only command.
+fn write_list_report(
+    report: &mut dyn Write,
+    mutants: &[Mutant],
+    suppressed: &[SuppressedMutant],
+    metadata: Option<SelectionMetadata>,
+    json: bool,
+    count_only: bool,
+) -> Result<()> {
+    if count_only {
+        writeln!(report, "{}", mutants.len())?;
+    } else if json {
+        writeln!(
+            report,
+            "{}",
+            serde_json::to_string_pretty(&ListReport {
+                suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                    count: suppressed.len(),
+                    details: suppressed,
+                }),
+                ..list_report(mutants, metadata)
+            })?
+        )?;
+    } else {
+        print_mutants(report, mutants)?;
+        print_suppression_summary(report, suppressed)?;
     }
     Ok(())
 }
@@ -9845,6 +9678,8 @@ mod discovery_quality_regressions {
 
     #[test]
     fn utf8_column_conversion_rejects_mid_character_and_bad_ranges() {
+        use cargo_soro_mutants::span::line_column_to_offset;
+
         assert_eq!(line_column_to_offset("λx\n", 1, 1), Some(2));
         assert_eq!(line_column_to_offset("λx\n", 1, 2), Some(3));
         assert_eq!(line_column_to_offset("🦀\n", 1, 1), Some(4));

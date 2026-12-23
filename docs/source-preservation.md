@@ -11,6 +11,21 @@ call(/* before */ admin.require_auth() /* after */); // tail
 changes only the selected expression. Soro Mutants does not run `rustfmt` and does not reprint the surrounding syntax tree. Formatting inside the replacement text itself is operator-defined; whole-file formatting is intentionally out of scope.
 
 All offset operations are checked against UTF-8 character boundaries.
+`src/span.rs` is the only place that converts parser positions to byte offsets and
+applies edits. An edit is refused if its range is empty, out of bounds, splits a
+character, or no longer contains the expected text.
+
+A leading UTF-8 byte order mark is preserved. The parser does not count it as a
+column, so the first character after the mark is line 1, column 1.
+
 Mutation locations are reported as 1-based line and 1-based **byte** column
 positions (matching the parser's source spans), not Unicode code-point columns.
 See [semantic discovery guarantees](semantic-discovery-quality.md).
+
+Direct tests cover CRLF, byte order mark, and emoji boundaries:
+
+```bash
+cargo test --lib span::
+```
+
+All tests should pass.

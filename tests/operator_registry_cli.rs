@@ -54,7 +54,7 @@ fn every_consumer_exposes_identical_ids() {
         .collect();
     assert_eq!(described, BUILTIN_OPERATORS);
 
-    for command in ["list", "test"] {
+    for command in ["list", "test", "preview-stdin"] {
         assert_eq!(
             possible_operator_values(&stdout(&[command, "--help"])),
             BUILTIN_OPERATOR_IDS,
@@ -69,7 +69,11 @@ fn every_consumer_exposes_identical_ids() {
             assert!(script.contains(id), "{shell} completion is missing {id}");
         }
         if shell == "bash" {
-            assert_eq!(script.matches(&joined).count(), 2, "list and test");
+            assert_eq!(
+                script.matches(&joined).count(),
+                3,
+                "list, test and preview-stdin"
+            );
         }
     }
 }
@@ -81,7 +85,7 @@ fn registered_ids_are_accepted_and_others_rejected() {
     }
     for id in ["AUTH-999", "auth-001", ""] {
         assert!(parse_operator(id).is_err());
-        for command in ["list", "test"] {
+        for command in ["list", "test", "preview-stdin"] {
             let output = run(&[command, &format!("--operator={id}")]);
             assert_eq!(output.status.code(), Some(2), "{command} {id:?}");
         }

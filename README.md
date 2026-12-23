@@ -396,6 +396,34 @@ Pass `--no-progress` to `test` to omit the `Baseline` lines and the per-mutant p
 
 Diagnostics go to stderr with a lowercase `error: `, `warning: `, or `note: ` prefix, and reports go to stdout or `--output`. When a selection is empty, stderr lists the active filters and says whether the result is a valid empty selection or a possible discovery problem (no Rust sources, or files that failed to parse). Releases before this one printed fatal errors as `Error: ...`. See [troubleshooting](docs/troubleshooting.md#message-format).
 
+### Preview source from stdin
+
+`preview-stdin` shows what the parser and recognizers find in one piece of Rust source:
+
+```bash
+cargo soro-mutants preview-stdin --filename src/lib.rs < src/lib.rs
+git show HEAD~1:src/lib.rs | cargo soro-mutants preview-stdin --operator AUTH-001 --json
+```
+
+It is for debugging discovery only: it never runs Cargo, opens a project file, or
+writes anything except its report on stdout. `--filename` is a label and is never
+opened; it must be a relative `.rs` path without `.` or `..`, and defaults to
+`stdin.rs`. `--operator`, `--function`, `--json`, and `--count-only` work as in `list`,
+and the JSON has the same shape.
+
+Input must be UTF-8 and is subject to the same 16 MiB and 256-level nesting limits as
+project files. Unlike `list`, which skips files that do not parse, `preview-stdin`
+exits 1 and prints the error location. IDs are numbered within the previewed source,
+so they can differ from the IDs of a project-wide `list`.
+
+### Piping output
+
+Closing the pipe early, as in `cargo soro-mutants list . | head`, is not an error. The
+command discards the remaining output and runs to completion, so its exit code still
+reflects the result, including `--min-score`. A long `test` run therefore continues
+after the reader exits; press Ctrl-C to stop it. Other write failures, such as a full
+disk, still exit 1.
+
 ### Exit codes for CI
 
 | Code | Meaning |
