@@ -37,3 +37,23 @@ cargo test --lib span::
 ```
 
 All tests should pass.
+
+## Source changes during a run
+
+A mutant's location is only valid for the source it was discovered in. `test` therefore records a digest of every `.rs` file, `Cargo.toml`, and `Cargo.lock` before discovery, and checks it:
+
+1. before a checkpoint or result cache is used;
+2. after the baseline passes;
+3. in every scratch copy, before its mutant is applied. The copy is checked rather than the project, so an edit cannot slip in between the check and the copy.
+
+If a file changed, the run stops with exit code 1 and names it:
+
+```text
+error: project source changed during the run: src/lib.rs; mutant locations are stale, so run again once the files are stable
+```
+
+No report is written. Outcomes that finished before the edit stay in the progress file, because they were measured on verified copies. `--resume` refuses that file while the source differs, and accepts it again if the edit is undone.
+
+The baseline may create or update `Cargo.lock` and may create new `.rs` files, for example from a build script. Changing or deleting an existing `.rs` file or `Cargo.toml` during the baseline counts as an edit.
+
+Other files, such as test fixtures and data, are not checked. Neither is an edit that is undone before the next check.

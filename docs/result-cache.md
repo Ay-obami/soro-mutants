@@ -45,6 +45,7 @@ match the current run. These are the complete inputs to the key:
 | `shard` | `--shard INDEX/TOTAL` selection |
 | `sample` | `--sample` and `--sample-seed` selection |
 | `changed_file`, `diff_base`, `changed_functions` | Changed-selection configuration |
+| `reuse_worktree` | Whether `--reuse-worktree` was set |
 | `jobs` | Execution concurrency configuration |
 | `execution_env_hash` | Hash of `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_WRAPPER`, `RUST_TEST_THREADS`, `RUSTUP_TOOLCHAIN` (values are hashed, never logged) |
 | `compile_timeout_seconds`, `test_timeout_seconds` | Execution budgets |

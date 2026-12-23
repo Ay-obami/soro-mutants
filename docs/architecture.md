@@ -57,7 +57,8 @@ Each cache root includes an artifact marker (`.soro-baseline-artifact` or `.soro
 ## Resumability and progress tracking
 
 Mutation test runs maintain a local progress file (`<target-dir>/progress.json` or `--progress-file <path>`).
-- State is updated atomically after each mutant completes execution.
+- State is updated atomically after each mutant completes execution, in completion order.
+- A source edit during a run stops it, so a checkpoint never mixes two versions of the source. See [source changes during a run](source-preservation.md#source-changes-during-a-run).
 - If interrupted, runs can be resumed with `--resume`, safely skipping already completed mutants and executing pending or interrupted ones.
 - Incompatible resumes (detecting changes in source files, toolchains, commands, or configurations) are refused safely.
 - The progress file is removed when running `cargo soro-mutants clean`.
@@ -117,7 +118,7 @@ With `--jobs N` (N > 1), each worker owns two directories for the whole run:
     └── ...
 ```
 
-- **Source isolation.** A worker copies the project into its own scratch worktree, applies exactly one mutant, runs the compile gate and tests, and deletes the worktree before taking the next mutant. Two workers never share a source tree, so one mutant cannot leak into another. The target repository itself is never modified.
+- **Source isolation.** A worker copies the project into its own scratch worktree, applies exactly one mutant, runs the compile gate and tests, and deletes the worktree before taking the next mutant (or resets it, with [`--reuse-worktree`](performance-tuning.md#--reuse-worktree-experimental)). Two workers never share a source tree, so one mutant cannot leak into another. The target repository itself is never modified.
 - **Baseline isolation.** Worker caches live under `mutants-parallel/`, a sibling of `baseline/`. The runner refuses to start if a worker cache would resolve inside the baseline cache.
 - **Cargo state.** Each worker has its own `CARGO_TARGET_DIR`, so concurrent builds never write the same build artifacts, fingerprints, or lock files. The global Cargo home (registry and git caches) is shared and protected by Cargo's own package-cache locking, which is designed for concurrent Cargo processes. Each worktree has its own copy of `Cargo.lock`.
 - **Copy safety.** Scratch copies skip Soro Mutants' own scratch and cache directories (including a custom `--target-dir` inside the project), so a worker never copies another worker's in-progress output.
