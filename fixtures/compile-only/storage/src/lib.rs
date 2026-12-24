@@ -1,6 +1,6 @@
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env};
+use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol};
 
 #[contract]
 pub struct StorageCompileViabilityContract;
@@ -18,5 +18,14 @@ impl StorageCompileViabilityContract {
         env.storage()
             .persistent()
             .extend_ttl(&symbol_short!("val"), 100, 1000);
+    }
+
+    pub fn read_fallback(env: Env, key: Symbol) -> u32 {
+        env.storage().persistent().get::<Symbol, u32>(&key).unwrap_or(7)
+    }
+
+    pub fn extend_keys(env: Env, primary: Symbol, backup: Symbol) {
+        env.storage().persistent().extend_ttl(&primary, 100, 1000);
+        env.storage().temporary().extend_ttl(&backup, 100, 1000);
     }
 }

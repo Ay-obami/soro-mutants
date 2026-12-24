@@ -20,4 +20,9 @@ impl EventCompileViabilityContract {
             .publish((symbol_short!("transfer"), from.clone()), amount);
         TransferEvent { from, to, amount }.publish(&env);
     }
+
+    #[allow(deprecated)]
+    pub fn emit_pair(env: Env, from: Address, to: Address) {
+        env.events().publish((symbol_short!("pair"),), (from, to));
+    }
 }

@@ -117,7 +117,7 @@ unrelated receiver types and method spellings inside strings.
 | TTL | TTL-001 | 2 | 2 |
 
 This is a bounded benchmark of six representative IDs, **not** an exhaustive
-measurement of all 23 operators. Other IDs emitted by the CLI are excluded
+measurement of all 26 operators. Other IDs emitted by the CLI are excluded
 from its scope. Source is parsed/discovered without compiling the snippets
 or requiring an SDK dependency in the temporary projects.
 

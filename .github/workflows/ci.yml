@@ -132,6 +132,26 @@ jobs:
             strong: strong-storage-class
             expected: STORAGE-001
             function: write
+          - name: storage-fallback
+            weak: weak-storage-fallback
+            strong: strong-storage-fallback
+            expected: STORAGE-002
+            function: balance
+          - name: ttl-key
+            weak: weak-ttl-key
+            strong: strong-ttl-key
+            expected: TTL-004
+            function: save
+          - name: instance-restore
+            weak: weak-instance-restore
+            strong: strong-instance-restore
+            expected: TTL-001,TTL-002,TTL-003
+            function: bump
+          - name: event-tuple
+            weak: weak-event-tuple
+            strong: strong-event-tuple
+            expected: EVENT-006
+            function: transfer
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

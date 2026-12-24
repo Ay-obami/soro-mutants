@@ -1,6 +1,6 @@
 # Fixture Coverage Matrix
 
-This document tracks fixture test coverage for all 23 built-in semantic mutation operators in Soro Mutants.
+This document tracks fixture test coverage for all 26 built-in semantic mutation operators in Soro Mutants.
 
 ## Matrix Overview
 
@@ -30,8 +30,10 @@ Coverage dimensions tracked:
 | **EVENT-002** | Remove standalone `#[contractevent]` typed event publication | `fixtures/weak-typed-events` | Non-contractevent attributes | `fixtures/weak-typed-events` | `fixtures/strong-typed-events` | Viable | Yes |
 | **EVENT-003** | Replace Address field in typed event with another Address | `fixtures/weak-event-actor` | Single-address event structs | `fixtures/weak-event-actor` | `fixtures/strong-event-actor` | Viable | Yes |
 | **EVENT-004** | Replace numeric field in typed event with zero | `fixtures/weak-event-value` | Non-numeric event fields | `fixtures/weak-event-value` | `fixtures/strong-event-value` | Viable | Yes |
+| **EVENT-006** | Swap same-typed elements of a direct `env.events().publish` data tuple | `fixtures/weak-event-tuple` | Heterogeneous `(Address, i128)` tuple | `fixtures/weak-event-tuple` | `fixtures/strong-event-tuple` | Viable | Yes |
 | **EVENT-005** | Replace typed event topic Address with another Address | `fixtures/weak-event-topic` | Non-topic struct fields | `fixtures/weak-event-topic` | `fixtures/strong-event-topic` | Viable | Yes |
 | **STORAGE-001** | Replace direct storage class accessor with another storage class | `fixtures/weak-storage-class` | Non-storage instance calls | `fixtures/weak-storage-class` | `fixtures/strong-storage-class` | Viable | Yes |
+| **STORAGE-002** | Replace the literal fallback of a typed numeric storage `get(..).unwrap_or(..)` | `fixtures/weak-storage-fallback` | `unwrap_or_else` closure and `Vec::get` lookalikes | `fixtures/weak-storage-fallback` | `fixtures/strong-storage-fallback` | Viable | Yes |
 | **TOKEN-001** | Swap sender and recipient of token transfer | `fixtures/equivalence-negative` | `fixtures/equivalence-positive` | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
 | **TOKEN-002** | Swap owner and spender Address of token allowance call | `fixtures/weak-token-allowance` | Identical owner/spender | `fixtures/weak-token-allowance` | `fixtures/strong-token-allowance` | Viable | Yes |
 | **TOKEN-003** | Replace typed token transfer amount with zero or one | `fixtures/weak-token-amount` | Non-transfer amount calls | `fixtures/weak-token-amount` | `fixtures/strong-token-amount` | Viable | Yes |
@@ -39,6 +41,9 @@ Coverage dimensions tracked:
 | **TTL-001** | Remove an `extend_ttl()` call on storage accessor | `fixtures/weak-ttl-lifecycle` | Generic non-Soroban methods | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
 | **TTL-002** | Renew storage TTL even when remaining lifetime exceeds threshold | `fixtures/weak-ttl-lifecycle` | Unrelated numeric bounds | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
 | **TTL-003** | Shorten storage TTL extension target to its threshold | `fixtures/weak-ttl-lifecycle` | Inverted threshold/target | `fixtures/weak-ttl-lifecycle` | `fixtures/strong-ttl-lifecycle` | Viable | Yes |
+| **TTL-004** | Replace a keyed `extend_ttl()` key with another identically typed parameter | `fixtures/weak-ttl-key` | Incompatible key types (`Symbol` vs `u32`) | `fixtures/weak-ttl-key` | `fixtures/strong-ttl-key` | Viable | Yes |
+
+Instance TTL lifecycle (TTL-001/002/003 on `instance().extend_ttl`) is also exercised by `fixtures/weak-instance-restore` / `fixtures/strong-instance-restore`; see the host limitation in `docs/operators.md`.
 
 ## Running Matrix Verification Locally
 

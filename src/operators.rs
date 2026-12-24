@@ -59,8 +59,16 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
         "replace a typed Soroban event topic Address with another Address parameter",
     ),
     (
+        "EVENT-006",
+        "swap same-typed elements of a direct env.events().publish data tuple",
+    ),
+    (
         "STORAGE-001",
         "replace a direct Soroban storage class accessor with another storage class",
+    ),
+    (
+        "STORAGE-002",
+        "replace the literal fallback of a typed numeric storage get(..).unwrap_or(..)",
     ),
     (
         "TOKEN-001",
@@ -89,6 +97,10 @@ pub const BUILTIN_OPERATORS: &[(&str, &str)] = &[
     (
         "TTL-003",
         "shorten storage TTL extension target to its threshold",
+    ),
+    (
+        "TTL-004",
+        "replace a keyed extend_ttl() key with another parameter of the identical type",
     ),
 ];
 

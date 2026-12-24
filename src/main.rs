@@ -1847,6 +1847,7 @@ struct FunctionState {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+    typed_params: Vec<(String, String)>,
     local_bindings: std::collections::HashSet<String>,
 }
 
@@ -1869,6 +1870,7 @@ struct LexicalScope {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+    typed_params: Vec<(String, String)>,
 }
 
 /// Splits an `if`/`while` condition into its top-level `&&` operands, left to
@@ -2192,6 +2194,8 @@ struct SemanticVisitor<'a> {
     storage_accessor_vars: Vec<String>,
     numeric_params: Vec<String>,
     env_params: Vec<String>,
+    /// Explicitly typed non-`Env` parameters as `(name, whitespace-free type text)`.
+    typed_params: Vec<(String, String)>,
     typed_event_structs: std::collections::HashSet<String>,
     typed_event_topic_fields: std::collections::HashMap<String, std::collections::HashSet<String>>,
     auth_helpers: std::collections::HashMap<String, AuthHelper>,
@@ -2230,6 +2234,7 @@ impl<'a> SemanticVisitor<'a> {
             storage_accessor_vars: Vec::new(),
             numeric_params: Vec::new(),
             env_params: Vec::new(),
+            typed_params: Vec::new(),
             typed_event_structs: std::collections::HashSet::new(),
             typed_event_topic_fields: std::collections::HashMap::new(),
             auth_helpers: std::collections::HashMap::new(),
@@ -2307,6 +2312,7 @@ impl<'a> SemanticVisitor<'a> {
             storage_accessor_vars: self.storage_accessor_vars.clone(),
             numeric_params: self.numeric_params.clone(),
             env_params: self.env_params.clone(),
+            typed_params: self.typed_params.clone(),
         }
     }
 
@@ -2319,6 +2325,7 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars = scope.storage_accessor_vars;
         self.numeric_params = scope.numeric_params;
         self.env_params = scope.env_params;
+        self.typed_params = scope.typed_params;
     }
 
     fn shadow_name(&mut self, name: &str) {
@@ -2330,6 +2337,7 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars.retain(|value| value != name);
         self.numeric_params.retain(|value| value != name);
         self.env_params.retain(|value| value != name);
+        self.typed_params.retain(|(value, _)| value != name);
     }
 
     /// Visits the operands of a `let` chain left to right. A `let` operand's
@@ -2431,6 +2439,10 @@ impl<'a> SemanticVisitor<'a> {
                 numeric_params(&normalized),
             ),
             env_params: std::mem::replace(&mut self.env_params, env_params(&normalized)),
+            typed_params: std::mem::replace(
+                &mut self.typed_params,
+                typed_param_types(sig, self.source),
+            ),
         }
     }
 
@@ -2445,6 +2457,7 @@ impl<'a> SemanticVisitor<'a> {
         self.storage_accessor_vars = previous.storage_accessor_vars;
         self.numeric_params = previous.numeric_params;
         self.env_params = previous.env_params;
+        self.typed_params = previous.typed_params;
         self.local_bindings = previous.local_bindings;
     }
 
@@ -2575,6 +2588,121 @@ impl<'a> SemanticVisitor<'a> {
             start_byte: start,
             end_byte: end,
         });
+    }
+
+    fn typed_param_type(&self, expr: &Expr) -> Option<(String, String)> {
+        let name = receiver_ident(param_path_expr(expr)?)?;
+        self.typed_params
+            .iter()
+            .find(|(candidate, _)| same_ident(candidate, &name))
+            .cloned()
+    }
+
+    /// STORAGE-002: `<storage accessor>.get::<K, N>(..).unwrap_or(lit)` with a
+    /// numeric `N`, or a numeric-suffixed literal fallback.
+    fn push_storage_fallback_mutant(&mut self, node: &ExprMethodCall) {
+        let Expr::MethodCall(get) = node.receiver.as_ref() else {
+            return;
+        };
+        if !ident_eq(&get.method, "get")
+            || get.args.len() != 1
+            || !is_ttl_receiver(&get.receiver, &self.storage_accessor_vars, &self.env_params)
+        {
+            return;
+        }
+        let Some(Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(literal),
+            ..
+        })) = node.args.first()
+        else {
+            return;
+        };
+        let typed_value = get.turbofish.as_ref().is_some_and(|turbofish| {
+            turbofish.args.len() == 2
+                && matches!(
+                    turbofish.args.last(),
+                    Some(syn::GenericArgument::Type(ty)) if type_is_numeric_primitive(ty)
+                )
+        });
+        let suffix = literal.suffix();
+        let typed_suffix =
+            syn::parse_str::<Type>(suffix).is_ok_and(|ty| type_is_numeric_primitive(&ty));
+        if !(typed_value || typed_suffix) || !(suffix.is_empty() || typed_suffix) {
+            return;
+        }
+        let value = if literal.base10_digits() == "0" {
+            "1"
+        } else {
+            "0"
+        };
+        self.push_mutant(
+            "STORAGE-002",
+            literal.span(),
+            format!("{value}{suffix}"),
+            format!("fall back to {value} instead of {literal} for a missing storage key"),
+        );
+    }
+
+    /// TTL-004: substitute the key of a keyed `extend_ttl` with another explicit
+    /// parameter of the identical declared type.
+    fn push_ttl_key_swaps(&mut self, key: &Expr) {
+        let (Some(path), Some((original, ty))) = (param_path_expr(key), self.typed_param_type(key))
+        else {
+            return;
+        };
+        let span = path.span();
+        for alternate in self
+            .typed_params
+            .iter()
+            .filter(|(name, candidate)| *candidate == ty && !same_ident(name, &original))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>()
+        {
+            self.push_mutant(
+                "TTL-004",
+                span,
+                alternate.clone(),
+                format!("extend TTL of key {alternate} instead of {original}"),
+            );
+        }
+    }
+
+    /// EVENT-006: swap adjacent elements of a legacy `publish` data tuple whose
+    /// elements are all distinct explicit parameters of one declared type.
+    fn push_event_tuple_swaps(&mut self, data: &syn::ExprTuple) {
+        if data.elems.len() < 2 {
+            return;
+        }
+        let mut names = Vec::new();
+        let mut texts = Vec::new();
+        let mut types = std::collections::HashSet::new();
+        for element in &data.elems {
+            let (Some((name, ty)), Some(text)) = (
+                self.typed_param_type(element),
+                source_for_span(self.source, element.span()),
+            ) else {
+                return;
+            };
+            names.push(name);
+            texts.push(text.to_owned());
+            types.insert(ty);
+        }
+        if types.len() != 1 {
+            return;
+        }
+        for index in 0..names.len() - 1 {
+            if same_ident(&names[index], &names[index + 1]) {
+                continue;
+            }
+            let mut swapped = texts.clone();
+            swapped.swap(index, index + 1);
+            self.push_mutant(
+                "EVENT-006",
+                data.span(),
+                format!("({})", swapped.join(", ")),
+                format!("swap event data {} and {}", names[index], names[index + 1]),
+            );
+        }
     }
 
     /// TOKEN-002: swap the two leading `Address` role arguments of a supported
@@ -3308,6 +3436,10 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
             }
         }
 
+        if method_name == "unwrap_or" && node.args.len() == 1 {
+            self.push_storage_fallback_mutant(node);
+        }
+
         // Only mutate a direct env.invoke_contract call with a simple typed
         // Address parameter as its first argument. Avoid arbitrary typed inference.
         if method_name == "invoke_contract"
@@ -3383,6 +3515,9 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 "()".to_string(),
                 "remove Soroban event publication".to_string(),
             );
+            if let Some(Expr::Tuple(data)) = node.args.iter().nth(1) {
+                self.push_event_tuple_swaps(data);
+            }
         }
 
         if method_name == "transfer"
@@ -3457,6 +3592,11 @@ impl<'ast> Visit<'ast> for SemanticVisitor<'_> {
                 "()".to_string(),
                 "remove extend_ttl()".to_string(),
             );
+            if node.args.len() == 3 {
+                if let Some(key) = node.args.first() {
+                    self.push_ttl_key_swaps(key);
+                }
+            }
             // Instance has two arguments; persistent/temporary keyed storage has three.
             // Change only the lifecycle parameters, not the key or receiver.
             if matches!(node.args.len(), 2 | 3) {
@@ -8303,6 +8443,37 @@ fn type_is_address(ty: &Type) -> bool {
     }
 }
 
+fn typed_param_types(sig: &Signature, source: &str) -> Vec<(String, String)> {
+    sig.inputs
+        .iter()
+        .filter_map(|input| match input {
+            FnArg::Typed(pat_type) if !type_is_env(&pat_type.ty) => match pat_type.pat.as_ref() {
+                Pat::Ident(ident) => Some((
+                    ident.ident.to_string(),
+                    source_for_span(source, pat_type.ty.span())?
+                        .split_whitespace()
+                        .collect(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The bare parameter path inside `name`, `&name`, `(name)` or `name.clone()`.
+fn param_path_expr(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => Some(expr),
+        Expr::Reference(reference) => param_path_expr(&reference.expr),
+        Expr::Paren(paren) => param_path_expr(&paren.expr),
+        Expr::MethodCall(call) if ident_eq(&call.method, "clone") && call.args.is_empty() => {
+            param_path_expr(&call.receiver)
+        }
+        _ => None,
+    }
+}
+
 fn numeric_params(sig: &Signature) -> Vec<String> {
     sig.inputs
         .iter()
@@ -12790,6 +12961,117 @@ mod tests {
             "#,
         );
         assert!(!mutants.iter().any(|m| m.operator == "STORAGE-001"));
+    }
+
+    #[test]
+    fn storage_fallback_mutates_typed_numeric_literal_only() {
+        let mutants = mutations_for(
+            r#"
+            fn read(env: Env, key: u32, accessor: soroban_sdk::storage::Persistent) -> u32 {
+                let a = env.storage().persistent().get::<u32, u32>(&key).unwrap_or(7);
+                let b = env.storage().instance().get(&key).unwrap_or(0u64);
+                let c = accessor.get::<u32, i128>(&key).unwrap_or(0);
+                a + b + c
+            }
+            "#,
+        );
+        let fallback: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "STORAGE-002")
+            .map(|m| (m.original.as_str(), m.replacement.as_str()))
+            .collect();
+        assert_eq!(fallback, [("7", "0"), ("0u64", "1u64"), ("0", "1")]);
+    }
+
+    #[test]
+    fn storage_fallback_ignores_closures_untyped_and_non_storage_gets() {
+        let mutants = mutations_for(
+            r#"
+            fn read(env: Env, key: u32, values: Vec<u32>, cache: Cache) -> u32 {
+                let a = env.storage().persistent().get::<u32, u32>(&key).unwrap_or_else(|| 7);
+                let b = env.storage().persistent().get(&key).unwrap_or(5);
+                let c = values.get(0).unwrap_or(3u32);
+                let d = cache.storage().persistent().get::<u32, u32>(&key).unwrap_or(4);
+                let e = env.storage().persistent().get::<u32, u32>(&key).unwrap_or(fallback);
+                let f = env.storage().persistent().get::<u32, Symbol>(&key).unwrap_or(1);
+                a + b + c + d + e + f
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "STORAGE-002"));
+    }
+
+    #[test]
+    fn ttl_key_swaps_only_identically_typed_parameters() {
+        let mutants = mutations_for(
+            r#"
+            fn keep(env: Env, primary: DataKey, backup: DataKey, other: Symbol, slot: u32) {
+                env.storage().persistent().extend_ttl(&primary, 100, 1000);
+                env.storage().temporary().extend_ttl(&other, 100, 1000);
+                env.storage().instance().extend_ttl(100, 1000);
+            }
+            "#,
+        );
+        let swaps: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "TTL-004")
+            .map(|m| (m.original.as_str(), m.replacement.as_str()))
+            .collect();
+        assert_eq!(swaps, [("primary", "backup")]);
+    }
+
+    #[test]
+    fn ttl_key_ignores_shadowed_locals_and_lookalike_receivers() {
+        let mutants = mutations_for(
+            r#"
+            fn keep(env: Env, primary: DataKey, backup: DataKey, cache: Cache) {
+                cache.extend_ttl(&primary, 100, 1000);
+                let primary = DataKey::Other;
+                env.storage().persistent().extend_ttl(&primary, 100, 1000);
+                env.storage().persistent().extend_ttl(&DataKey::Admin, 100, 1000);
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "TTL-004"));
+    }
+
+    #[test]
+    fn event_tuple_swaps_adjacent_same_typed_elements() {
+        let mutants = mutations_for(
+            r#"
+            fn emit(env: Env, a: Address, b: Address, c: Address) {
+                env.events().publish((symbol_short!("t"),), (a.clone(), b, c));
+            }
+            "#,
+        );
+        let swaps: Vec<_> = mutants
+            .iter()
+            .filter(|m| m.operator == "EVENT-006")
+            .map(|m| (m.original.as_str(), m.replacement.as_str()))
+            .collect();
+        assert_eq!(
+            swaps,
+            [
+                ("(a.clone(), b, c)", "(b, a.clone(), c)"),
+                ("(a.clone(), b, c)", "(a.clone(), c, b)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn event_tuple_ignores_heterogeneous_and_lookalike_publishers() {
+        let mutants = mutations_for(
+            r#"
+            fn emit(env: Env, bus: Bus, from: Address, to: Address, amount: i128, x: u32) {
+                env.events().publish((symbol_short!("t"),), (from.clone(), amount));
+                env.events().publish((symbol_short!("t"),), (from.clone(), from.clone()));
+                env.events().publish((symbol_short!("t"),), (x, 5u32));
+                env.events().publish((symbol_short!("t"),), (from,));
+                bus.events().publish((symbol_short!("t"),), (to.clone(), from.clone()));
+            }
+            "#,
+        );
+        assert!(!mutants.iter().any(|m| m.operator == "EVENT-006"));
     }
 
     #[test]
